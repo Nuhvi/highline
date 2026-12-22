@@ -1,10 +1,12 @@
 use std::fmt::{self, Debug, Display, Formatter};
 use std::str::FromStr;
 
+use serde::{Deserialize, Serialize};
+
 pub const ID_LEN: usize = 32;
 
 /// Shared 256-bit backing representation. Public wrappers give it meaning.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 struct Bytes32([u8; ID_LEN]);
 
 impl Bytes32 {
@@ -29,21 +31,24 @@ impl Bytes32 {
 }
 
 /// A position in the 256-bit DHT keyspace: lookup targets, content hashes, etc.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct Target(Bytes32);
 
 /// A node's identity in the public DHT keyspace.
 ///
 /// Kept separate from [`Target`] because IP-derived security rules apply to
 /// node identities, not arbitrary lookup targets.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct NodeId(Bytes32);
 
 /// XOR distance between two keyspace values.
 ///
 /// Ordering is lexicographic over the big-endian XOR bytes, so smaller values
 /// are closer.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct Distance(Bytes32);
 
 impl Target {
@@ -371,5 +376,16 @@ mod tests {
             NodeId::from_str("abc"),
             Err(ParseIdError::InvalidLength { .. })
         ));
+    }
+
+    #[test]
+    fn postcard_encoding_is_raw_key_bytes() {
+        let bytes = [0x5a; ID_LEN];
+
+        assert_eq!(postcard::to_vec(&Target::from_bytes(bytes)).unwrap(), bytes);
+        assert_eq!(postcard::to_vec(&NodeId::from_bytes(bytes)).unwrap(), bytes);
+
+        let distance: Distance = "5a".repeat(ID_LEN).parse().unwrap();
+        assert_eq!(postcard::to_vec(&distance).unwrap(), bytes);
     }
 }
