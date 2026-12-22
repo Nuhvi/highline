@@ -1,14 +1,3 @@
-//! Verify 0-RTT with raw noq (QUIC) connections.
-//!
-//! Run a server:
-//!   cargo run --release --example noq_0rtt -- server --listen 127.0.0.1:4433
-//!
-//! Run a client in another terminal:
-//!   cargo run --release --example noq_0rtt -- client --addr 127.0.0.1:4433 --ca noq-0rtt-cert.der
-//!
-//! The first round performs a full handshake. Following rounds should use 0-RTT;
-//! the server logs `is_0rtt=true` and the client prints `accepted 0-RTT`.
-
 use std::{
     fs,
     net::SocketAddr,
@@ -17,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::{Parser, Subcommand};
 use noq::{
     ClientConfig, Connection, Endpoint, PathId, ReadError, ReadToEndError, RecvStream, SendStream,
@@ -48,6 +37,9 @@ enum Cmd {
         /// Defaults to `<crate>/examples/data/noq-0rtt-cert.der`, independent of cwd.
         #[arg(long)]
         cert_out: Option<PathBuf>,
+        /// Ignore an existing self-signed identity and generate a new one.
+        #[arg(long)]
+        regenerate: bool,
         /// Refuse 0-RTT early data (useful for checking the fallback path).
         #[arg(long)]
         disable_0rtt: bool,
@@ -62,11 +54,12 @@ enum Cmd {
         server_name: String,
         /// Trusted server certificate (DER).
         /// Defaults to `<crate>/examples/data/noq-0rtt-cert.der`, independent of cwd.
-        #[arg(long, conflicts_with = "insecure")]
+        #[arg(long, conflicts_with = "pin")]
         ca: Option<PathBuf>,
-        /// Skip certificate verification (testing only).
+        /// Pin the server's self-signed certificate by its BLAKE3 fingerprint
+        /// (hex), without using a CA / trusted-certificate file.
         #[arg(long, conflicts_with = "ca")]
-        insecure: bool,
+        pin: Option<String>,
         /// Number of connections to attempt.
         #[arg(long, default_value_t = 10)]
         rounds: usize,
@@ -83,24 +76,26 @@ async fn main() -> Result<()> {
         Cmd::Server {
             listen,
             cert_out,
+            regenerate,
             disable_0rtt,
         } => {
             let cert_out = cert_out.unwrap_or_else(default_cert_path);
-            run_server(listen, cert_out, disable_0rtt).await
+            run_server(listen, cert_out, regenerate, disable_0rtt).await
         }
         Cmd::Client {
             addr,
             server_name,
             ca,
-            insecure,
+            pin,
             rounds,
         } => {
-            let ca = if insecure {
+            let ca = if pin.is_some() {
                 None
             } else {
                 Some(ca.unwrap_or_else(default_cert_path))
             };
-            run_client(addr, server_name, ca, insecure, rounds).await
+            let pin = pin.as_deref().map(parse_fingerprint).transpose()?;
+            run_client(addr, server_name, ca, pin, rounds).await
         }
     }
 }
@@ -114,14 +109,15 @@ fn default_cert_path() -> PathBuf {
         .join("noq-0rtt-cert.der")
 }
 
-async fn run_server(listen: SocketAddr, cert_out: PathBuf, disable_0rtt: bool) -> Result<()> {
-    let (cert_der, key_der) = generate_self_signed_cert()?;
-    if let Some(parent) = cert_out.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create directory {}", parent.display()))?;
-    }
-    fs::write(&cert_out, cert_der.as_ref())
-        .with_context(|| format!("failed to write certificate to {}", cert_out.display()))?;
+async fn run_server(
+    listen: SocketAddr,
+    cert_out: PathBuf,
+    regenerate: bool,
+    disable_0rtt: bool,
+) -> Result<()> {
+    let key_out = key_path_for(&cert_out);
+    let (cert_der, key_der) = load_or_generate_cert(&cert_out, &key_out, regenerate)?;
+    let fingerprint = fingerprint_hex(&cert_der);
 
     let mut tls_config = rustls::ServerConfig::builder_with_provider(ring_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -135,11 +131,13 @@ async fn run_server(listen: SocketAddr, cert_out: PathBuf, disable_0rtt: bool) -
     let server_config = ServerConfig::with_crypto(Arc::new(crypto));
 
     let endpoint = Endpoint::server(server_config, listen)?;
+    println!("[server] certificate: {}", cert_out.display());
+    println!("[server] key: {}", key_out.display());
+    println!("[server] certificate blake3 fingerprint: {fingerprint}");
     println!(
-        "[server] listening on {} (0-RTT {}), certificate written to {}",
+        "[server] listening on {} (0-RTT {})",
         endpoint.local_addr()?,
         if disable_0rtt { "disabled" } else { "enabled" },
-        cert_out.display()
     );
 
     while let Some(incoming) = endpoint.accept().await {
@@ -152,11 +150,66 @@ async fn run_server(listen: SocketAddr, cert_out: PathBuf, disable_0rtt: bool) -
     Ok(())
 }
 
+fn key_path_for(cert_out: &std::path::Path) -> PathBuf {
+    cert_out.with_extension("key.der")
+}
+
+fn load_or_generate_cert(
+    cert_out: &std::path::Path,
+    key_out: &std::path::Path,
+    regenerate: bool,
+) -> Result<(CertificateDer<'static>, PrivatePkcs8KeyDer<'static>)> {
+    if !regenerate && cert_out.exists() && key_out.exists() {
+        let cert_bytes = fs::read(cert_out)
+            .with_context(|| format!("failed to read certificate {}", cert_out.display()))?;
+        let key_bytes = fs::read(key_out)
+            .with_context(|| format!("failed to read private key {}", key_out.display()))?;
+        return Ok((
+            CertificateDer::from(cert_bytes),
+            PrivatePkcs8KeyDer::from(key_bytes),
+        ));
+    }
+
+    let (cert_der, key_der) = generate_self_signed_cert()?;
+    for path in [cert_out, key_out] {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create directory {}", parent.display()))?;
+        }
+    }
+    fs::write(cert_out, cert_der.as_ref())
+        .with_context(|| format!("failed to write certificate to {}", cert_out.display()))?;
+    fs::write(key_out, key_der.secret_pkcs8_der())
+        .with_context(|| format!("failed to write private key to {}", key_out.display()))?;
+    Ok((cert_der, key_der))
+}
+
 fn generate_self_signed_cert() -> Result<(CertificateDer<'static>, PrivatePkcs8KeyDer<'static>)> {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])?;
     let cert_der = cert.cert.der().clone();
     let key_der = PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
     Ok((cert_der, key_der))
+}
+
+fn fingerprint(cert_der: &CertificateDer<'_>) -> [u8; 32] {
+    *blake3::hash(cert_der.as_ref()).as_bytes()
+}
+
+fn fingerprint_hex(cert_der: &CertificateDer<'_>) -> String {
+    let fp = fingerprint(cert_der);
+    fp.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn parse_fingerprint(hex: &str) -> Result<[u8; 32]> {
+    if hex.len() != 64 {
+        bail!("fingerprint must be 64 hex characters, got {}", hex.len());
+    }
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)
+            .with_context(|| format!("invalid hex in fingerprint: {hex}"))?;
+    }
+    Ok(out)
 }
 
 async fn handle_incoming(incoming: noq::Incoming) -> Result<()> {
@@ -199,10 +252,10 @@ async fn run_client(
     addr: SocketAddr,
     server_name: String,
     ca: Option<PathBuf>,
-    insecure: bool,
+    pin: Option<[u8; 32]>,
     rounds: usize,
 ) -> Result<()> {
-    let endpoint = make_client_endpoint(addr, ca.as_deref(), insecure)?;
+    let endpoint = make_client_endpoint(addr, ca.as_deref(), pin)?;
 
     let mut accepted = 0usize;
     let mut rejected = 0usize;
@@ -250,13 +303,13 @@ async fn run_client(
 fn make_client_endpoint(
     addr: SocketAddr,
     ca: Option<&std::path::Path>,
-    insecure: bool,
+    pin: Option<[u8; 32]>,
 ) -> Result<Endpoint> {
-    let mut tls_config = if insecure {
+    let mut tls_config = if let Some(fingerprint) = pin {
         rustls::ClientConfig::builder_with_provider(ring_provider())
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .dangerous()
-            .with_custom_certificate_verifier(SkipServerVerification::new())
+            .with_custom_certificate_verifier(PinnedCertVerifier::new(fingerprint))
             .with_no_client_auth()
     } else {
         let ca = ca.context("missing --ca")?;
@@ -398,26 +451,40 @@ fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
-/// Dummy verifier that accepts any server certificate. Testing only.
+/// Verifies that the presented self-signed certificate has a pinned BLAKE3
+/// fingerprint, and still validates the TLS handshake signature.
 #[derive(Debug)]
-struct SkipServerVerification(Arc<rustls::crypto::CryptoProvider>);
+struct PinnedCertVerifier {
+    provider: Arc<rustls::crypto::CryptoProvider>,
+    fingerprint: [u8; 32],
+}
 
-impl SkipServerVerification {
-    fn new() -> Arc<Self> {
-        Arc::new(Self(ring_provider()))
+impl PinnedCertVerifier {
+    fn new(fingerprint: [u8; 32]) -> Arc<Self> {
+        Arc::new(Self {
+            provider: ring_provider(),
+            fingerprint,
+        })
     }
 }
 
-impl ServerCertVerifier for SkipServerVerification {
+impl ServerCertVerifier for PinnedCertVerifier {
     fn verify_server_cert(
         &self,
-        _end_entity: &CertificateDer<'_>,
+        end_entity: &CertificateDer<'_>,
         _intermediates: &[CertificateDer<'_>],
         _server_name: &ServerName<'_>,
         _ocsp_response: &[u8],
         _now: UnixTime,
     ) -> std::result::Result<ServerCertVerified, rustls::Error> {
-        Ok(ServerCertVerified::assertion())
+        let actual = fingerprint(end_entity);
+        if actual == self.fingerprint {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::General(
+                "server certificate fingerprint mismatch".into(),
+            ))
+        }
     }
 
     fn verify_tls12_signature(
@@ -430,7 +497,7 @@ impl ServerCertVerifier for SkipServerVerification {
             message,
             cert,
             dss,
-            &self.0.signature_verification_algorithms,
+            &self.provider.signature_verification_algorithms,
         )
     }
 
@@ -444,12 +511,12 @@ impl ServerCertVerifier for SkipServerVerification {
             message,
             cert,
             dss,
-            &self.0.signature_verification_algorithms,
+            &self.provider.signature_verification_algorithms,
         )
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.0
+        self.provider
             .signature_verification_algorithms
             .supported_schemes()
     }
