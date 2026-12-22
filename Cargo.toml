@@ -6,11 +6,13 @@ edition = "2024"
 [dependencies]
 anyhow = "1"
 noq = "1.7"
+portmapper = { version = "0.20.3", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 
 [dev-dependencies]
 blake3 = "1"
 clap = { version = "4.5", features = ["derive"] }
+data-encoding = "2"
 rcgen = "0.14"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
