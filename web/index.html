@@ -27,7 +27,7 @@
           <input id="k" type="number" min="1" max="64" step="1" value="8">
         </label>
         <label title="How many closest unqueried nodes the lookup queries in parallel per round">
-          <span>Alpha α</span>
+          <span>Alpha <span class="keep-case">α</span></span>
           <input id="alpha" type="number" min="1" max="64" step="1" value="3">
         </label>
         <label>
@@ -74,15 +74,20 @@
         <div class="panel-heading">
           <div>
             <h2>Routing graph</h2>
-            <p class="hint">Nodes sit on the 256-bit ID ring from 0 to 2²⁵⁶−1. Select a node, then click the ring to preview a lookup toward that target.</p>
+            <p class="hint">Nodes sit on the 256-bit ID ring. Select a node, then click the outer target ring to preview a lookup.</p>
           </div>
           <div class="legend" aria-label="Legend">
             <span><i class="legend-line route"></i>routed peer</span>
             <span><i class="legend-line candidate"></i>lookup candidate</span>
-            <span><i class="legend-line query"></i>discovery route</span>
+            <span><i class="legend-line query"></i>lookup route</span>
             <span><i class="legend-ring final"></i>closest result</span>
+            <span><i class="legend-diamond target"></i>query target</span>
             <span><i class="legend-dot current"></i>current actor</span>
           </div>
+        </div>
+        <div class="graph-toolbar">
+          <span id="target-readout" class="target-readout">Click the outer ring to place a target</span>
+          <button id="clear-target" class="text-button" type="button" hidden>Clear target <kbd>Esc</kbd></button>
         </div>
         <div id="graph" class="graph"></div>
       </section>

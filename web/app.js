@@ -15,6 +15,8 @@ const ui = {
   statAverage: $("stat-average"),
   statEvents: $("stat-events"),
   graph: $("graph"),
+  targetReadout: $("target-readout"),
+  clearTarget: $("clear-target"),
   inspector: $("inspector"),
   play: $("play"),
   back: $("back"),
@@ -48,6 +50,8 @@ const state = {
 
 const SVG_WIDTH = 760;
 const SVG_HEIGHT = 560;
+const GRAPH_CENTER_X = SVG_WIDTH / 2;
+const GRAPH_CENTER_Y = SVG_HEIGHT / 2 - 4;
 
 function escapeHtml(value) {
   return String(value)
@@ -198,6 +202,7 @@ function applyQueryFocusClasses() {
       const dense = active.length > 24;
       const averageArc = (Math.PI * 2 * RING_RADIUS) / Math.max(1, active.length);
       const compactRadius = Math.max(2.2, Math.min(12, averageArc * 0.32));
+      const startRadius = dense ? compactRadius : 24;
       const endRadius = (dense ? compactRadius : 24) + 2;
       const positions = nodePositions(active);
       const lines = [];
@@ -206,15 +211,10 @@ function applyQueryFocusClasses() {
         const from = positions.get(fromActor);
         const to = positions.get(toActor);
         if (!from || !to) continue;
-        const dx = to.x - from.x;
-        const dy = to.y - from.y;
-        const length = Math.hypot(dx, dy);
+        const length = Math.hypot(to.x - from.x, to.y - from.y);
         if (length <= endRadius) continue;
-        const ratio = (length - endRadius) / length;
-        const endX = from.x + dx * ratio;
-        const endY = from.y + dy * ratio;
         lines.push(
-          `<line class="connection knowledge-edge level-${level}" data-from="${fromActor}" data-to="${toActor}" x1="${from.x.toFixed(1)}" y1="${from.y.toFixed(1)}" x2="${endX.toFixed(1)}" y2="${endY.toFixed(1)}" marker-end="url(#query-arrow)"><title>Level ${level}: ${escapeHtml(actorLabel(fromActor))} → ${escapeHtml(actorLabel(toActor))}</title></line>`,
+          `<path class="connection knowledge-edge level-${level}" data-from="${fromActor}" data-to="${toActor}" d="${inwardPath(from, to, { startRadius, endRadius, bend: 0.28 })}" marker-end="url(#query-arrow)"><title>Level ${level}: ${escapeHtml(actorLabel(fromActor))} → ${escapeHtml(actorLabel(toActor))}</title></path>`,
         );
       }
       secondaryGroup.innerHTML = lines.join("");
@@ -358,8 +358,19 @@ async function refreshPreview() {
   renderInspector();
 }
 
+const BUCKET_COLORS = [
+  "#6b6a61",
+  "#7a6a52",
+  "#5d7069",
+  "#6a6f7d",
+  "#7a5f58",
+  "#586c76",
+  "#6f6a55",
+  "#5f6658",
+];
+
 function bucketColor(index) {
-  return `hsl(${(Number(index) * 47 + 190) % 360} 82% 64%)`;
+  return BUCKET_COLORS[Math.abs(Number(index)) % BUCKET_COLORS.length];
 }
 
 function activeActors() {
@@ -460,6 +471,7 @@ function renderStats() {
 }
 
 const RING_RADIUS = 208;
+const TARGET_RING_RADIUS = RING_RADIUS + 38;
 
 function ringFraction(identity) {
   // 13 hex digits = 52 bits, exactly representable as a JS safe integer.
@@ -467,18 +479,65 @@ function ringFraction(identity) {
 }
 
 function nodePositions(active) {
-  const centerX = SVG_WIDTH / 2;
-  const centerY = SVG_HEIGHT / 2 - 4;
   const positions = new Map();
   for (const actor of active) {
     const angle = -Math.PI / 2 + ringFraction(actor.identity) * Math.PI * 2;
     positions.set(actor.actor, {
-      x: centerX + Math.cos(angle) * RING_RADIUS,
-      y: centerY + Math.sin(angle) * RING_RADIUS,
+      x: GRAPH_CENTER_X + Math.cos(angle) * RING_RADIUS,
+      y: GRAPH_CENTER_Y + Math.sin(angle) * RING_RADIUS,
       angle,
     });
   }
   return positions;
+}
+
+// Quadratic chord bowed toward the ring center. Endpoints are trimmed back
+// from the node centers so arrowheads sit cleanly outside the node circles.
+function inwardPath(from, to, { startRadius = 0, endRadius = 0, bend = 0.24 } = {}) {
+  const midX = (from.x + to.x) / 2;
+  const midY = (from.y + to.y) / 2;
+  const controlX = midX + (GRAPH_CENTER_X - midX) * bend;
+  const controlY = midY + (GRAPH_CENTER_Y - midY) * bend;
+  const pointAt = (t) => {
+    const u = 1 - t;
+    return {
+      x: u * u * from.x + 2 * u * t * controlX + t * t * to.x,
+      y: u * u * from.y + 2 * u * t * controlY + t * t * to.y,
+    };
+  };
+  const distance = (point, node) => Math.hypot(point.x - node.x, point.y - node.y);
+
+  let startT = 0;
+  if (startRadius > 0) {
+    let low = 0;
+    let high = 1;
+    for (let index = 0; index < 18; index += 1) {
+      const mid = (low + high) / 2;
+      if (distance(pointAt(mid), from) >= startRadius) high = mid;
+      else low = mid;
+    }
+    startT = high;
+  }
+
+  let endT = 1;
+  if (endRadius > 0) {
+    let low = 0;
+    let high = 1;
+    for (let index = 0; index < 18; index += 1) {
+      const mid = (low + high) / 2;
+      if (distance(pointAt(mid), to) >= endRadius) low = mid;
+      else high = mid;
+    }
+    endT = low;
+  }
+
+  if (endT <= startT) {
+    startT = 0;
+    endT = 1;
+  }
+  const start = pointAt(startT);
+  const end = pointAt(endT);
+  return `M ${start.x.toFixed(1)} ${start.y.toFixed(1)} Q ${controlX.toFixed(1)} ${controlY.toFixed(1)} ${end.x.toFixed(1)} ${end.y.toFixed(1)}`;
 }
 
 function renderRingGuide(centerX, centerY) {
@@ -500,11 +559,11 @@ function renderRingGuide(centerX, centerY) {
   return `
     <g class="keyspace-guide">
       <title>256-bit node ID ring: 0 to 2²⁵⁶−1, increasing clockwise</title>
+      <circle class="target-track" cx="${centerX}" cy="${centerY}" r="${TARGET_RING_RADIUS}"></circle>
       <circle class="keyspace-ring" cx="${centerX}" cy="${centerY}" r="${RING_RADIUS}"></circle>
       ${ticks}
       <text class="keyspace-title" x="${centerX}" y="${centerY - 4}">256-bit ID ring</text>
       <text class="keyspace-subtitle" x="${centerX}" y="${centerY + 13}">0 → 2²⁵⁶−1 · clockwise</text>
-      <circle class="ring-hit" cx="${centerX}" cy="${centerY}" r="${RING_RADIUS}"></circle>
     </g>`;
 }
 
@@ -512,15 +571,18 @@ function targetGeometry(centerX, centerY) {
   if (state.queryTargetFraction == null) return null;
   const angle = -Math.PI / 2 + state.queryTargetFraction * Math.PI * 2;
   return {
-    x: centerX + Math.cos(angle) * RING_RADIUS,
-    y: centerY + Math.sin(angle) * RING_RADIUS,
+    angle,
+    x: centerX + Math.cos(angle) * TARGET_RING_RADIUS,
+    y: centerY + Math.sin(angle) * TARGET_RING_RADIUS,
   };
 }
 
 function renderTargetRay(centerX, centerY) {
   const point = targetGeometry(centerX, centerY);
   if (!point) return "";
-  return `<line class="query-target-ray" x1="${centerX}" y1="${centerY}" x2="${point.x.toFixed(1)}" y2="${point.y.toFixed(1)}"></line>`;
+  const keyspaceX = centerX + Math.cos(point.angle) * RING_RADIUS;
+  const keyspaceY = centerY + Math.sin(point.angle) * RING_RADIUS;
+  return `<line class="query-target-stem" x1="${keyspaceX.toFixed(1)}" y1="${keyspaceY.toFixed(1)}" x2="${point.x.toFixed(1)}" y2="${point.y.toFixed(1)}"></line>`;
 }
 
 function renderTargetMarker(centerX, centerY) {
@@ -529,9 +591,29 @@ function renderTargetMarker(centerX, centerY) {
   const hex = targetHex(state.queryTarget);
   return `
     <g class="query-target-marker" transform="translate(${point.x.toFixed(1)} ${point.y.toFixed(1)})">
-      <rect class="query-target-diamond" x="-5" y="-5" width="10" height="10" transform="rotate(45)"></rect>
-      <title>Query target 0x${hex}</title>
+      <circle class="target-marker-hit" r="12"></circle>
+      <rect class="query-target-diamond" x="-4.5" y="-4.5" width="9" height="9" transform="rotate(45)"></rect>
+      <title>Query target 0x${hex} · click to clear</title>
     </g>`;
+}
+
+function updateTargetToolbar() {
+  const active = state.queryTarget != null;
+  if (ui.clearTarget) ui.clearTarget.hidden = !active;
+  if (ui.targetReadout) {
+    ui.targetReadout.textContent = active
+      ? `Target 0x${shortHex(targetHex(state.queryTarget), 12)}`
+      : "Click the outer ring to place a target";
+  }
+}
+
+function clearQueryTarget() {
+  if (state.queryTarget == null && state.queryTargetFraction == null) return;
+  state.queryTarget = null;
+  state.queryTargetFraction = null;
+  invalidatePreviewState();
+  renderGraph();
+  renderInspector();
 }
 
 function renderGraph() {
@@ -566,7 +648,7 @@ function renderGraph() {
     const to = positions.get(targetActor);
     if (!from || !to) continue;
     lines.push(
-      `<line class="connection" x1="${from.x.toFixed(1)}" y1="${from.y.toFixed(1)}" x2="${to.x.toFixed(1)}" y2="${to.y.toFixed(1)}" stroke="${bucketColor(entry.bucket)}"><title>Bucket ${entry.bucket} · last seen at ${entry.last_seen}</title></line>`,
+      `<path class="connection" d="${inwardPath(from, to, { bend: 0.18 })}" stroke="${bucketColor(entry.bucket)}"><title>Bucket ${entry.bucket} · last seen at ${entry.last_seen}</title></path>`,
     );
   }
 
@@ -584,57 +666,55 @@ function renderGraph() {
     const from = positions.get(selected);
     const to = positions.get(candidateActor);
     lines.push(
-      `<line class="connection candidate" x1="${from.x.toFixed(1)}" y1="${from.y.toFixed(1)}" x2="${to.x.toFixed(1)}" y2="${to.y.toFixed(1)}"><title>Lookup candidate ${escapeHtml(label)}</title></line>`,
+      `<path class="connection candidate" d="${inwardPath(from, to, { bend: 0.22 })}"><title>Lookup candidate ${escapeHtml(label)}</title></path>`,
     );
   }
 
+  const startRadiusFor = (actor) => (dense ? compactRadius : actor === selected ? 28 : 24);
+  const endRadius = (dense ? compactRadius : 24) + 2;
   const discoveryLines = [];
   if (preview) {
-    const endRadius = (dense ? compactRadius : 24) + 2;
     for (const step of preview.path) {
       const from = positions.get(step.actor);
       if (!from) continue;
-      for (const child of step.discovered) {
+      step.discovered.forEach((child, childIndex) => {
         const to = positions.get(child);
-        if (!to || child === step.actor) continue;
-        const dx = to.x - from.x;
-        const dy = to.y - from.y;
-        const length = Math.hypot(dx, dy);
-        if (length <= endRadius) continue;
-        const ratio = (length - endRadius) / length;
-        const endX = from.x + dx * ratio;
-        const endY = from.y + dy * ratio;
+        if (!to || child === step.actor) return;
+        const length = Math.hypot(to.x - from.x, to.y - from.y);
+        if (length <= endRadius) return;
+        const bend = 0.24 + (childIndex % 4) * 0.035;
         discoveryLines.push(
-          `<line class="connection discovery" data-from="${step.actor}" data-to="${child}" x1="${from.x.toFixed(1)}" y1="${from.y.toFixed(1)}" x2="${endX.toFixed(1)}" y2="${endY.toFixed(1)}" marker-end="url(#query-arrow)"><title>Discovered by ${escapeHtml(actorLabel(step.actor))} · round ${step.round}</title></line>`,
+          `<path class="connection discovery" data-from="${step.actor}" data-to="${child}" d="${inwardPath(from, to, { startRadius: startRadiusFor(step.actor), endRadius, bend })}" marker-end="url(#query-arrow)"><title>Discovered by ${escapeHtml(actorLabel(step.actor))} · round ${step.round}</title></path>`,
         );
-      }
+      });
     }
   }
 
   const originLines = [];
   if (preview) {
-    const endRadius = (dense ? compactRadius : 24) + 2;
     const from = positions.get(selected);
     if (from) {
       for (const step of preview.path) {
         if (step.discoveredBy != null) continue;
         const to = positions.get(step.actor);
         if (!to || step.actor === selected) continue;
-        const dx = to.x - from.x;
-        const dy = to.y - from.y;
-        const length = Math.hypot(dx, dy);
+        const length = Math.hypot(to.x - from.x, to.y - from.y);
         if (length <= endRadius) continue;
-        const ratio = (length - endRadius) / length;
-        const endX = from.x + dx * ratio;
-        const endY = from.y + dy * ratio;
+        const bend = 0.24 + (step.actor % 4) * 0.03;
         originLines.push(
-          `<line class="connection origin-route" data-from="${selected}" data-to="${step.actor}" x1="${from.x.toFixed(1)}" y1="${from.y.toFixed(1)}" x2="${endX.toFixed(1)}" y2="${endY.toFixed(1)}" marker-end="url(#query-arrow)"><title>From ${escapeHtml(actorLabel(selected))} to ${escapeHtml(actorLabel(step.actor))}</title></line>`,
+          `<path class="connection origin-route" data-from="${selected}" data-to="${step.actor}" d="${inwardPath(from, to, { startRadius: startRadiusFor(selected), endRadius, bend })}" marker-end="url(#query-arrow)"><title>From ${escapeHtml(actorLabel(selected))} to ${escapeHtml(actorLabel(step.actor))}</title></path>`,
         );
       }
     }
   }
 
-  const nodes = active
+  const orderedActive = [...active].sort((left, right) => {
+    const leftPriority = left.actor === selected ? 2 : left.actor === frame.record.actor ? 1 : 0;
+    const rightPriority = right.actor === selected ? 2 : right.actor === frame.record.actor ? 1 : 0;
+    if (leftPriority !== rightPriority) return leftPriority - rightPriority;
+    return left.actor - right.actor;
+  });
+  const nodes = orderedActive
     .map((actor) => {
       const position = positions.get(actor.actor);
       const node = state.nodeStates.get(actor.actor);
@@ -651,18 +731,27 @@ function renderGraph() {
       let countLabel = "";
 
       if (dense) {
+        const offset = radius + 15;
+        const x = (Math.cos(position.angle) * offset).toFixed(1);
+        const y = (Math.sin(position.angle) * offset).toFixed(1);
         if (isSelected || isCurrent) {
-          const offset = radius + 15;
           const text = isSelected ? `${actor.label} · ${count}` : actor.label;
-          label = `<text class="node-label external" x="${(Math.cos(position.angle) * offset).toFixed(1)}" y="${(Math.sin(position.angle) * offset).toFixed(1)}" dominant-baseline="middle">${escapeHtml(text)}</text>`;
+          label = `<text class="node-label external" x="${x}" y="${y}" dominant-baseline="middle">${escapeHtml(text)}</text>`;
+        }
+        if (preview && finalActors.has(actor.actor) && !isSelected && !isCurrent) {
+          label += `<text class="node-label external final-label" x="${x}" y="${y}" dominant-baseline="middle">${escapeHtml(actor.label)}</text>`;
+        } else if (preview && pathActors.has(actor.actor) && !isSelected && !isCurrent) {
+          label += `<text class="node-label external query-label" x="${x}" y="${y}" dominant-baseline="middle">${escapeHtml(actor.label)}</text>`;
         }
       } else {
         label = `<text class="node-label" y="-1">${escapeHtml(actor.label)}</text>`;
         countLabel = `<text class="node-count" y="${radius + 16}">${count}</text>`;
       }
 
+      const hitRadius = dense ? Math.max(radius + 4, 10) : radius + 5;
       return `
         <g class="node${selectedClass}${currentClass}${pathClass}${finalClass}${hoverClass}" data-actor="${actor.actor}" data-node-ref="${escapeHtml(actor.label)}" transform="translate(${position.x.toFixed(1)} ${position.y.toFixed(1)})">
+          <circle class="node-hit" r="${hitRadius}"></circle>
           <circle class="node-halo" r="${radius + (dense ? 4 : 8)}"></circle>
           <circle class="node-circle" r="${radius}"></circle>
           ${label}
@@ -672,10 +761,10 @@ function renderGraph() {
     })
     .join("");
 
-  const centerX = SVG_WIDTH / 2;
-  const centerY = SVG_HEIGHT / 2 - 4;
+  const centerX = GRAPH_CENTER_X;
+  const centerY = GRAPH_CENTER_Y;
   const marker = preview
-    ? `<defs><marker id="query-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="4.8" markerHeight="4.8" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" fill="#b99cff"></path></marker></defs>`
+    ? `<defs><marker id="query-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="4.8" markerHeight="4.8" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" fill="context-stroke"></path></marker></defs>`
     : "";
   const focusActive = preview && state.queryFocusActor != null;
   ui.graph.innerHTML = `
@@ -688,11 +777,13 @@ function renderGraph() {
       <g class="origin-paths">${originLines.join("")}</g>
       <g class="secondary-routes"></g>
       <g class="nodes">${nodes}</g>
+      <circle class="target-track-hit" cx="${centerX}" cy="${centerY}" r="${TARGET_RING_RADIUS}"></circle>
       ${renderTargetMarker(centerX, centerY)}
     </svg>`;
 
   ui.graph.querySelectorAll(".node").forEach((element) => {
     element.addEventListener("click", () => {
+      stopPlayback();
       state.selectedActor = Number(element.dataset.actor);
       invalidatePreviewState();
       renderGraph();
@@ -711,10 +802,10 @@ function renderGraph() {
     });
   });
 
-  const ringHit = ui.graph.querySelector(".ring-hit");
-  if (ringHit) {
-    ringHit.addEventListener("click", (event) => {
-      const svg = ringHit.ownerSVGElement;
+  const targetHit = ui.graph.querySelector(".target-track-hit");
+  if (targetHit) {
+    targetHit.addEventListener("click", (event) => {
+      const svg = targetHit.ownerSVGElement;
       const matrix = svg?.getScreenCTM();
       if (!svg || !matrix) return;
       const point = svg.createSVGPoint();
@@ -728,10 +819,15 @@ function renderGraph() {
       stopPlayback();
       state.queryTargetFraction = fraction;
       state.queryTarget = targetFromFraction(fraction);
+      updateTargetToolbar();
       refreshPreview();
     });
   }
 
+  const targetMarker = ui.graph.querySelector(".query-target-marker");
+  if (targetMarker) targetMarker.addEventListener("click", clearQueryTarget);
+
+  updateTargetToolbar();
   applyQueryFocusClasses();
 }
 
@@ -739,13 +835,15 @@ function queryPreviewHtml(actor) {
   if (state.queryTarget == null) {
     return `
       <div class="section-title">Query preview</div>
-      <div class="empty">Click the ID ring to place a query target. The preview runs an iterative lookup from ${nodeRefHtmlForLabel(actor.label)}'s current routing view toward that target.</div>`;
+      <div class="empty">Click the outer target ring to place a query target. The preview runs an iterative lookup from ${nodeRefHtmlForLabel(actor.label)}'s current routing view toward that target.</div>`;
   }
   const preview = state.queryPreview;
   if (!preview) {
     const message = state.previewError
       ? `Rust preview failed: ${escapeHtml(state.previewError)}`
-      : "Computing lookup in Rust…";
+      : state.playing
+        ? "Preview paused during playback."
+        : "Computing lookup in Rust…";
     return `
       <div class="section-title">Query preview</div>
       <div class="empty">${message}</div>`;
@@ -825,7 +923,10 @@ function queryPreviewHtml(actor) {
       ${finalChips ? `<div class="chips">${finalChips}</div>` : '<div class="empty">No known peers to start a lookup from this node at this frame.</div>'}
       ${seenChips ? `<details class="query-seen"><summary>Seen outside final K · ${seenCount}</summary><div class="chips">${seenChips}</div></details>` : ""}
       <div class="query-subhead">Iterative path by query round</div>
-      <div class="query-note">Each round queries the α closest unqueried candidates from the whole shortlist. Rounds are query order, not distance layers: a Round 1 node can be closer than a Round 3 node if it was already known and queried early. Contacts returned earlier can be queried later.</div>
+      <details class="query-help">
+        <summary>How lookup rounds work</summary>
+        <div class="query-note">Each round queries the α closest unqueried candidates from the whole shortlist. Rounds are query order, not distance layers: a Round 1 node can be closer than a Round 3 node if it was already known and queried early. Contacts returned earlier can be queried later.</div>
+      </details>
       ${pathRounds || '<div class="empty">No nodes queried.</div>'}
       <div class="query-discovery" data-query-discovery>Hover a round to highlight its alpha batch, or a query node to show its discovery parent and returned contacts.</div>
     </div>`;
@@ -940,13 +1041,7 @@ function renderInspector() {
 
   const clearTarget = ui.inspector.querySelector("[data-clear-target]");
   if (clearTarget) {
-    clearTarget.addEventListener("click", () => {
-      state.queryTarget = null;
-      state.queryTargetFraction = null;
-      invalidatePreviewState();
-      renderGraph();
-      renderInspector();
-    });
+    clearTarget.addEventListener("click", clearQueryTarget);
   }
 
   applyQueryFocusClasses();
@@ -1057,6 +1152,13 @@ function renderEventList() {
   }
 
   ui.eventList.innerHTML = rows.join("");
+  const activeRow = ui.eventList.querySelector(".event-row.active");
+  if (activeRow) {
+    ui.eventList.scrollTop = Math.max(
+      0,
+      activeRow.offsetTop - ui.eventList.clientHeight / 2 + activeRow.offsetHeight / 2,
+    );
+  }
   ui.eventList.querySelectorAll(".event-row").forEach((button) => {
     button.addEventListener("click", () => {
       stopPlayback();
@@ -1175,6 +1277,7 @@ async function runSimulation(event) {
 }
 
 ui.controls.addEventListener("submit", runSimulation);
+ui.clearTarget.addEventListener("click", clearQueryTarget);
 ui.play.addEventListener("click", togglePlayback);
 ui.back.addEventListener("click", () => {
   stopPlayback();
@@ -1187,6 +1290,20 @@ ui.forward.addEventListener("click", () => {
 ui.scrubber.addEventListener("input", () => {
   stopPlayback();
   seek(Number(ui.scrubber.value));
+});
+
+document.addEventListener("click", (event) => {
+  if (!(event.target instanceof Element)) return;
+  const ref = event.target.closest("[data-node-ref]");
+  if (!ref || ref.closest(".node")) return;
+  const actor = state.labelToActor.get(ref.dataset.nodeRef);
+  if (actor == null) return;
+  stopPlayback();
+  state.selectedActor = actor;
+  invalidatePreviewState();
+  renderGraph();
+  renderInspector();
+  if (!state.playing && state.queryTarget != null) refreshPreview();
 });
 
 document.addEventListener("pointerover", (event) => {
@@ -1217,7 +1334,18 @@ document.addEventListener("pointerout", (event) => {
 });
 
 document.addEventListener("keydown", (event) => {
-  if (event.target instanceof HTMLInputElement || event.target instanceof HTMLSelectElement || event.target instanceof HTMLTextAreaElement) {
+  if (event.code === "Escape" && state.queryTarget != null) {
+    event.preventDefault();
+    clearQueryTarget();
+    return;
+  }
+  if (
+    event.target instanceof HTMLInputElement ||
+    event.target instanceof HTMLSelectElement ||
+    event.target instanceof HTMLTextAreaElement ||
+    event.target instanceof HTMLButtonElement ||
+    event.target instanceof HTMLElement && event.target.closest("summary, a, [contenteditable='true']")
+  ) {
     return;
   }
   if (event.code === "Space") {
@@ -1237,4 +1365,5 @@ document.addEventListener("keydown", (event) => {
 ui.play.disabled = true;
 ui.back.disabled = true;
 ui.forward.disabled = true;
+updateTargetToolbar();
 runSimulation();
