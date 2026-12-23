@@ -1,10 +1,12 @@
-pub mod fingerprint;
+pub mod core;
 pub mod id;
-pub mod ip_binding;
 pub mod node;
-pub mod rpc;
+pub mod sim;
 
-pub use fingerprint::Fingerprint;
-pub use id::{Distance, Position, Target};
-pub use node::{Node, Tick};
-pub use rpc::{NodeContact, Request, RequestBody, Response, ResponseBody, RpcError};
+pub use iroh_base::EndpointId;
+
+/// Caller-supplied monotonic simulation or protocol time.
+pub type Tick = u64;
+
+pub use id::{Distance, Target};
+pub use node::Node;
