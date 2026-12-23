@@ -603,6 +603,28 @@ kbd {
   opacity: 0.52 !important;
 }
 
+.graph svg.query-mode.bucket-focus-active .connections {
+  opacity: 1;
+}
+
+.graph svg.bucket-focus-active .connection.bucket-route {
+  stroke-opacity: 0.12;
+}
+
+.graph svg.bucket-focus-active .connection.bucket-route.focus {
+  stroke-opacity: 0.95;
+  stroke-width: 2.2;
+}
+
+.graph svg.bucket-focus-active .node {
+  opacity: 0.22 !important;
+}
+
+.graph svg.bucket-focus-active .node.bucket-focus,
+.graph svg.bucket-focus-active .node.selected {
+  opacity: 1 !important;
+}
+
 .graph .connection.candidate {
   stroke: var(--yellow);
   stroke-opacity: 0.62;
@@ -1175,6 +1197,25 @@ kbd {
 
 .bucket.full .bucket-head {
   color: var(--yellow);
+}
+
+.bucket-list.bucket-focus-active .bucket:not(.focus) {
+  opacity: 0.45;
+}
+
+.bucket.focus {
+  border-color: var(--ink);
+  background: var(--surface-2);
+}
+
+.bucket.focus .chip {
+  color: var(--surface);
+  background: var(--ink);
+  border-color: var(--ink);
+}
+
+.bucket.focus .chip .node-ref {
+  border-bottom-color: transparent;
 }
 
 .bucket-head {

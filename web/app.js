@@ -46,6 +46,7 @@ const state = {
   previewSeq: 0,
   previewError: null,
   hoveredActor: null,
+  hoveredBucket: null,
 };
 
 const SVG_WIDTH = 760;
@@ -97,6 +98,51 @@ function setHoveredActor(actor) {
   if (actor != null) {
     ui.graph.querySelector(`.node[data-actor="${actor}"]`)?.classList.add("hover-ref");
   }
+}
+
+function applyBucketFocusClasses() {
+  const bucket = state.hoveredBucket;
+  const svg = ui.graph.querySelector("svg");
+  if (svg) svg.classList.toggle("bucket-focus-active", bucket != null);
+
+  const bucketList = ui.inspector.querySelector(".bucket-list");
+  if (bucketList) bucketList.classList.toggle("bucket-focus-active", bucket != null);
+
+  ui.inspector.querySelectorAll(".bucket[data-bucket-index]").forEach((element) => {
+    const isFocused = bucket != null && Number(element.dataset.bucketIndex) === bucket;
+    element.classList.toggle("focus", isFocused);
+    element.querySelectorAll(".chip").forEach((chip) => {
+      chip.classList.toggle("focus", isFocused);
+    });
+  });
+
+  const bucketActors = new Set();
+  if (bucket != null) {
+    const node = state.nodeStates.get(state.selectedActor);
+    for (const entry of routesOf(node)) {
+      if (entry.bucket !== bucket) continue;
+      const actor = state.labelToActor.get(entry.label);
+      if (actor != null) bucketActors.add(actor);
+    }
+  }
+
+  ui.graph.querySelectorAll(".connection.bucket-route").forEach((element) => {
+    element.classList.toggle(
+      "focus",
+      bucket != null && Number(element.dataset.bucket) === bucket,
+    );
+  });
+
+  ui.graph.querySelectorAll(".node[data-actor]").forEach((element) => {
+    const actor = Number(element.dataset.actor);
+    element.classList.toggle("bucket-focus", bucket != null && bucketActors.has(actor));
+  });
+}
+
+function setHoveredBucket(bucket) {
+  if (state.hoveredBucket === bucket) return;
+  state.hoveredBucket = bucket;
+  applyBucketFocusClasses();
 }
 
 function applyQueryFocusClasses() {
@@ -648,7 +694,7 @@ function renderGraph() {
     const to = positions.get(targetActor);
     if (!from || !to) continue;
     lines.push(
-      `<path class="connection" d="${inwardPath(from, to, { bend: 0.18 })}" stroke="${bucketColor(entry.bucket)}"><title>Bucket ${entry.bucket} · last seen at ${entry.last_seen}</title></path>`,
+      `<path class="connection bucket-route" data-bucket="${entry.bucket}" d="${inwardPath(from, to, { bend: 0.18 })}" stroke="${bucketColor(entry.bucket)}"><title>Bucket ${entry.bucket} · last seen at ${entry.last_seen}</title></path>`,
     );
   }
 
@@ -963,7 +1009,7 @@ function renderInspector() {
         )
         .join("");
       return `
-        <div class="bucket${isFull ? " full" : ""}">
+        <div class="bucket${isFull ? " full" : ""}" data-bucket-index="${bucket.index}">
           <div class="bucket-head">
             <span>bucket ${bucket.index}${isFull ? " · full" : ""}</span>
             <span>${bucket.entries.length} / ${bucketSize}</span>
@@ -988,6 +1034,7 @@ function renderInspector() {
       </div>`
     : `<div class="section-title">Bootstrap lookup</div><div class="empty">No active lookup for this node.</div>`;
 
+  state.hoveredBucket = null;
   ui.inspector.innerHTML = `
     <div class="inspector-head">
       <h2>Node inspector</h2>
@@ -1006,6 +1053,12 @@ function renderInspector() {
     <div class="bucket-list">
       ${buckets || '<div class="empty">No confirmed peers yet.</div>'}
     </div>`;
+
+  ui.inspector.querySelectorAll(".bucket[data-bucket-index]").forEach((element) => {
+    const bucket = Number(element.dataset.bucketIndex);
+    element.addEventListener("pointerenter", () => setHoveredBucket(bucket));
+    element.addEventListener("pointerleave", () => setHoveredBucket(null));
+  });
 
   const queryBox = ui.inspector.querySelector(".query-box");
   if (queryBox) {
@@ -1045,6 +1098,7 @@ function renderInspector() {
   }
 
   applyQueryFocusClasses();
+  applyBucketFocusClasses();
 }
 
 function objectEntry(value) {
@@ -1245,6 +1299,7 @@ async function runSimulation(event) {
     state.queryTarget = null;
     state.queryTargetFraction = null;
     state.hoveredActor = null;
+    state.hoveredBucket = null;
     invalidatePreviewState();
     state.selectedActor = payload.actors[0]?.actor ?? null;
 
