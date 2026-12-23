@@ -19,6 +19,9 @@ use serde::{Deserialize, Serialize};
 use crate::routing::{BUCKET_SIZE, RoutingChange, RoutingSnapshot, RoutingTable};
 use crate::{Target, Tick};
 
+/// Default number of lookup queries allowed in flight per node.
+pub const DEFAULT_ALPHA: usize = 3;
+
 /// A local identifier for an outbound connection attempt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -140,7 +143,8 @@ pub enum Effect {
     CancelTimer {
         timer: TimerId,
     },
-    /// Ask `to` for up to [`BUCKET_SIZE`] nodes near `target`.
+    /// Ask `to` for up to K nodes near `target`, where K is the
+    /// simulation/protocol bucket width shared by all routing tables.
     SendQuery {
         query: QueryId,
         to: EndpointAddr,
@@ -343,11 +347,22 @@ pub struct Core {
     /// trust admission.
     contacts: BTreeMap<EndpointId, EndpointAddr>,
     routing: RoutingTable,
+    alpha: usize,
     lookup: Option<Lookup>,
 }
 
 impl Core {
     pub fn new(identity: EndpointId, connect_timeout: Tick) -> Self {
+        Self::with_params(identity, connect_timeout, BUCKET_SIZE, DEFAULT_ALPHA)
+    }
+
+    pub(crate) fn with_params(
+        identity: EndpointId,
+        connect_timeout: Tick,
+        k: usize,
+        alpha: usize,
+    ) -> Self {
+        assert!(alpha > 0, "alpha must be positive");
         Self {
             identity,
             connect_timeout,
@@ -360,7 +375,8 @@ impl Core {
             timers: BTreeMap::new(),
             sessions: BTreeMap::new(),
             contacts: BTreeMap::new(),
-            routing: RoutingTable::new(identity),
+            routing: RoutingTable::with_k(identity, k),
+            alpha,
             lookup: None,
         }
     }
@@ -702,11 +718,24 @@ impl Core {
         ranked.sort_unstable_by_key(|(id_target, _)| id_target.distance_to(&target));
         let top: Vec<EndpointId> = ranked
             .into_iter()
-            .take(BUCKET_SIZE)
+            .take(self.routing.k())
             .map(|(_, id)| id)
             .collect();
 
-        let mut initiate = Vec::new();
+        let active_dials = lookup
+            .candidates
+            .iter()
+            .filter(|id| {
+                !lookup.queried.contains(*id)
+                    && !lookup.failed.contains(*id)
+                    && self.is_dialing(**id)
+            })
+            .count();
+        let slots = self
+            .alpha
+            .saturating_sub(lookup.in_flight.len() + active_dials);
+
+        let mut eligible = Vec::new();
         let mut missing = Vec::new();
         for id in &top {
             if lookup.queried.contains(id) || lookup.failed.contains(id) {
@@ -719,7 +748,7 @@ impl Core {
                 continue;
             }
             if self.contacts.contains_key(id) {
-                initiate.push(*id);
+                eligible.push(*id);
             } else {
                 missing.push(*id);
             }
@@ -728,7 +757,7 @@ impl Core {
             lookup.failed.extend(missing);
         }
 
-        for id in initiate {
+        for id in eligible.into_iter().take(slots) {
             let peer = self.contacts[&id].clone();
             if self.has_session(id) {
                 let query = self.allocate_query();
@@ -776,7 +805,7 @@ impl Core {
 
     fn answer_contacts(&self, target: &Target, requester: EndpointId) -> Vec<EndpointAddr> {
         self.routing
-            .closest(target, BUCKET_SIZE)
+            .closest(target, self.routing.k())
             .into_iter()
             .filter(|entry| entry.id() != requester)
             .filter_map(|entry| self.contacts.get(&entry.id()).cloned())
@@ -1094,6 +1123,56 @@ mod tests {
             contacts: 0,
         }));
         assert!(core.snapshot().lookup.is_none());
+    }
+
+    #[test]
+    fn alpha_limits_concurrent_queries_independently_of_k() {
+        let mut core = Core::with_params(identity(0x01), 10, 5, 2);
+        let peers: Vec<_> = (0..4).map(|index| peer(0x10 + index)).collect();
+
+        for peer in &peers {
+            core.step(
+                0,
+                Input::Observation(Observation::InboundSessionConfirmed { peer: peer.clone() }),
+            );
+        }
+        let started = core.step(
+            1,
+            Input::Command(Command::Bootstrap {
+                seeds: peers.clone(),
+            }),
+        );
+        let sent: Vec<(QueryId, EndpointId)> = started
+            .effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::SendQuery { query, to, .. } => Some((*query, to.id)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(core.snapshot().lookup.unwrap().in_flight.len(), 2);
+
+        let (query, from) = sent[0];
+        let responded = core.step(
+            2,
+            Input::Observation(Observation::QueryResponse {
+                query,
+                from: EndpointAddr::new(from),
+                contacts: vec![],
+            }),
+        );
+        let next: Vec<_> = responded
+            .effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::SendQuery { query, to, .. } => Some((*query, to.id)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(next.len(), 1);
+        assert_ne!(next[0].0, query);
+        assert_eq!(core.snapshot().lookup.unwrap().in_flight.len(), 2);
     }
 
     #[test]

@@ -18,7 +18,10 @@ use iroh_base::{EndpointAddr, EndpointId, SecretKey};
 use serde::{Deserialize, Serialize};
 
 use crate::Tick;
-use crate::core::{self, Command, Core, CoreSnapshot, DialId, Effect, Input, Observation, TimerId};
+use crate::core::{
+    self, Command, Core, CoreSnapshot, DEFAULT_ALPHA, DialId, Effect, Input, Observation, TimerId,
+};
+use crate::routing::BUCKET_SIZE;
 
 /// Derive a simulated node identity from a deterministic 32-byte seed.
 ///
@@ -137,6 +140,8 @@ impl Ord for Queued {
 #[derive(Clone)]
 pub struct World {
     latency: Tick,
+    k: usize,
+    alpha: usize,
     now: Tick,
     actors: BTreeMap<ActorId, SimActor>,
     events: BinaryHeap<Queued>,
@@ -148,10 +153,28 @@ pub struct World {
 }
 
 impl World {
-    /// Create an empty world where every delivered event takes `latency` ticks.
+    /// Create an empty world with the default K and per-delivery latency.
     pub fn new(latency: Tick) -> Self {
+        Self::with_params(latency, BUCKET_SIZE, DEFAULT_ALPHA)
+    }
+
+    /// Create an empty world with a simulation-wide K and the default alpha.
+    pub fn with_k(latency: Tick, k: usize) -> Self {
+        Self::with_params(latency, k, DEFAULT_ALPHA)
+    }
+
+    /// Create an empty world with one simulation-wide K and lookup alpha.
+    ///
+    /// Both values are applied uniformly to every core. K controls bucket
+    /// capacity and the final closest set; alpha controls how many lookups may
+    /// be active at once. Nodes do not configure them independently.
+    pub fn with_params(latency: Tick, k: usize, alpha: usize) -> Self {
+        assert!(k > 0, "K must be positive");
+        assert!(alpha > 0, "alpha must be positive");
         Self {
             latency,
+            k,
+            alpha,
             now: 0,
             actors: BTreeMap::new(),
             events: BinaryHeap::new(),
@@ -180,7 +203,7 @@ impl World {
             SimActor {
                 address,
                 peer: identity.into(),
-                core: Core::new(identity, connect_timeout),
+                core: Core::with_params(identity, connect_timeout, self.k, self.alpha),
             },
         );
         actor
@@ -188,6 +211,14 @@ impl World {
 
     pub fn now(&self) -> Tick {
         self.now
+    }
+
+    pub fn k(&self) -> usize {
+        self.k
+    }
+
+    pub fn alpha(&self) -> usize {
+        self.alpha
     }
 
     pub fn peer(&self, actor: ActorId) -> Result<&EndpointAddr, WorldError> {
@@ -645,6 +676,21 @@ mod tests {
             );
             assert_eq!(world.core(actor).unwrap().snapshot().lookup, None);
         }
+    }
+
+    #[test]
+    fn simulation_k_and_alpha_are_shared_by_every_node() {
+        let mut world = World::with_params(5, 3, 2);
+        let alice = world.add_node(identity(1), ip(1), 20);
+        let bob = world.add_node(identity(2), ip(2), 20);
+
+        assert_eq!(world.k(), 3);
+        assert_eq!(world.alpha(), 2);
+        assert_eq!(
+            world.core(alice).unwrap().routing().snapshot().bucket_size,
+            3
+        );
+        assert_eq!(world.core(bob).unwrap().routing().snapshot().bucket_size, 3);
     }
 
     #[test]

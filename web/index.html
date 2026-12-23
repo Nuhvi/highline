@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Highline — Routing simulation</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">H</div>
+        <div>
+          <h1>Highline</h1>
+          <p>Deterministic routing &amp; bootstrap simulation</p>
+        </div>
+      </div>
+
+      <form id="controls" class="controls">
+        <label>
+          <span>Nodes</span>
+          <input id="nodes" type="number" min="2" max="200" step="1" value="60">
+        </label>
+        <label title="Simulation-wide routing bucket capacity and final closest-node count">
+          <span>K / bucket</span>
+          <input id="k" type="number" min="1" max="64" step="1" value="8">
+        </label>
+        <label title="How many closest unqueried nodes the lookup queries in parallel per round">
+          <span>Alpha α</span>
+          <input id="alpha" type="number" min="1" max="64" step="1" value="3">
+        </label>
+        <label>
+          <span>Seeds</span>
+          <input id="seeds" type="number" min="1" max="10" step="1" value="3">
+        </label>
+        <label>
+          <span>Latency</span>
+          <input id="latency" type="number" min="1" max="100" step="1" value="5">
+        </label>
+        <button id="run" type="submit">Run simulation</button>
+      </form>
+    </header>
+
+    <div id="status" class="status" role="status" aria-live="polite">
+      Loading simulation…
+    </div>
+
+    <section class="stats" aria-label="Simulation summary">
+      <article class="stat">
+        <span class="stat-label">Virtual tick</span>
+        <strong id="stat-tick">–</strong>
+      </article>
+      <article class="stat">
+        <span class="stat-label">Visible nodes</span>
+        <strong id="stat-nodes">–</strong>
+      </article>
+      <article class="stat" title="Buckets at the fixed bucket width across visible nodes">
+        <span class="stat-label">Full buckets</span>
+        <strong id="stat-full">–</strong>
+      </article>
+      <article class="stat">
+        <span class="stat-label">Average routes</span>
+        <strong id="stat-average">–</strong>
+      </article>
+      <article class="stat">
+        <span class="stat-label">Events</span>
+        <strong id="stat-events">–</strong>
+      </article>
+    </section>
+
+    <main class="workspace">
+      <section class="panel graph-panel">
+        <div class="panel-heading">
+          <div>
+            <h2>Routing graph</h2>
+            <p class="hint">Nodes sit on the 256-bit ID ring from 0 to 2²⁵⁶−1. Select a node, then click the ring to preview a lookup toward that target.</p>
+          </div>
+          <div class="legend" aria-label="Legend">
+            <span><i class="legend-line route"></i>routed peer</span>
+            <span><i class="legend-line candidate"></i>lookup candidate</span>
+            <span><i class="legend-line query"></i>discovery route</span>
+            <span><i class="legend-ring final"></i>closest result</span>
+            <span><i class="legend-dot current"></i>current actor</span>
+          </div>
+        </div>
+        <div id="graph" class="graph"></div>
+      </section>
+
+      <aside id="inspector" class="panel inspector" aria-label="Selected node"></aside>
+    </main>
+
+    <section class="panel timeline-panel">
+      <div class="timeline">
+        <button id="play" type="button" class="primary">Play</button>
+        <button id="back" type="button" title="Previous event (Left arrow)">◀</button>
+        <button id="forward" type="button" title="Next event (Right arrow)">▶</button>
+        <input id="scrubber" type="range" min="0" max="0" value="0" aria-label="Event timeline">
+        <span id="frame-counter" class="frame-counter">0 / 0</span>
+        <label class="speed-label">
+          Speed
+          <select id="speed">
+            <option value="280">0.5×</option>
+            <option value="140" selected>1×</option>
+            <option value="70">2×</option>
+            <option value="30">4×</option>
+          </select>
+        </label>
+      </div>
+
+      <div class="event-grid">
+        <div id="event-detail" class="event-detail"></div>
+        <div class="event-list-wrap">
+          <div class="event-list-title">Nearby events</div>
+          <div id="event-list" class="event-list"></div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

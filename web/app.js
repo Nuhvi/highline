@@ -1,0 +1,1172 @@
+const $ = (id) => document.getElementById(id);
+
+const ui = {
+  controls: $("controls"),
+  nodes: $("nodes"),
+  k: $("k"),
+  alpha: $("alpha"),
+  seeds: $("seeds"),
+  latency: $("latency"),
+  run: $("run"),
+  status: $("status"),
+  statTick: $("stat-tick"),
+  statNodes: $("stat-nodes"),
+  statFull: $("stat-full"),
+  statAverage: $("stat-average"),
+  statEvents: $("stat-events"),
+  graph: $("graph"),
+  inspector: $("inspector"),
+  play: $("play"),
+  back: $("back"),
+  forward: $("forward"),
+  scrubber: $("scrubber"),
+  frameCounter: $("frame-counter"),
+  speed: $("speed"),
+  eventDetail: $("event-detail"),
+  eventList: $("event-list"),
+};
+
+const state = {
+  sim: null,
+  frame: -1,
+  nodeStates: new Map(),
+  selectedActor: null,
+  playing: false,
+  timer: null,
+  idToLabel: new Map(),
+  labelToActor: new Map(),
+  actorsById: new Map(),
+  queryTarget: null,
+  queryTargetFraction: null,
+  queryPreview: null,
+  queryFocusActor: null,
+  queryFocusRound: null,
+  hoveredActor: null,
+};
+
+const SVG_WIDTH = 760;
+const SVG_HEIGHT = 560;
+
+function escapeHtml(value) {
+  return String(value)
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#039;");
+}
+
+function shortHex(value, length = 12) {
+  const text = String(value);
+  return text.length > length ? `${text.slice(0, length)}…` : text;
+}
+
+function actorLabel(actor) {
+  return state.actorsById.get(actor)?.label ?? `A${actor}`;
+}
+
+function nodeRefHtmlForLabel(label) {
+  const escaped = escapeHtml(label);
+  if (!state.labelToActor.has(label)) return escaped;
+  return `<span class="node-ref" data-node-ref="${escaped}">${escaped}</span>`;
+}
+
+function nodeRefHtml(actor) {
+  return nodeRefHtmlForLabel(actorLabel(actor));
+}
+
+function decorateNodeLabels(text) {
+  return escapeHtml(text).replace(/\bN\d+\b/g, (label) => {
+    if (!state.labelToActor.has(label)) return label;
+    return `<span class="node-ref" data-node-ref="${label}">${label}</span>`;
+  });
+}
+
+function setHoveredActor(actor) {
+  if (state.hoveredActor === actor) return;
+  state.hoveredActor = actor;
+  ui.graph.querySelectorAll(".node.hover-ref").forEach((element) => {
+    element.classList.remove("hover-ref");
+  });
+  if (actor != null) {
+    ui.graph.querySelector(`.node[data-actor="${actor}"]`)?.classList.add("hover-ref");
+  }
+}
+
+function applyQueryFocusClasses() {
+  const preview = state.queryPreview;
+  const focusActor = state.queryFocusActor;
+  const focusRound = state.queryFocusRound;
+  const focusStep =
+    focusActor == null ? null : preview?.path.find((step) => step.actor === focusActor);
+  const roundSteps =
+    focusRound == null ? [] : (preview?.path ?? []).filter((step) => step.round === focusRound);
+  const nodeMode = focusStep != null;
+  const roundMode = !nodeMode && roundSteps.length > 0;
+  const active = nodeMode || roundMode;
+  const children = new Set(nodeMode ? focusStep.discovered : []);
+  const parent = nodeMode ? focusStep.discoveredBy : null;
+  const roundActors = new Set(roundSteps.map((step) => step.actor));
+
+  const svg = ui.graph.querySelector("svg");
+  if (svg) svg.classList.toggle("query-focus-active", active);
+
+  ui.graph.querySelectorAll(".node[data-actor]").forEach((element) => {
+    const actor = Number(element.dataset.actor);
+    element.classList.toggle("query-focus-root", nodeMode && actor === focusActor);
+    element.classList.toggle("query-focus-child", nodeMode && children.has(actor));
+    element.classList.toggle(
+      "query-focus-parent",
+      nodeMode && parent != null && actor === parent && actor !== focusActor && !children.has(actor),
+    );
+    element.classList.toggle("query-focus-round", roundMode && roundActors.has(actor));
+  });
+
+  ui.graph.querySelectorAll(".connection.discovery").forEach((element) => {
+    const from = Number(element.dataset.from);
+    const to = Number(element.dataset.to);
+    element.classList.toggle(
+      "focus",
+      nodeMode && from === focusActor && children.has(to),
+    );
+    element.classList.toggle(
+      "focus-parent",
+      nodeMode && parent != null && from === parent && to === focusActor,
+    );
+  });
+
+  const box = ui.inspector.querySelector(".query-box");
+  if (box) box.classList.toggle("focus-active", active);
+
+  ui.inspector.querySelectorAll(".path-step[data-query-step]").forEach((element) => {
+    const actor = Number(element.dataset.queryStep);
+    element.classList.toggle("focus-root", nodeMode && actor === focusActor);
+    element.classList.toggle("focus-child", nodeMode && children.has(actor));
+    element.classList.toggle("focus-parent", nodeMode && parent != null && actor === parent);
+    element.classList.toggle("focus-round", roundMode && roundActors.has(actor));
+  });
+
+  const detail = ui.inspector.querySelector("[data-query-discovery]");
+  if (!detail) return;
+  if (roundMode) {
+    const nodesHtml = roundSteps
+      .map((step) => nodeRefHtmlForLabel(actorLabel(step.actor)))
+      .join(" ");
+    detail.innerHTML = `<strong>Round ${focusRound}</strong> queried ${nodesHtml}`;
+    return;
+  }
+  if (!nodeMode) {
+    detail.textContent =
+      "Hover a round to highlight its alpha batch, or a query node to show its discovery parent and returned contacts.";
+    return;
+  }
+  const label = actorLabel(focusActor);
+  const via =
+    parent == null
+      ? ""
+      : ` <span class="query-discovery-via">via ${nodeRefHtmlForLabel(actorLabel(parent))}</span>`;
+  const count = focusStep.discovered.length;
+  if (count === 0) {
+    detail.innerHTML = `<strong>${escapeHtml(label)}</strong>${via} returned no new contacts.`;
+    return;
+  }
+  const childrenHtml = focusStep.discovered
+    .map((actor) => nodeRefHtmlForLabel(actorLabel(actor)))
+    .join(" ");
+  detail.innerHTML = `<strong>${escapeHtml(label)}</strong>${via} returned ${count} new contact${count === 1 ? "" : "s"}: ${childrenHtml}`;
+}
+
+function clearQueryFocus() {
+  if (state.queryFocusActor == null && state.queryFocusRound == null) return;
+  state.queryFocusActor = null;
+  state.queryFocusRound = null;
+  applyQueryFocusClasses();
+}
+
+function setQueryFocus(actor) {
+  if (actor == null) {
+    clearQueryFocus();
+    return;
+  }
+  if (state.queryFocusActor === actor && state.queryFocusRound == null) return;
+  state.queryFocusActor = actor;
+  state.queryFocusRound = null;
+  applyQueryFocusClasses();
+}
+
+function setQueryRound(round) {
+  if (round == null) {
+    clearQueryFocus();
+    return;
+  }
+  if (state.queryFocusRound === round && state.queryFocusActor == null) return;
+  state.queryFocusActor = null;
+  state.queryFocusRound = round;
+  applyQueryFocusClasses();
+}
+
+function routesOf(node) {
+  if (!node) return [];
+  return node.buckets.flatMap((bucket) =>
+    bucket.entries.map((entry) => ({ ...entry, bucket: bucket.index })),
+  );
+}
+
+function routeCount(node) {
+  return node ? node.buckets.reduce((total, bucket) => total + bucket.entries.length, 0) : 0;
+}
+
+const TARGET_SCALE = 1n << 53n;
+const U256_LIMIT = 1n << 256n;
+
+function targetHex(target) {
+  return target.toString(16).padStart(64, "0");
+}
+
+function targetFromFraction(fraction) {
+  const prefix = BigInt(Math.floor(fraction * Number(TARGET_SCALE)));
+  return (prefix << 203n) & (U256_LIMIT - 1n);
+}
+
+function actorValue(actor) {
+  return BigInt(`0x${state.actorsById.get(actor).identity}`);
+}
+
+function rankedActors(actors, target) {
+  return [...new Set(actors)]
+    .map((actor) => ({
+      actor,
+      distance: actorValue(actor) ^ target,
+    }))
+    .sort((left, right) => {
+      if (left.distance < right.distance) return -1;
+      if (left.distance > right.distance) return 1;
+      return left.actor - right.actor;
+    });
+}
+
+function computeQueryPreview() {
+  if (!state.sim || state.queryTarget == null || state.selectedActor == null) return null;
+  const selected = state.selectedActor;
+  const target = state.queryTarget;
+  const bucketSize = state.sim.config.k;
+  const known = new Map();
+  const distances = new Map();
+
+  const distanceOf = (actor) => {
+    let distance = distances.get(actor);
+    if (distance === undefined) {
+      distance = actorValue(actor) ^ target;
+      distances.set(actor, distance);
+    }
+    return distance;
+  };
+  const rank = (actors) =>
+    [...new Set(actors)]
+      .map((actor) => ({ actor, distance: distanceOf(actor) }))
+      .sort((left, right) => {
+        if (left.distance < right.distance) return -1;
+        if (left.distance > right.distance) return 1;
+        return left.actor - right.actor;
+      });
+
+  const initial = routesOf(state.nodeStates.get(selected))
+    .map((entry) => state.labelToActor.get(entry.label))
+    .filter((actor) => actor != null && actor !== selected);
+  for (const actor of initial) {
+    if (!known.has(actor)) known.set(actor, null);
+  }
+
+  // Explore the reachable contact graph in alpha-wide best-first rounds.
+  // Small or sparse routing tables can produce a K-local minimum, so exhaust
+  // the reachable contacts first, then trim to the rounds needed to reach the
+  // final closest K nodes.
+  const alpha = state.sim.config.alpha;
+  const queried = new Set();
+  const explored = [];
+  const stepByActor = new Map();
+  let round = 0;
+  while (true) {
+    const batch = rank(known.keys())
+      .filter((entry) => !queried.has(entry.actor))
+      .slice(0, alpha);
+    if (batch.length === 0) break;
+    round += 1;
+
+    for (const next of batch) {
+      queried.add(next.actor);
+      const step = {
+        actor: next.actor,
+        distance: next.distance,
+        discoveredBy: known.get(next.actor),
+        discovered: [],
+        round,
+      };
+      explored.push(step);
+      stepByActor.set(next.actor, step);
+    }
+
+    for (const next of batch) {
+      const responder = state.nodeStates.get(next.actor);
+      const contacts = routesOf(responder)
+        .map((entry) => state.labelToActor.get(entry.label))
+        .filter((actor) => actor != null && actor !== selected && actor !== next.actor);
+      const nearest = rank(contacts).slice(0, bucketSize);
+      for (const contact of nearest) {
+        if (!known.has(contact.actor)) {
+          known.set(contact.actor, next.actor);
+          stepByActor.get(next.actor).discovered.push(contact.actor);
+        }
+      }
+    }
+  }
+
+  const final = rank(known.keys()).slice(0, bucketSize);
+  const finalActors = new Set(final.map((entry) => entry.actor));
+  let lastRound = 0;
+  for (const step of explored) {
+    if (finalActors.has(step.actor)) lastRound = step.round;
+  }
+  const path = explored.filter((step) => step.round <= lastRound);
+
+  return {
+    target,
+    targetHex: targetHex(target),
+    bucketSize,
+    alpha,
+    final,
+    path,
+    rounds: lastRound,
+  };
+}
+
+function updateQueryPreview() {
+  state.queryFocusActor = null;
+  state.queryFocusRound = null;
+  state.queryPreview = computeQueryPreview();
+}
+
+function bucketColor(index) {
+  return `hsl(${(Number(index) * 47 + 190) % 360} 82% 64%)`;
+}
+
+function activeActors() {
+  if (!state.sim) return [];
+  return state.sim.actors.filter((actor) => state.frame >= actor.added_at);
+}
+
+function currentFrame() {
+  if (!state.sim || state.frame < 0 || state.frame >= state.sim.frames.length) return null;
+  return state.sim.frames[state.frame];
+}
+
+function setStatus(text, kind = "") {
+  ui.status.textContent = text;
+  ui.status.className = `status ${kind}`.trim();
+}
+
+function stopPlayback() {
+  state.playing = false;
+  clearTimeout(state.timer);
+  state.timer = null;
+  ui.play.textContent = "Play";
+}
+
+function applyNode(node) {
+  state.nodeStates.set(node.actor, node);
+}
+
+function rebuildState(target) {
+  state.nodeStates.clear();
+  for (const node of state.sim.initial_nodes) {
+    state.nodeStates.set(node.actor, node);
+  }
+  for (let index = 0; index <= target; index += 1) {
+    applyNode(state.sim.frames[index].node);
+  }
+}
+
+function seek(target) {
+  if (!state.sim || state.sim.frames.length === 0) return;
+  const last = state.sim.frames.length - 1;
+  const next = Math.max(0, Math.min(last, Number(target)));
+  if (next <= state.frame) {
+    rebuildState(next);
+  } else {
+    for (let index = state.frame + 1; index <= next; index += 1) {
+      applyNode(state.sim.frames[index].node);
+    }
+  }
+  state.frame = next;
+
+  const active = activeActors();
+  if (state.selectedActor == null || !active.some((actor) => actor.actor === state.selectedActor)) {
+    state.selectedActor = active[0]?.actor ?? null;
+  }
+  renderAll();
+}
+
+function renderAll() {
+  if (!state.sim) return;
+  updateQueryPreview();
+  renderStats();
+  renderGraph();
+  renderInspector();
+  renderEventDetail();
+  renderEventList();
+  ui.scrubber.max = Math.max(0, state.sim.frames.length - 1);
+  ui.scrubber.value = state.frame;
+  ui.frameCounter.textContent = `${state.frame + 1} / ${state.sim.frames.length}`;
+}
+
+function renderStats() {
+  const frame = currentFrame();
+  if (!frame) return;
+  const active = activeActors();
+  const bucketSize = state.sim.config.k;
+  let fullBuckets = 0;
+  let totalRoutes = 0;
+
+  for (const actor of active) {
+    const node = state.nodeStates.get(actor.actor);
+    totalRoutes += routeCount(node);
+    if (node) {
+      for (const bucket of node.buckets) {
+        if (bucket.entries.length >= bucketSize) fullBuckets += 1;
+      }
+    }
+  }
+
+  ui.statTick.textContent = frame.record.at;
+  ui.statNodes.textContent = `${active.length} / ${state.sim.config.nodes}`;
+  ui.statFull.textContent = fullBuckets;
+  ui.statAverage.textContent = active.length
+    ? (totalRoutes / active.length).toFixed(1)
+    : "0.0";
+  ui.statEvents.textContent = state.sim.frames.length;
+}
+
+const RING_RADIUS = 208;
+
+function ringFraction(identity) {
+  // 13 hex digits = 52 bits, exactly representable as a JS safe integer.
+  return parseInt(identity.slice(0, 13), 16) / 0x10000000000000;
+}
+
+function nodePositions(active) {
+  const centerX = SVG_WIDTH / 2;
+  const centerY = SVG_HEIGHT / 2 - 4;
+  const positions = new Map();
+  for (const actor of active) {
+    const angle = -Math.PI / 2 + ringFraction(actor.identity) * Math.PI * 2;
+    positions.set(actor.actor, {
+      x: centerX + Math.cos(angle) * RING_RADIUS,
+      y: centerY + Math.sin(angle) * RING_RADIUS,
+      angle,
+    });
+  }
+  return positions;
+}
+
+function renderRingGuide(centerX, centerY) {
+  const marks = ["0", "2²⁵⁴", "2²⁵⁵", "3·2²⁵⁴"];
+  const ticks = marks
+    .map((label, index) => {
+      const angle = -Math.PI / 2 + (index * Math.PI) / 2;
+      const cos = Math.cos(angle);
+      const sin = Math.sin(angle);
+      const inner = RING_RADIUS - 5;
+      const outer = RING_RADIUS + 5;
+      const labelRadius = RING_RADIUS - 64;
+      return `
+        <line class="keyspace-tick" x1="${(centerX + cos * inner).toFixed(1)}" y1="${(centerY + sin * inner).toFixed(1)}" x2="${(centerX + cos * outer).toFixed(1)}" y2="${(centerY + sin * outer).toFixed(1)}"></line>
+        <text class="keyspace-label" x="${(centerX + cos * labelRadius).toFixed(1)}" y="${(centerY + sin * labelRadius).toFixed(1)}">${label}</text>`;
+    })
+    .join("");
+
+  return `
+    <g class="keyspace-guide">
+      <title>256-bit node ID ring: 0 to 2²⁵⁶−1, increasing clockwise</title>
+      <circle class="keyspace-ring" cx="${centerX}" cy="${centerY}" r="${RING_RADIUS}"></circle>
+      ${ticks}
+      <text class="keyspace-title" x="${centerX}" y="${centerY - 4}">256-bit ID ring</text>
+      <text class="keyspace-subtitle" x="${centerX}" y="${centerY + 13}">0 → 2²⁵⁶−1 · clockwise</text>
+      <circle class="ring-hit" cx="${centerX}" cy="${centerY}" r="${RING_RADIUS}"></circle>
+    </g>`;
+}
+
+function targetGeometry(centerX, centerY) {
+  if (state.queryTargetFraction == null) return null;
+  const angle = -Math.PI / 2 + state.queryTargetFraction * Math.PI * 2;
+  return {
+    x: centerX + Math.cos(angle) * RING_RADIUS,
+    y: centerY + Math.sin(angle) * RING_RADIUS,
+  };
+}
+
+function renderTargetRay(centerX, centerY) {
+  const point = targetGeometry(centerX, centerY);
+  if (!point) return "";
+  return `<line class="query-target-ray" x1="${centerX}" y1="${centerY}" x2="${point.x.toFixed(1)}" y2="${point.y.toFixed(1)}"></line>`;
+}
+
+function renderTargetMarker(centerX, centerY) {
+  const point = targetGeometry(centerX, centerY);
+  if (!point || state.queryTarget == null) return "";
+  const hex = targetHex(state.queryTarget);
+  return `
+    <g class="query-target-marker" transform="translate(${point.x.toFixed(1)} ${point.y.toFixed(1)})">
+      <rect class="query-target-diamond" x="-5" y="-5" width="10" height="10" transform="rotate(45)"></rect>
+      <title>Query target 0x${hex}</title>
+    </g>`;
+}
+
+function renderGraph() {
+  const active = activeActors();
+  const frame = currentFrame();
+  if (!frame || active.length === 0) {
+    ui.graph.innerHTML = `<div class="empty">No simulation frames.</div>`;
+    return;
+  }
+  const dense = active.length > 24;
+  const averageArc = (Math.PI * 2 * RING_RADIUS) / active.length;
+  const compactRadius = Math.max(2.2, Math.min(12, averageArc * 0.32));
+  const positions = nodePositions(active);
+  const selected = state.selectedActor;
+  const selectedNode = state.nodeStates.get(selected);
+  const preview = state.queryPreview;
+  const pathActors = new Set((preview?.path ?? []).map((step) => step.actor));
+  const finalActors = new Set((preview?.final ?? []).map((entry) => entry.actor));
+
+  const routed = routesOf(selectedNode);
+  const routedActors = new Set(
+    routed
+      .map((entry) => state.labelToActor.get(entry.label))
+      .filter((actor) => actor != null),
+  );
+  const lines = [];
+
+  for (const entry of routed) {
+    const targetActor = state.labelToActor.get(entry.label);
+    if (targetActor == null || targetActor === selected) continue;
+    const from = positions.get(selected);
+    const to = positions.get(targetActor);
+    if (!from || !to) continue;
+    lines.push(
+      `<line class="connection" x1="${from.x.toFixed(1)}" y1="${from.y.toFixed(1)}" x2="${to.x.toFixed(1)}" y2="${to.y.toFixed(1)}" stroke="${bucketColor(entry.bucket)}"><title>Bucket ${entry.bucket} · last seen at ${entry.last_seen}</title></line>`,
+    );
+  }
+
+  const candidates = selectedNode?.lookup?.candidates ?? [];
+  for (const label of new Set(candidates)) {
+    const candidateActor = state.labelToActor.get(label);
+    if (
+      candidateActor == null ||
+      candidateActor === selected ||
+      routedActors.has(candidateActor) ||
+      !positions.has(candidateActor)
+    ) {
+      continue;
+    }
+    const from = positions.get(selected);
+    const to = positions.get(candidateActor);
+    lines.push(
+      `<line class="connection candidate" x1="${from.x.toFixed(1)}" y1="${from.y.toFixed(1)}" x2="${to.x.toFixed(1)}" y2="${to.y.toFixed(1)}"><title>Lookup candidate ${escapeHtml(label)}</title></line>`,
+    );
+  }
+
+  const discoveryLines = [];
+  if (preview) {
+    const endRadius = (dense ? compactRadius : 24) + 2;
+    for (const step of preview.path) {
+      const from = positions.get(step.actor);
+      if (!from) continue;
+      for (const child of step.discovered) {
+        const to = positions.get(child);
+        if (!to || child === step.actor) continue;
+        const dx = to.x - from.x;
+        const dy = to.y - from.y;
+        const length = Math.hypot(dx, dy);
+        if (length <= endRadius) continue;
+        const ratio = (length - endRadius) / length;
+        const endX = from.x + dx * ratio;
+        const endY = from.y + dy * ratio;
+        discoveryLines.push(
+          `<line class="connection discovery" data-from="${step.actor}" data-to="${child}" x1="${from.x.toFixed(1)}" y1="${from.y.toFixed(1)}" x2="${endX.toFixed(1)}" y2="${endY.toFixed(1)}" marker-end="url(#query-arrow)"><title>Discovered by ${escapeHtml(actorLabel(step.actor))} · round ${step.round}</title></line>`,
+        );
+      }
+    }
+  }
+
+  const nodes = active
+    .map((actor) => {
+      const position = positions.get(actor.actor);
+      const node = state.nodeStates.get(actor.actor);
+      const count = routeCount(node);
+      const isSelected = actor.actor === selected;
+      const isCurrent = actor.actor === frame.record.actor;
+      const selectedClass = isSelected ? " selected" : "";
+      const currentClass = isCurrent ? " current" : "";
+      const pathClass = pathActors.has(actor.actor) ? " query-path" : "";
+      const finalClass = finalActors.has(actor.actor) ? " query-final" : "";
+      const hoverClass = actor.actor === state.hoveredActor ? " hover-ref" : "";
+      const radius = dense ? compactRadius + (isSelected ? 2.6 : 0) : isSelected ? 28 : 24;
+      let label = "";
+      let countLabel = "";
+
+      if (dense) {
+        if (isSelected || isCurrent) {
+          const offset = radius + 15;
+          const text = isSelected ? `${actor.label} · ${count}` : actor.label;
+          label = `<text class="node-label external" x="${(Math.cos(position.angle) * offset).toFixed(1)}" y="${(Math.sin(position.angle) * offset).toFixed(1)}" dominant-baseline="middle">${escapeHtml(text)}</text>`;
+        }
+      } else {
+        label = `<text class="node-label" y="-1">${escapeHtml(actor.label)}</text>`;
+        countLabel = `<text class="node-count" y="${radius + 16}">${count}</text>`;
+      }
+
+      return `
+        <g class="node${selectedClass}${currentClass}${pathClass}${finalClass}${hoverClass}" data-actor="${actor.actor}" data-node-ref="${escapeHtml(actor.label)}" transform="translate(${position.x.toFixed(1)} ${position.y.toFixed(1)})">
+          <circle class="node-halo" r="${radius + (dense ? 4 : 8)}"></circle>
+          <circle class="node-circle" r="${radius}"></circle>
+          ${label}
+          ${countLabel}
+          <title>${escapeHtml(actor.label)} · ${escapeHtml(actor.identity)}\nrouted peers: ${count}</title>
+        </g>`;
+    })
+    .join("");
+
+  const centerX = SVG_WIDTH / 2;
+  const centerY = SVG_HEIGHT / 2 - 4;
+  const marker = preview
+    ? `<defs><marker id="query-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="4.8" markerHeight="4.8" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" fill="#b99cff"></path></marker></defs>`
+    : "";
+  const focusActive = preview && state.queryFocusActor != null;
+  ui.graph.innerHTML = `
+    <svg class="routing-ring${dense ? " dense" : ""}${preview ? " query-mode" : ""}${focusActive ? " query-focus-active" : ""}" viewBox="0 0 ${SVG_WIDTH} ${SVG_HEIGHT}" role="img" aria-label="Nodes placed around the 256-bit ID ring with routing connections from the selected node">
+      ${marker}
+      ${renderRingGuide(centerX, centerY)}
+      ${renderTargetRay(centerX, centerY)}
+      <g class="connections">${lines.join("")}</g>
+      <g class="discovery-paths">${discoveryLines.join("")}</g>
+      <g class="nodes">${nodes}</g>
+      ${renderTargetMarker(centerX, centerY)}
+    </svg>`;
+
+  ui.graph.querySelectorAll(".node").forEach((element) => {
+    element.addEventListener("click", () => {
+      state.selectedActor = Number(element.dataset.actor);
+      updateQueryPreview();
+      renderGraph();
+      renderInspector();
+    });
+    element.addEventListener("pointerenter", () => {
+      if (!state.queryPreview) return;
+      const actor = Number(element.dataset.actor);
+      if (state.queryPreview.path.some((step) => step.actor === actor)) {
+        setQueryFocus(actor);
+      }
+    });
+    element.addEventListener("pointerleave", () => {
+      if (state.queryFocusActor != null) setQueryFocus(null);
+    });
+  });
+
+  const ringHit = ui.graph.querySelector(".ring-hit");
+  if (ringHit) {
+    ringHit.addEventListener("click", (event) => {
+      const svg = ringHit.ownerSVGElement;
+      const matrix = svg?.getScreenCTM();
+      if (!svg || !matrix) return;
+      const point = svg.createSVGPoint();
+      point.x = event.clientX;
+      point.y = event.clientY;
+      const local = point.matrixTransform(matrix.inverse());
+      let fraction =
+        (Math.atan2(local.y - centerY, local.x - centerX) + Math.PI / 2) / (Math.PI * 2);
+      fraction = ((fraction % 1) + 1) % 1;
+
+      stopPlayback();
+      state.queryTargetFraction = fraction;
+      state.queryTarget = targetFromFraction(fraction);
+      updateQueryPreview();
+      renderGraph();
+      renderInspector();
+    });
+  }
+
+  applyQueryFocusClasses();
+}
+
+function queryPreviewHtml(actor) {
+  if (state.queryTarget == null) {
+    return `
+      <div class="section-title">Query preview</div>
+      <div class="empty">Click the ID ring to place a query target. The preview runs an iterative lookup from ${nodeRefHtmlForLabel(actor.label)}'s current routing view toward that target.</div>`;
+  }
+  const preview = state.queryPreview;
+  if (!preview) return "";
+
+  const finalChips = preview.final
+    .map((entry, index) => {
+      const distance = entry.distance.toString(16).padStart(64, "0");
+      const label = actorLabel(entry.actor);
+      return `<span class="chip final" data-node-ref="${escapeHtml(label)}" title="XOR distance 0x${distance}">${index + 1}. ${escapeHtml(label)} <em class="xor-distance">0x${distance.slice(0, 8)}…</em></span>`;
+    })
+    .join("");
+  const roundMap = new Map();
+  for (const step of preview.path) {
+    if (!roundMap.has(step.round)) roundMap.set(step.round, []);
+    roundMap.get(step.round).push(step);
+  }
+  const pathRounds = [...roundMap.entries()]
+    .sort((left, right) => left[0] - right[0])
+    .map(([round, steps]) => {
+      const items = steps
+        .map((step) => {
+          const distance = step.distance.toString(16).padStart(64, "0");
+          const label = actorLabel(step.actor);
+          const via =
+            step.discoveredBy == null
+              ? "known initially"
+              : `via ${nodeRefHtml(step.discoveredBy)}`;
+          return `<span class="path-step" data-query-step="${step.actor}" data-node-ref="${escapeHtml(label)}" title="distance 0x${distance}"><span>${escapeHtml(label)}</span><em>${via}</em></span>`;
+        })
+        .join("");
+      return `
+        <div class="query-round" data-query-round="${round}">
+          <div class="query-round-label">Round ${round} · ${steps.length} queried</div>
+          <div class="query-path-list">${items}</div>
+        </div>`;
+    })
+    .join("");
+
+  return `
+    <div class="section-title">Query preview</div>
+    <div class="query-box">
+      <div class="query-head">
+        <span class="query-target-label">target <code title="0x${preview.targetHex}">0x${escapeHtml(shortHex(preview.targetHex, 12))}</code></span>
+        <div class="query-actions">
+          <button type="button" class="query-clear" data-copy-target title="Copy full 256-bit target ID">Copy target</button>
+          <button type="button" class="query-clear" data-clear-target>Clear target</button>
+        </div>
+      </div>
+      <div class="lookup-meta">
+        <span>${preview.final.length} closest</span>
+        <span>K = ${preview.bucketSize}</span>
+        <span>α = ${preview.alpha}</span>
+        <span>${preview.rounds} round${preview.rounds === 1 ? "" : "s"}</span>
+        <span>${preview.path.length} queried</span>
+      </div>
+      <div class="query-subhead" title="Ring position is numeric ID order; closest means smallest XOR distance to the target.">Closest from ${nodeRefHtmlForLabel(actor.label)}’s view · by XOR distance</div>
+      ${finalChips ? `<div class="chips">${finalChips}</div>` : '<div class="empty">No known peers to start a lookup from this node at this frame.</div>'}
+      <div class="query-subhead">Iterative path by query round</div>
+      <div class="query-note">Each round queries the α closest unqueried candidates from the whole shortlist. A contact returned in an earlier round can be selected in a later round.</div>
+      ${pathRounds || '<div class="empty">No nodes queried.</div>'}
+      <div class="query-discovery" data-query-discovery>Hover a round to highlight its alpha batch, or a query node to show its discovery parent and returned contacts.</div>
+    </div>`;
+}
+
+function renderInspector() {
+  const actor = state.actorsById.get(state.selectedActor);
+  const node = state.nodeStates.get(state.selectedActor);
+  if (!actor || !node) {
+    ui.inspector.innerHTML = `<div class="empty">Select a node to inspect its routing table.</div>`;
+    return;
+  }
+
+  const routes = routesOf(node);
+  const bucketSize = state.sim.config.k;
+  const lookupChips = (node.lookup?.candidates ?? [])
+    .map((label) => {
+      const isQueried = node.lookup.queried.includes(label);
+      const isFailed = node.lookup.failed.includes(label);
+      const className = isFailed ? " failed" : isQueried ? " queried" : "";
+      return `<span class="chip${className}" data-node-ref="${escapeHtml(label)}">${escapeHtml(label)}</span>`;
+    })
+    .join("");
+
+  const buckets = node.buckets
+    .map((bucket) => {
+      const color = bucketColor(bucket.index);
+      const width = Math.min(100, (bucket.entries.length / bucketSize) * 100);
+      const isFull = bucket.entries.length >= bucketSize;
+      const entries = bucket.entries
+        .map(
+          (entry) =>
+            `<span class="chip" data-node-ref="${escapeHtml(entry.label)}" title="last seen at tick ${entry.last_seen}">${escapeHtml(entry.label)}</span>`,
+        )
+        .join("");
+      return `
+        <div class="bucket${isFull ? " full" : ""}">
+          <div class="bucket-head">
+            <span>bucket ${bucket.index}${isFull ? " · full" : ""}</span>
+            <span>${bucket.entries.length} / ${bucketSize}</span>
+          </div>
+          <div class="bucket-bar"><i style="width:${width}%;background:${color}"></i></div>
+          <div class="chips">${entries}</div>
+        </div>`;
+    })
+    .join("");
+
+  const lookup = node.lookup
+    ? `
+      <div class="section-title">Bootstrap lookup</div>
+      <div class="lookup-box">
+        <div class="lookup-meta">
+          <span>target <code title="${escapeHtml(node.lookup.target)}">${escapeHtml(shortHex(node.lookup.target, 10))}</code></span>
+          <span>${node.lookup.queried.length} queried</span>
+          <span>${node.lookup.in_flight} in flight</span>
+          ${node.lookup.failed.length ? `<span>${node.lookup.failed.length} failed</span>` : ""}
+        </div>
+        <div class="chips">${lookupChips || '<span class="hint">No candidates yet</span>'}</div>
+      </div>`
+    : `<div class="section-title">Bootstrap lookup</div><div class="empty">No active lookup for this node.</div>`;
+
+  ui.inspector.innerHTML = `
+    <div class="inspector-head">
+      <h2>Node inspector</h2>
+      <span class="node-badge" data-node-ref="${escapeHtml(actor.label)}">${escapeHtml(actor.label)}</span>
+    </div>
+    <p class="identity" data-node-ref="${escapeHtml(actor.label)}" title="${escapeHtml(actor.identity)}">${escapeHtml(actor.identity)}</p>
+    <div class="metrics">
+      <div class="metric"><span>Routed peers</span><strong>${routes.length}</strong></div>
+      <div class="metric"><span>Buckets used</span><strong>${node.buckets.length}</strong></div>
+      <div class="metric"><span>Sessions</span><strong>${node.sessions}</strong></div>
+      <div class="metric"><span>Active dials</span><strong>${node.dials}</strong></div>
+    </div>
+    ${lookup}
+    ${queryPreviewHtml(actor)}
+    <div class="section-title">Routing buckets · width ${bucketSize}</div>
+    <div class="bucket-list">
+      ${buckets || '<div class="empty">No confirmed peers yet.</div>'}
+    </div>`;
+
+  const queryBox = ui.inspector.querySelector(".query-box");
+  if (queryBox) {
+    queryBox.addEventListener("pointerover", (event) => {
+      if (!(event.target instanceof Element)) return;
+      const step = event.target.closest(".path-step[data-query-step]");
+      if (step) {
+        setQueryFocus(Number(step.dataset.queryStep));
+        return;
+      }
+      const round = event.target.closest(".query-round[data-query-round]");
+      if (round) setQueryRound(Number(round.dataset.queryRound));
+    });
+    queryBox.addEventListener("pointerleave", clearQueryFocus);
+  }
+
+  const copyTarget = ui.inspector.querySelector("[data-copy-target]");
+  if (copyTarget) {
+    copyTarget.addEventListener("click", async () => {
+      const hex = state.queryPreview?.targetHex;
+      if (!hex) return;
+      try {
+        await navigator.clipboard.writeText(`0x${hex}`);
+        copyTarget.textContent = "Copied";
+        setTimeout(() => {
+          if (copyTarget.isConnected) copyTarget.textContent = "Copy target";
+        }, 1200);
+      } catch {
+        copyTarget.textContent = "Copy failed";
+      }
+    });
+  }
+
+  const clearTarget = ui.inspector.querySelector("[data-clear-target]");
+  if (clearTarget) {
+    clearTarget.addEventListener("click", () => {
+      state.queryTarget = null;
+      state.queryTargetFraction = null;
+      updateQueryPreview();
+      renderGraph();
+      renderInspector();
+    });
+  }
+
+  applyQueryFocusClasses();
+}
+
+function objectEntry(value) {
+  if (!value || typeof value !== "object") return ["value", value];
+  const keys = Object.keys(value);
+  if (keys.length === 0) return ["empty", null];
+  return [keys[0], value[keys[0]]];
+}
+
+function describeInput(input) {
+  const [kind, payload] = objectEntry(input);
+  const [name] = objectEntry(payload);
+  return { kind, name };
+}
+
+function changeName(value) {
+  const [name, payload] = objectEntry(value);
+  if (name === "Routing") {
+    const [nested] = objectEntry(payload);
+    return `Routing · ${nested}`;
+  }
+  return name;
+}
+
+function humanize(value) {
+  let text = JSON.stringify(value);
+  text = text.replace(/[0-9a-f]{64}/g, (match) => {
+    return state.idToLabel.get(match) ?? `${match.slice(0, 10)}…`;
+  });
+  return text.length > 280 ? `${text.slice(0, 277)}…` : text;
+}
+
+function renderEventDetail() {
+  const frame = currentFrame();
+  if (!frame) {
+    ui.eventDetail.innerHTML = `<div class="empty">No event selected.</div>`;
+    return;
+  }
+  const record = frame.record;
+  const input = describeInput(record.input);
+  const kindClass = input.kind === "Command" ? "command" : "observation";
+  const decisions = record.decisions ?? [];
+  const effects = record.effects ?? [];
+  const cause =
+    record.cause != null
+      ? `<button type="button" class="pill" data-seek="${record.cause - 1}" title="Jump to causing event">cause #${record.cause}</button>`
+      : `<span class="pill">no cause</span>`;
+
+  const decisionPills = decisions
+    .map(
+      (decision) =>
+        `<span class="pill decision" title="${escapeHtml(humanize(decision))}">${escapeHtml(changeName(decision))}</span>`,
+    )
+    .join("");
+  const effectPills = effects
+    .map(
+      (effect) =>
+        `<span class="pill effect" title="${escapeHtml(humanize(effect))}">${escapeHtml(changeName(effect))}</span>`,
+    )
+    .join("");
+
+  ui.eventDetail.innerHTML = `
+    <h3>Event #${record.id} · ${nodeRefHtml(record.actor)}</h3>
+    <div class="event-meta">
+      <span class="pill ${kindClass}">${escapeHtml(input.kind)} · ${escapeHtml(input.name)}</span>
+      <span>tick ${record.at}</span>
+      <span>revision ${record.revision}</span>
+      ${cause}
+    </div>
+    <div class="detail-lines">
+      <div><strong>Input</strong> <code>${decorateNodeLabels(humanize(record.input))}</code></div>
+      <div><strong>Decisions</strong> ${decisionPills || "<span class=\"hint\">none</span>"}</div>
+      <div><strong>Effects</strong> ${effectPills || "<span class=\"hint\">none</span>"}</div>
+    </div>
+    <details>
+      <summary>Raw event JSON</summary>
+      <pre>${decorateNodeLabels(JSON.stringify(record, null, 2))}</pre>
+    </details>`;
+
+  ui.eventDetail.querySelectorAll("[data-seek]").forEach((button) => {
+    button.addEventListener("click", () => {
+      stopPlayback();
+      seek(Number(button.dataset.seek));
+    });
+  });
+}
+
+function renderEventList() {
+  if (!state.sim) return;
+  const frames = state.sim.frames;
+  const start = Math.max(0, state.frame - 10);
+  const end = Math.min(frames.length, state.frame + 18);
+  const rows = [];
+
+  for (let index = start; index < end; index += 1) {
+    const record = frames[index].record;
+    const input = describeInput(record.input);
+    const active = index === state.frame ? " active" : "";
+    rows.push(`
+      <button type="button" class="event-row${active}" data-event="${index}">
+        <span class="event-index">#${record.id}</span>
+        <span class="event-actor">${nodeRefHtml(record.actor)}</span>
+        <span class="event-name">${escapeHtml(input.kind)} · ${escapeHtml(input.name)}</span>
+      </button>`);
+  }
+
+  ui.eventList.innerHTML = rows.join("");
+  ui.eventList.querySelectorAll(".event-row").forEach((button) => {
+    button.addEventListener("click", () => {
+      stopPlayback();
+      seek(Number(button.dataset.event));
+    });
+  });
+}
+
+function playbackTick() {
+  if (!state.playing || !state.sim) return;
+  const last = state.sim.frames.length - 1;
+  if (state.frame >= last) {
+    stopPlayback();
+    return;
+  }
+  seek(state.frame + 1);
+  state.timer = setTimeout(playbackTick, Number(ui.speed.value));
+}
+
+function togglePlayback() {
+  if (!state.sim || state.sim.frames.length === 0) return;
+  if (state.playing) {
+    stopPlayback();
+    return;
+  }
+  if (state.frame >= state.sim.frames.length - 1) {
+    seek(0);
+  }
+  state.playing = true;
+  ui.play.textContent = "Pause";
+  state.timer = setTimeout(playbackTick, Number(ui.speed.value));
+}
+
+async function runSimulation(event) {
+  if (event) event.preventDefault();
+  if (window.location.protocol === "file:") {
+    stopPlayback();
+    state.sim = null;
+    ui.play.disabled = true;
+    ui.back.disabled = true;
+    ui.forward.disabled = true;
+    ui.graph.innerHTML = `<div class="empty">Start the local server to run a simulation.</div>`;
+    ui.inspector.innerHTML = `<div class="empty">No node selected.</div>`;
+    ui.eventDetail.innerHTML = `<div class="empty">No event selected.</div>`;
+    ui.eventList.innerHTML = "";
+    setStatus(
+      "Opened as a file. Run `cargo run --example web_sim`, then open http://127.0.0.1:8080",
+      "error",
+    );
+    return;
+  }
+  stopPlayback();
+  state.sim = null;
+  ui.run.disabled = true;
+  setStatus("Running simulation…");
+
+  const params = new URLSearchParams({
+    nodes: ui.nodes.value,
+    k: ui.k.value,
+    alpha: ui.alpha.value,
+    seeds: ui.seeds.value,
+    latency: ui.latency.value,
+  });
+
+  try {
+    const response = await fetch(`api/simulate?${params.toString()}`);
+    const payload = await response.json();
+    if (!response.ok) {
+      throw new Error(payload.error ?? `request failed with ${response.status}`);
+    }
+
+    state.sim = payload;
+    state.idToLabel = new Map(payload.actors.map((actor) => [actor.identity, actor.label]));
+    state.labelToActor = new Map(payload.actors.map((actor) => [actor.label, actor.actor]));
+    state.actorsById = new Map(payload.actors.map((actor) => [actor.actor, actor]));
+    state.nodeStates = new Map(payload.initial_nodes.map((node) => [node.actor, node]));
+    state.frame = -1;
+    state.queryTarget = null;
+    state.queryTargetFraction = null;
+    state.queryPreview = null;
+    state.queryFocusActor = null;
+    state.queryFocusRound = null;
+    state.hoveredActor = null;
+    state.selectedActor = payload.actors[0]?.actor ?? null;
+
+    if (payload.frames.length === 0) {
+      throw new Error("simulation produced no events");
+    }
+
+    setStatus(
+      `${payload.config.nodes} nodes · K ${payload.config.k} · α ${payload.config.alpha} · ${payload.config.seeds} seed${payload.config.seeds === 1 ? "" : "s"} · latency ${payload.config.latency} · ${payload.frames.length} events · lookups settled: ${payload.settled ? "yes" : "no"}`,
+      payload.settled ? "ok" : "",
+    );
+    ui.play.disabled = false;
+    ui.back.disabled = false;
+    ui.forward.disabled = false;
+    seek(0);
+  } catch (error) {
+    stopPlayback();
+    state.sim = null;
+    ui.play.disabled = true;
+    ui.back.disabled = true;
+    ui.forward.disabled = true;
+    ui.graph.innerHTML = `<div class="empty">Simulation failed to load.</div>`;
+    ui.inspector.innerHTML = `<div class="empty">No node selected.</div>`;
+    ui.eventDetail.innerHTML = `<div class="empty">No event selected.</div>`;
+    ui.eventList.innerHTML = "";
+    setStatus(`Simulation failed: ${error.message}`, "error");
+  } finally {
+    ui.run.disabled = false;
+  }
+}
+
+ui.controls.addEventListener("submit", runSimulation);
+ui.play.addEventListener("click", togglePlayback);
+ui.back.addEventListener("click", () => {
+  stopPlayback();
+  seek(state.frame - 1);
+});
+ui.forward.addEventListener("click", () => {
+  stopPlayback();
+  seek(state.frame + 1);
+});
+ui.scrubber.addEventListener("input", () => {
+  stopPlayback();
+  seek(Number(ui.scrubber.value));
+});
+
+document.addEventListener("pointerover", (event) => {
+  if (!(event.target instanceof Element)) return;
+  const ref = event.target.closest("[data-node-ref]");
+  if (!ref) return;
+  const actor = state.labelToActor.get(ref.dataset.nodeRef);
+  if (actor != null) setHoveredActor(actor);
+});
+
+document.addEventListener("pointerout", (event) => {
+  if (!(event.target instanceof Element)) return;
+  const ref = event.target.closest("[data-node-ref]");
+  if (!ref) return;
+  const related =
+    event.relatedTarget instanceof Element
+      ? event.relatedTarget.closest("[data-node-ref]")
+      : null;
+  if (related === ref) return;
+  if (related) {
+    const actor = state.labelToActor.get(related.dataset.nodeRef);
+    if (actor != null) {
+      setHoveredActor(actor);
+      return;
+    }
+  }
+  setHoveredActor(null);
+});
+
+document.addEventListener("keydown", (event) => {
+  if (event.target instanceof HTMLInputElement || event.target instanceof HTMLSelectElement || event.target instanceof HTMLTextAreaElement) {
+    return;
+  }
+  if (event.code === "Space") {
+    event.preventDefault();
+    togglePlayback();
+  } else if (event.code === "ArrowLeft") {
+    event.preventDefault();
+    stopPlayback();
+    seek(state.frame - 1);
+  } else if (event.code === "ArrowRight") {
+    event.preventDefault();
+    stopPlayback();
+    seek(state.frame + 1);
+  }
+});
+
+ui.play.disabled = true;
+ui.back.disabled = true;
+ui.forward.disabled = true;
+runSimulation();

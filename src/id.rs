@@ -2,13 +2,45 @@ use std::fmt::{self, Debug, Display, Formatter};
 use std::str::FromStr;
 
 use iroh_base::EndpointId;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 pub const ID_LEN: usize = 32;
 
 /// Shared 256-bit backing representation. Public wrappers give it meaning.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct Bytes32([u8; ID_LEN]);
+
+impl Serialize for Bytes32 {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        if serializer.is_human_readable() {
+            let mut text = String::with_capacity(ID_LEN * 2);
+            for byte in self.0 {
+                use std::fmt::Write as _;
+                write!(&mut text, "{byte:02x}").expect("writing to a string cannot fail");
+            }
+            serializer.serialize_str(&text)
+        } else {
+            self.0.serialize(serializer)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Bytes32 {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        if deserializer.is_human_readable() {
+            let text = String::deserialize(deserializer)?;
+            parse_hex(&text).map(Self).map_err(serde::de::Error::custom)
+        } else {
+            <[u8; ID_LEN]>::deserialize(deserializer).map(Self)
+        }
+    }
+}
 
 impl Bytes32 {
     const ZERO: Self = Self([0; ID_LEN]);
@@ -319,6 +351,27 @@ mod tests {
             Target::from_str("abc"),
             Err(ParseIdError::InvalidLength { .. })
         ));
+    }
+
+    #[test]
+    fn json_encoding_is_hex_string() {
+        let hex = "5fbfbff10c5d6a4ec8a88e4c6ab4c28b95eee401000000000000000000000001";
+        let target: Target = hex.parse().unwrap();
+        let distance: Distance = hex.parse().unwrap();
+
+        assert_eq!(
+            serde_json::to_string(&target).unwrap(),
+            format!("\"{hex}\"")
+        );
+        assert_eq!(
+            serde_json::from_str::<Target>(&format!("\"{hex}\"")).unwrap(),
+            target
+        );
+        assert_eq!(
+            serde_json::to_string(&distance).unwrap(),
+            format!("\"{hex}\"")
+        );
+        assert!(serde_json::from_str::<Target>("\"not-hex\"").is_err());
     }
 
     #[test]

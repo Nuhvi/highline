@@ -68,15 +68,26 @@ pub struct BucketSnapshot {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RoutingTable {
     local: EndpointId,
+    k: usize,
     buckets: Vec<Vec<RoutingEntry>>,
 }
 
 impl RoutingTable {
     pub fn new(local: EndpointId) -> Self {
+        Self::with_k(local, BUCKET_SIZE)
+    }
+
+    pub(crate) fn with_k(local: EndpointId, k: usize) -> Self {
+        assert!(k > 0, "K must be positive");
         Self {
             local,
+            k,
             buckets: vec![Vec::new(); BUCKET_COUNT],
         }
+    }
+
+    pub(crate) fn k(&self) -> usize {
+        self.k
     }
 
     pub fn local(&self) -> EndpointId {
@@ -124,7 +135,7 @@ impl RoutingTable {
             };
         }
 
-        if entries.len() >= BUCKET_SIZE {
+        if entries.len() >= self.k {
             return RoutingChange::BucketFull { id, bucket };
         }
 
@@ -165,7 +176,7 @@ impl RoutingTable {
     pub fn snapshot(&self) -> RoutingSnapshot {
         RoutingSnapshot {
             local: self.local,
-            bucket_size: BUCKET_SIZE as u32,
+            bucket_size: self.k as u32,
             node_count: self.len() as u32,
             buckets: self
                 .buckets
@@ -274,6 +285,36 @@ mod tests {
             }
         );
         assert_eq!(table.len(), BUCKET_SIZE);
+    }
+
+    #[test]
+    fn custom_k_controls_bucket_capacity() {
+        let local = identity(0);
+        let mut table = RoutingTable::with_k(local, 3);
+        let mut same_bucket = Vec::new();
+        let mut seed = 1u64;
+        while same_bucket.len() < 4 {
+            let candidate = identity(seed);
+            if table.bucket_index(candidate) == Some(0) {
+                same_bucket.push(candidate);
+            }
+            seed += 1;
+        }
+
+        for (index, candidate) in same_bucket[..3].iter().enumerate() {
+            assert!(matches!(
+                table.insert(*candidate, index as Tick),
+                RoutingChange::Inserted { bucket: 0, .. }
+            ));
+        }
+        assert_eq!(
+            table.insert(same_bucket[3], 10),
+            RoutingChange::BucketFull {
+                id: same_bucket[3],
+                bucket: 0
+            }
+        );
+        assert_eq!(table.snapshot().bucket_size, 3);
     }
 
     #[test]

@@ -1000,7 +1000,6 @@ dependencies = [
  "iroh-base",
  "postcard 2.0.0-rc.5",
  "rcgen",
- "rustls",
  "serde",
  "serde_json",
  "tokio",
