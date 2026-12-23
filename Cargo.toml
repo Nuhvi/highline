@@ -6,8 +6,6 @@ edition = "2024"
 [dependencies]
 anyhow = "1"
 crc = "3"
-noq = "1.7"
-portmapper = { version = "0.20.3", default-features = false }
 postcard = { version = "=2.0.0-rc.5", features = ["std"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
 serde = { version = "1", features = ["derive"] }
