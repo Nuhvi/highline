@@ -14,13 +14,11 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::fmt;
 use std::net::IpAddr;
 
-use iroh_base::{EndpointId, SecretKey};
+use iroh_base::{EndpointAddr, EndpointId, SecretKey};
 use serde::{Deserialize, Serialize};
 
 use crate::Tick;
-use crate::core::{
-    self, Command, Core, CoreSnapshot, DialId, Effect, Input, Observation, Peer, TimerId,
-};
+use crate::core::{self, Command, Core, CoreSnapshot, DialId, Effect, Input, Observation, TimerId};
 
 /// Derive a simulated node identity from a deterministic 32-byte seed.
 ///
@@ -91,7 +89,7 @@ impl std::error::Error for WorldError {}
 #[derive(Clone, Debug)]
 struct SimActor {
     address: IpAddr,
-    peer: Peer,
+    peer: EndpointAddr,
     core: Core,
 }
 
@@ -165,10 +163,10 @@ impl World {
         }
     }
 
-    /// Add a node with its own core and a simulator-private ticket.
+    /// Add a node with its own core and endpoint ID.
     ///
-    /// The ticket encodes the actor id. It is opaque to the core and is
-    /// checked for identity consistency when dialed.
+    /// Simulated contacts use an [`EndpointAddr`] containing only the endpoint
+    /// ID. Network location remains separate world metadata.
     pub fn add_node(
         &mut self,
         identity: EndpointId,
@@ -177,12 +175,11 @@ impl World {
     ) -> ActorId {
         let actor = ActorId(self.next_actor);
         self.next_actor += 1;
-        let ticket = actor.get().to_le_bytes().to_vec();
         self.actors.insert(
             actor,
             SimActor {
                 address,
-                peer: Peer::new(identity, ticket),
+                peer: identity.into(),
                 core: Core::new(identity, connect_timeout),
             },
         );
@@ -193,7 +190,7 @@ impl World {
         self.now
     }
 
-    pub fn peer(&self, actor: ActorId) -> Result<&Peer, WorldError> {
+    pub fn peer(&self, actor: ActorId) -> Result<&EndpointAddr, WorldError> {
         self.actors
             .get(&actor)
             .map(|actor| &actor.peer)
@@ -320,7 +317,7 @@ impl World {
                     .filter(|target| {
                         self.actors
                             .get(target)
-                            .is_some_and(|state| state.peer.id() == peer.id())
+                            .is_some_and(|state| state.peer.id == peer.id)
                     });
 
                 match target {
@@ -388,6 +385,50 @@ impl World {
                 });
                 self.prune_cancelled_events();
             }
+            Effect::SendQuery { query, to, target } => {
+                let Some(target_actor) = self.resolve_peer(to) else {
+                    return;
+                };
+                if target_actor == actor || self.actors[&target_actor].peer.id != to.id {
+                    return;
+                }
+                let source_peer = self.actors[&actor].peer.clone();
+                self.schedule(
+                    at.saturating_add(self.latency),
+                    target_actor,
+                    Input::Observation(Observation::QueryReceived {
+                        query: *query,
+                        from: source_peer,
+                        target: *target,
+                    }),
+                    Some(cause),
+                    None,
+                );
+            }
+            Effect::SendQueryResponse {
+                query,
+                to,
+                contacts,
+            } => {
+                let Some(target_actor) = self.resolve_peer(to) else {
+                    return;
+                };
+                if target_actor == actor || self.actors[&target_actor].peer.id != to.id {
+                    return;
+                }
+                let source_peer = self.actors[&actor].peer.clone();
+                self.schedule(
+                    at.saturating_add(self.latency),
+                    target_actor,
+                    Input::Observation(Observation::QueryResponse {
+                        query: *query,
+                        from: source_peer,
+                        contacts: contacts.clone(),
+                    }),
+                    Some(cause),
+                    None,
+                );
+            }
         }
     }
 
@@ -399,10 +440,10 @@ impl World {
         });
     }
 
-    fn resolve_peer(&self, peer: &Peer) -> Option<ActorId> {
-        let bytes: [u8; 8] = peer.ticket().try_into().ok()?;
-        let actor = ActorId(u64::from_le_bytes(bytes));
-        self.actors.contains_key(&actor).then_some(actor)
+    fn resolve_peer(&self, peer: &EndpointAddr) -> Option<ActorId> {
+        self.actors
+            .iter()
+            .find_map(|(&actor, state)| (state.peer.id == peer.id).then_some(actor))
     }
 }
 
@@ -454,6 +495,7 @@ mod tests {
                     peer,
                     origin,
                 },
+                Decision::Routing(_),
             ] => {
                 assert_eq!(session.get(), 1);
                 assert_eq!(peer, world.peer(alice).unwrap());
@@ -475,7 +517,7 @@ mod tests {
                 record.actor == alice
                     && matches!(
                         record.decisions.as_slice(),
-                        [Decision::SessionEstablished { .. }]
+                        [Decision::SessionEstablished { .. }, Decision::Routing(_)]
                     )
             })
             .unwrap();
@@ -483,11 +525,11 @@ mod tests {
         assert_eq!(result.at, 10);
 
         let alice_session = world.core(alice).unwrap().sessions().next().unwrap().1;
-        assert_eq!(alice_session.peer().id(), identity(0x02));
+        assert_eq!(alice_session.peer().id, identity(0x02));
         assert_eq!(alice_session.origin(), SessionOrigin::Outbound);
 
         let bob_session = world.core(bob).unwrap().sessions().next().unwrap().1;
-        assert_eq!(bob_session.peer().id(), identity(0x01));
+        assert_eq!(bob_session.peer().id, identity(0x01));
         assert_eq!(bob_session.origin(), SessionOrigin::Inbound);
     }
 
@@ -514,12 +556,12 @@ mod tests {
     }
 
     #[test]
-    fn unreachable_or_mismatched_peer_fails_without_reaching_target() {
+    fn unreachable_peer_fails_without_reaching_target() {
         let mut world = World::new(4);
         let alice = world.add_node(identity(0x01), ip(1), 20);
         let bob = world.add_node(identity(0x02), ip(2), 20);
 
-        let wrong_id = Peer::new(identity(0x99), world.peer(bob).unwrap().ticket().to_vec());
+        let wrong_id = EndpointAddr::new(identity(0x99));
         world
             .command(alice, 0, Command::Connect { peer: wrong_id })
             .unwrap();
@@ -559,6 +601,50 @@ mod tests {
                 observation: StaleObservation::Timer(_)
             }]
         )));
+    }
+
+    #[test]
+    fn new_nodes_bootstrapping_from_a_few_seeds_converge_on_full_tables() {
+        let mut world = World::new(5);
+        let mut actors = Vec::new();
+        actors.push(world.add_node(identity(0), ip(1), 50));
+        while world.step().is_some() {}
+
+        for index in 1..10u8 {
+            let actor = world.add_node(identity(index), ip(index + 1), 50);
+            let mut seeds = vec![world.peer(actors[0]).unwrap().clone()];
+            if actors.len() > 1 {
+                seeds.push(world.peer(actors[1]).unwrap().clone());
+            }
+            world
+                .command(actor, world.now(), Command::Bootstrap { seeds })
+                .unwrap();
+            while world.step().is_some() {}
+            actors.push(actor);
+        }
+
+        let expected = actors.len() - 1;
+        for &actor in &actors {
+            let routed: Vec<_> = world
+                .core(actor)
+                .unwrap()
+                .routing()
+                .snapshot()
+                .buckets
+                .into_iter()
+                .flat_map(|bucket| bucket.entries)
+                .map(|entry| entry.id())
+                .collect();
+            assert_eq!(
+                routed.len(),
+                expected,
+                "actor {} has {} of {} routed peers",
+                actor.get(),
+                routed.len(),
+                expected
+            );
+            assert_eq!(world.core(actor).unwrap().snapshot().lookup, None);
+        }
     }
 
     #[test]

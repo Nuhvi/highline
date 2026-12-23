@@ -1,6 +1,6 @@
 pub mod core;
 pub mod id;
-pub mod node;
+pub mod routing;
 pub mod sim;
 
 pub use iroh_base::EndpointId;
@@ -9,4 +9,4 @@ pub use iroh_base::EndpointId;
 pub type Tick = u64;
 
 pub use id::{Distance, Target};
-pub use node::Node;
+pub use routing::{RoutingChange, RoutingEntry, RoutingSnapshot, RoutingTable};
