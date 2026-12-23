@@ -16,7 +16,7 @@ use std::net::IpAddr;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::id::{NodeId, Target};
+use crate::id::{Position, Target};
 use crate::ip_binding;
 
 /// Maximum encoded postcard message size.
@@ -28,11 +28,11 @@ pub const MAX_MESSAGE_SIZE: usize = 64 * 1024;
 /// A claimed sender and an RPC request body.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
-    /// Claimed DHT identity of the sender.
+    /// Claimed BEP42 routing position of the sender.
     ///
     /// The transport-observed source address is separate and must be checked
-    /// with [`ip_binding`] before this identity is trusted.
-    pub from: NodeId,
+    /// with [`ip_binding`].
+    pub from: Position,
     pub body: RequestBody,
 }
 
@@ -42,7 +42,7 @@ pub enum RequestBody {
 }
 
 impl Request {
-    pub fn find_node(from: NodeId, target: Target) -> Self {
+    pub fn find_node(from: Position, target: Target) -> Self {
         Self {
             from,
             body: RequestBody::FindNode { target },
@@ -66,8 +66,8 @@ impl Request {
 /// A claimed sender and an RPC response body.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Response {
-    /// Claimed DHT identity of the responder.
-    pub from: NodeId,
+    /// Claimed BEP42 routing position of the responder.
+    pub from: Position,
     pub body: ResponseBody,
 }
 
@@ -78,14 +78,14 @@ pub enum ResponseBody {
 }
 
 impl Response {
-    pub fn find_node(from: NodeId, nodes: Vec<NodeContact>) -> Self {
+    pub fn find_node(from: Position, nodes: Vec<NodeContact>) -> Self {
         Self {
             from,
             body: ResponseBody::FindNode { nodes },
         }
     }
 
-    pub fn error(from: NodeId, error: RpcError) -> Self {
+    pub fn error(from: Position, error: RpcError) -> Self {
         Self {
             from,
             body: ResponseBody::Error(error),
@@ -99,23 +99,23 @@ impl Response {
 
 /// A node returned by another node.
 ///
-/// This is an unverified candidate. In particular, `id` must not be admitted
-/// to a routing table until a direct connection to the node has completed its
-/// handshake and the observed source address has been checked.
+/// This is an unverified candidate. In particular, `position` must not be
+/// admitted to a routing table until a direct connection to the node has
+/// completed its handshake and the observed source address has been checked.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeContact {
-    pub id: NodeId,
+    pub position: Position,
     /// Opaque transport ticket bytes.
     ///
     /// The RPC layer does not interpret this value. Keeping it opaque lets the
     /// transport layer choose its own address and certificate verification
-    /// scheme without coupling it to the DHT node ID.
+    /// scheme.
     pub ticket: Vec<u8>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RpcError {
-    InvalidNodeId,
+    InvalidPosition,
 }
 
 /// Handle one decoded request without performing I/O.
@@ -125,17 +125,19 @@ pub enum RpcError {
 /// state. A transport adapter may call this for read-only requests received in
 /// 0-RTT, but must not perform state changes until the handshake is confirmed.
 pub fn handle_request(
-    local_id: NodeId,
+    local_position: Position,
     observed_ip: IpAddr,
     request: &Request,
     contacts: &[NodeContact],
 ) -> Response {
     if !request.sender_is_valid_for_ip(observed_ip) {
-        return Response::error(local_id, RpcError::InvalidNodeId);
+        return Response::error(local_position, RpcError::InvalidPosition);
     }
 
     match &request.body {
-        RequestBody::FindNode { target: _ } => Response::find_node(local_id, contacts.to_vec()),
+        RequestBody::FindNode { target: _ } => {
+            Response::find_node(local_position, contacts.to_vec())
+        }
     }
 }
 
@@ -218,8 +220,8 @@ mod tests {
 
     use crate::ip_binding::generate_for_ip;
 
-    fn node_id(byte: u8) -> NodeId {
-        NodeId::from_bytes([byte; 32])
+    fn position(byte: u8) -> Position {
+        Position::from_bytes([byte; 32])
     }
 
     fn target(byte: u8) -> Target {
@@ -228,14 +230,14 @@ mod tests {
 
     fn contact(byte: u8, ticket: &[u8]) -> NodeContact {
         NodeContact {
-            id: node_id(byte),
+            position: position(byte),
             ticket: ticket.to_vec(),
         }
     }
 
     #[test]
     fn find_node_request_roundtrip() {
-        let request = Request::find_node(node_id(0x11), target(0x22));
+        let request = Request::find_node(position(0x11), target(0x22));
         let bytes = encode_message(&request).unwrap();
 
         assert_eq!(decode_message::<Request>(&bytes).unwrap(), request);
@@ -245,7 +247,7 @@ mod tests {
     #[test]
     fn find_node_response_roundtrip() {
         let response = Response::find_node(
-            node_id(0x33),
+            position(0x33),
             vec![contact(0x44, b"hl1-ticket"), contact(0x55, b"hl1-other")],
         );
         let bytes = encode_message(&response).unwrap();
@@ -255,7 +257,7 @@ mod tests {
 
     #[test]
     fn error_response_roundtrip() {
-        let response = Response::error(node_id(0x66), RpcError::InvalidNodeId);
+        let response = Response::error(position(0x66), RpcError::InvalidPosition);
         let bytes = encode_message(&response).unwrap();
 
         assert_eq!(decode_message::<Response>(&bytes).unwrap(), response);
@@ -263,7 +265,7 @@ mod tests {
 
     #[test]
     fn find_node_request_wire_format_is_stable() {
-        let request = Request::find_node(node_id(0x11), target(0x22));
+        let request = Request::find_node(position(0x11), target(0x22));
         let bytes = encode_message(&request).unwrap();
 
         let mut expected = Vec::new();
@@ -276,7 +278,7 @@ mod tests {
 
     #[test]
     fn empty_find_node_response_wire_format_is_stable() {
-        let response = Response::find_node(node_id(0x33), Vec::new());
+        let response = Response::find_node(position(0x33), Vec::new());
         let bytes = encode_message(&response).unwrap();
 
         let mut expected = Vec::new();
@@ -303,9 +305,9 @@ mod tests {
         ));
 
         let large = Response::find_node(
-            node_id(0x33),
+            position(0x33),
             vec![NodeContact {
-                id: node_id(0x44),
+                position: position(0x44),
                 ticket: vec![0; MAX_MESSAGE_SIZE],
             }],
         );
@@ -318,7 +320,7 @@ mod tests {
 
     #[test]
     fn rejects_truncated_messages() {
-        let request = Request::find_node(node_id(0x11), target(0x22));
+        let request = Request::find_node(position(0x11), target(0x22));
         let mut bytes = encode_message(&request).unwrap();
         bytes.pop();
 
@@ -330,7 +332,7 @@ mod tests {
 
     #[test]
     fn rejects_trailing_bytes() {
-        let request = Request::find_node(node_id(0x11), target(0x22));
+        let request = Request::find_node(position(0x11), target(0x22));
         let mut bytes = encode_message(&request).unwrap();
         bytes.extend_from_slice(&[0xaa, 0xbb]);
 
@@ -351,51 +353,57 @@ mod tests {
     #[test]
     fn handler_returns_static_contacts_for_valid_sender() {
         let public_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10));
-        let local_id = generate_for_ip(public_ip, [0x77; 32]);
+        let local_position = generate_for_ip(public_ip, [0x77; 32]);
         let remote_id = generate_for_ip(public_ip, [0x55; 32]);
         let request = Request::find_node(remote_id, target(0x22));
         let contacts = vec![contact(0x44, b"hl1-ticket")];
 
-        let response = handle_request(local_id, public_ip, &request, &contacts);
+        let response = handle_request(local_position, public_ip, &request, &contacts);
 
-        assert_eq!(response, Response::find_node(local_id, contacts.clone()));
+        assert_eq!(
+            response,
+            Response::find_node(local_position, contacts.clone())
+        );
         assert!(response.sender_is_valid_for_ip(public_ip));
     }
 
     #[test]
-    fn handler_rejects_unbound_sender_identity() {
-        let local_id = node_id(0x77);
+    fn handler_rejects_unbound_sender_position() {
+        let local_position = position(0x77);
         let public_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10));
-        let request = Request::find_node(NodeId::from_bytes([0; 32]), target(0x22));
+        let request = Request::find_node(Position::from_bytes([0; 32]), target(0x22));
 
-        let response = handle_request(local_id, public_ip, &request, &[]);
+        let response = handle_request(local_position, public_ip, &request, &[]);
 
-        assert_eq!(response, Response::error(local_id, RpcError::InvalidNodeId));
+        assert_eq!(
+            response,
+            Response::error(local_position, RpcError::InvalidPosition)
+        );
     }
 
     #[test]
-    fn handler_checks_identity_against_observed_ip() {
-        let local_id = node_id(0x77);
+    fn handler_checks_position_against_observed_ip() {
+        let local_position = position(0x77);
         let bound_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10));
         let other_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20));
         let remote_id = generate_for_ip(bound_ip, [0x55; 32]);
         let request = Request::find_node(remote_id, target(0x22));
 
         assert_eq!(
-            handle_request(local_id, other_ip, &request, &[]),
-            Response::error(local_id, RpcError::InvalidNodeId)
+            handle_request(local_position, other_ip, &request, &[]),
+            Response::error(local_position, RpcError::InvalidPosition)
         );
     }
 
     #[test]
     fn local_sender_is_exempt_from_ip_binding() {
-        let local_id = node_id(0x77);
+        let local_position = position(0x77);
         let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        let request = Request::find_node(NodeId::from_bytes([0; 32]), target(0x22));
+        let request = Request::find_node(Position::from_bytes([0; 32]), target(0x22));
         let contacts = vec![contact(0x44, b"hl1-ticket")];
 
-        let response = handle_request(local_id, loopback, &request, &contacts);
+        let response = handle_request(local_position, loopback, &request, &contacts);
 
-        assert_eq!(response, Response::find_node(local_id, contacts));
+        assert_eq!(response, Response::find_node(local_position, contacts));
     }
 }

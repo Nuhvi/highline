@@ -1,15 +1,46 @@
-//! IP-derived node identity binding.
+//! IP-derived routing position binding.
 //!
-//! This follows BEP42, the BitTorrent DHT security extension: a node ID's first
-//! 21 bits and last byte must match a CRC32C of the masked source IP address and
-//! a small random value. The construction keeps IDs uniformly distributed while
-//! limiting how many IDs one address can claim.
+//! This follows BEP42, the BitTorrent DHT security extension: a node's position
+//! must have its first 21 bits and last byte match a CRC32C of the masked source
+//! IP address and a small random value. The construction keeps positions
+//! uniformly distributed while limiting how many positions one address can
+//! claim.
+//!
+//! BEP42 calls this value a node ID. Highline calls it [`Position`] to keep it
+//! separate from the stable peer [`crate::Fingerprint`].
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crc::{CRC_32_ISCSI, Crc};
 
-use crate::id::NodeId;
+use crate::fingerprint::Fingerprint;
+use crate::id::Position;
+
+/// An IP address type that can derive a routing position.
+///
+/// This is intentionally implemented only for the concrete IPv4 and IPv6
+/// address types, not for [`IpAddr`], so a structure holding a [`Position`] can
+/// choose its address family at the type level.
+pub trait IpBinding: Copy {
+    fn position_from_seed(ip: Self, seed: &[u8; 32]) -> Position;
+}
+
+impl IpBinding for Ipv4Addr {
+    fn position_from_seed(ip: Self, seed: &[u8; 32]) -> Position {
+        generate_for_ipv4(ip, *seed)
+    }
+}
+
+impl IpBinding for Ipv6Addr {
+    fn position_from_seed(ip: Self, seed: &[u8; 32]) -> Position {
+        generate_for_ipv6(ip, *seed)
+    }
+}
+
+/// Derive the canonical BEP42 position for a fingerprint and observed IP.
+pub fn derive_position<Ip: IpBinding>(fingerprint: Fingerprint, ip: Ip) -> Position {
+    Ip::position_from_seed(ip, &fingerprint.position_seed())
+}
 
 const CRC32C: Crc<u32> = Crc::<u32>::new(&CRC_32_ISCSI);
 
@@ -18,23 +49,23 @@ const IPV4_MASK: u32 = 0x030f_3fff;
 /// BEP42 IPv6 mask, applied to the high 64 bits of the address.
 const IPV6_MASK: u64 = 0x0103_070f_1f3f_7fff;
 
-pub fn generate_for_ip(ip: IpAddr, entropy: [u8; 32]) -> NodeId {
+pub fn generate_for_ip(ip: IpAddr, entropy: [u8; 32]) -> Position {
     match normalize_ip(ip) {
         IpAddr::V4(ip) => generate_for_ipv4(ip, entropy),
         IpAddr::V6(ip) => generate_for_ipv6(ip, entropy),
     }
 }
 
-pub fn generate_for_ipv4(ip: Ipv4Addr, entropy: [u8; 32]) -> NodeId {
+pub fn generate_for_ipv4(ip: Ipv4Addr, entropy: [u8; 32]) -> Position {
     let mut bytes = entropy;
     let r = bytes[31];
     let crc = ipv4_crc(ip, r);
     apply_prefix(&mut bytes, crc);
     bytes[31] = r;
-    NodeId::from_bytes(bytes)
+    Position::from_bytes(bytes)
 }
 
-pub fn generate_for_ipv6(ip: Ipv6Addr, entropy: [u8; 32]) -> NodeId {
+pub fn generate_for_ipv6(ip: Ipv6Addr, entropy: [u8; 32]) -> Position {
     if let Some(mapped) = ip.to_ipv4_mapped() {
         return generate_for_ipv4(mapped, entropy);
     }
@@ -44,17 +75,17 @@ pub fn generate_for_ipv6(ip: Ipv6Addr, entropy: [u8; 32]) -> NodeId {
     let crc = ipv6_crc(ip, r);
     apply_prefix(&mut bytes, crc);
     bytes[31] = r;
-    NodeId::from_bytes(bytes)
+    Position::from_bytes(bytes)
 }
 
-pub fn is_valid_for_ip(id: &NodeId, ip: IpAddr) -> bool {
+pub fn is_valid_for_ip(id: &Position, ip: IpAddr) -> bool {
     match normalize_ip(ip) {
         IpAddr::V4(ip) => is_valid_for_ipv4(id, ip),
         IpAddr::V6(ip) => is_valid_for_ipv6(id, ip),
     }
 }
 
-pub fn is_valid_for_ipv4(id: &NodeId, ip: Ipv4Addr) -> bool {
+pub fn is_valid_for_ipv4(id: &Position, ip: Ipv4Addr) -> bool {
     if is_local_ipv4(ip) {
         return true;
     }
@@ -64,7 +95,7 @@ pub fn is_valid_for_ipv4(id: &NodeId, ip: Ipv4Addr) -> bool {
     matches_prefix(bytes, &expected)
 }
 
-pub fn is_valid_for_ipv6(id: &NodeId, ip: Ipv6Addr) -> bool {
+pub fn is_valid_for_ipv6(id: &Position, ip: Ipv6Addr) -> bool {
     if let Some(mapped) = ip.to_ipv4_mapped() {
         return is_valid_for_ipv4(id, mapped);
     }
@@ -155,12 +186,12 @@ mod tests {
         }
     }
 
-    fn expand_20_byte_id(hex: &str) -> NodeId {
+    fn expand_20_byte_id(hex: &str) -> Position {
         let short: [u8; 20] = parse_fixed_hex(hex);
         let mut bytes = [0u8; 32];
         bytes[..19].copy_from_slice(&short[..19]);
         bytes[31] = short[19];
-        NodeId::from_bytes(bytes)
+        Position::from_bytes(bytes)
     }
 
     #[test]
@@ -197,7 +228,7 @@ mod tests {
 
             let mut wrong = id.into_bytes();
             wrong[0] ^= 0x80;
-            assert!(!is_valid_for_ipv4(&NodeId::from_bytes(wrong), ip));
+            assert!(!is_valid_for_ipv4(&Position::from_bytes(wrong), ip));
         }
     }
 
@@ -234,7 +265,7 @@ mod tests {
             Ipv4Addr::new(169, 254, 1, 1),
             Ipv4Addr::new(127, 0, 0, 1),
         ];
-        let arbitrary = NodeId::from_bytes([0; 32]);
+        let arbitrary = Position::from_bytes([0; 32]);
 
         for ip in local {
             assert!(is_local_ipv4(ip));
@@ -260,7 +291,7 @@ mod tests {
 
         let mut wrong = id.into_bytes();
         wrong[0] ^= 0x80;
-        assert!(!is_valid_for_ipv6(&NodeId::from_bytes(wrong), ip));
+        assert!(!is_valid_for_ipv6(&Position::from_bytes(wrong), ip));
     }
 
     #[test]
@@ -272,7 +303,7 @@ mod tests {
             "fc00::1".parse::<Ipv6Addr>().unwrap(),
             "fd12:3456::1".parse::<Ipv6Addr>().unwrap(),
         ];
-        let arbitrary = NodeId::from_bytes([0; 32]);
+        let arbitrary = Position::from_bytes([0; 32]);
 
         for ip in local {
             assert!(is_local_ipv6(ip), "{ip} should be local");

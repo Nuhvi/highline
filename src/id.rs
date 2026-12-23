@@ -35,13 +35,18 @@ impl Bytes32 {
 #[serde(transparent)]
 pub struct Target(Bytes32);
 
-/// A node's identity in the public DHT keyspace.
+/// A node's routing position in the 256-bit DHT keyspace.
 ///
-/// Kept separate from [`Target`] because IP-derived security rules apply to
-/// node identities, not arbitrary lookup targets.
+/// Derived from the observed IP address using BEP42 and used for XOR distance
+/// and routing placement. It changes when the observed IP changes and is
+/// separate from the stable [`crate::Fingerprint`] used for authentication and
+/// trust.
+///
+/// Kept separate from [`Target`] because IP-derived validation applies to node
+/// positions, not arbitrary lookup targets.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct NodeId(Bytes32);
+pub struct Position(Bytes32);
 
 /// XOR distance between two keyspace values.
 ///
@@ -71,7 +76,7 @@ impl Target {
     }
 }
 
-impl NodeId {
+impl Position {
     pub const fn from_bytes(bytes: [u8; ID_LEN]) -> Self {
         Self(Bytes32(bytes))
     }
@@ -93,8 +98,8 @@ impl NodeId {
     }
 }
 
-impl From<NodeId> for Target {
-    fn from(id: NodeId) -> Self {
+impl From<Position> for Target {
+    fn from(id: Position) -> Self {
         id.into_target()
     }
 }
@@ -136,15 +141,15 @@ impl Display for Target {
     }
 }
 
-impl Debug for NodeId {
+impl Debug for Position {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.write_str("NodeId(")?;
+        f.write_str("Position(")?;
         write_hex(self.as_bytes(), f)?;
         f.write_str(")")
     }
 }
 
-impl Display for NodeId {
+impl Display for Position {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         write_hex(self.as_bytes(), f)
     }
@@ -230,7 +235,7 @@ impl FromStr for Target {
     }
 }
 
-impl FromStr for NodeId {
+impl FromStr for Position {
     type Err = ParseIdError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
@@ -309,28 +314,28 @@ mod tests {
         assert_eq!(target.as_bytes(), &bytes);
         assert_eq!(target.into_bytes(), bytes);
 
-        let node_id = NodeId::from_bytes(bytes);
+        let node_id = Position::from_bytes(bytes);
         assert_eq!(node_id.as_bytes(), &bytes);
         assert_eq!(node_id.into_bytes(), bytes);
     }
 
     #[test]
-    fn node_id_converts_to_target() {
+    fn position_converts_to_target() {
         let bytes = [0x7a; ID_LEN];
-        let node_id = NodeId::from_bytes(bytes);
-        let target: Target = node_id.into();
+        let position = Position::from_bytes(bytes);
+        let target: Target = position.into();
 
         assert_eq!(target.as_bytes(), &bytes);
-        assert_eq!(node_id.distance_to(&target).leading_zeros(), 256);
+        assert_eq!(position.distance_to(&target).leading_zeros(), 256);
     }
 
     #[test]
     fn hex_roundtrip() {
         let hex = "5fbfbff10c5d6a4ec8a88e4c6ab4c28b95eee401000000000000000000000001";
-        let node_id: NodeId = hex.parse().unwrap();
+        let node_id: Position = hex.parse().unwrap();
 
         assert_eq!(node_id.to_string(), hex);
-        assert_eq!(format!("{node_id:?}"), format!("NodeId({hex})"));
+        assert_eq!(format!("{node_id:?}"), format!("Position({hex})"));
 
         let target: Target = hex.parse().unwrap();
         assert_eq!(target.to_string(), hex);
@@ -342,27 +347,27 @@ mod tests {
     #[test]
     fn invalid_hex_is_rejected() {
         assert!(matches!(
-            NodeId::from_str("abc"),
+            Position::from_str("abc"),
             Err(ParseIdError::InvalidLength {
                 expected: 64,
                 got: 3
             })
         ));
         assert!(matches!(
-            NodeId::from_str(&"z".repeat(64)),
+            Position::from_str(&"z".repeat(64)),
             Err(ParseIdError::InvalidHex { index: 0, .. })
         ));
     }
 
     #[test]
     fn unicode_id_is_rejected_without_panicking() {
-        assert!(NodeId::from_str("aéa").is_err());
+        assert!(Position::from_str("aéa").is_err());
     }
 
     #[test]
     fn plus_sign_is_not_a_hex_digit() {
         assert!(matches!(
-            NodeId::from_str(&"+0".repeat(32)),
+            Position::from_str(&"+0".repeat(32)),
             Err(ParseIdError::InvalidHex {
                 index: 0,
                 byte: b'+'
@@ -373,7 +378,7 @@ mod tests {
     #[test]
     fn odd_number_of_characters_is_rejected() {
         assert!(matches!(
-            NodeId::from_str("abc"),
+            Position::from_str("abc"),
             Err(ParseIdError::InvalidLength { .. })
         ));
     }
@@ -383,7 +388,10 @@ mod tests {
         let bytes = [0x5a; ID_LEN];
 
         assert_eq!(postcard::to_vec(&Target::from_bytes(bytes)).unwrap(), bytes);
-        assert_eq!(postcard::to_vec(&NodeId::from_bytes(bytes)).unwrap(), bytes);
+        assert_eq!(
+            postcard::to_vec(&Position::from_bytes(bytes)).unwrap(),
+            bytes
+        );
 
         let distance: Distance = "5a".repeat(ID_LEN).parse().unwrap();
         assert_eq!(postcard::to_vec(&distance).unwrap(), bytes);
