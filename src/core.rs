@@ -477,6 +477,7 @@ impl Core {
                     lookup.candidates.insert(seed.id);
                 }
                 let seed_count = lookup.candidates.len();
+                lookup.candidates.insert(self.identity);
                 self.lookup = Some(lookup);
                 outcome.decisions.push(Decision::LookupStarted {
                     target,
@@ -738,6 +739,9 @@ impl Core {
         let mut eligible = Vec::new();
         let mut missing = Vec::new();
         for id in &top {
+            if *id == self.identity {
+                continue;
+            }
             if lookup.queried.contains(id) || lookup.failed.contains(id) {
                 continue;
             }
@@ -783,12 +787,14 @@ impl Core {
             return;
         };
         let all_terminal = top.iter().all(|id| {
-            lookup.queried.contains(id)
+            *id == self.identity
+                || lookup.queried.contains(id)
                 || lookup.failed.contains(id)
                 || !self.contacts.contains_key(id)
         });
         let dialing = top.iter().any(|id| {
-            !lookup.queried.contains(id)
+            *id != self.identity
+                && !lookup.queried.contains(id)
                 && !lookup.failed.contains(id)
                 && self.contacts.contains_key(id)
                 && self.is_dialing(*id)

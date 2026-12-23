@@ -752,14 +752,17 @@ function queryPreviewHtml(actor) {
   }
 
   const sourceVia = `${nodeRefHtmlForLabel(actor.label)} table`;
+  const entryVia = (entry) => {
+    if (entry.actor === actor.actor) return "this node";
+    return entry.discoveredBy == null
+      ? `via ${sourceVia}`
+      : `via ${nodeRefHtml(entry.discoveredBy)}`;
+  };
   const finalChips = preview.final
     .map((entry, index) => {
       const distance = String(entry.distance);
       const label = actorLabel(entry.actor);
-      const via =
-        entry.discoveredBy == null
-          ? `via ${sourceVia}`
-          : `via ${nodeRefHtml(entry.discoveredBy)}`;
+      const via = entryVia(entry);
       return `<span class="chip final" data-node-ref="${escapeHtml(label)}" title="ring distance 0x${distance}">${index + 1}. ${escapeHtml(label)} <em class="ring-distance">0x${distance.slice(0, 8)}…</em><em class="chip-via">${via}</em></span>`;
     })
     .join("");
@@ -769,10 +772,7 @@ function queryPreviewHtml(actor) {
       const rank = preview.final.length + offset + 1;
       const distance = String(entry.distance);
       const label = actorLabel(entry.actor);
-      const via =
-        entry.discoveredBy == null
-          ? `via ${sourceVia}`
-          : `via ${nodeRefHtml(entry.discoveredBy)}`;
+      const via = entryVia(entry);
       return `<span class="chip seen" data-node-ref="${escapeHtml(label)}" title="Rank ${rank} by ring distance · 0x${distance}">#${rank} ${escapeHtml(label)} <em class="ring-distance">0x${distance.slice(0, 8)}…</em><em class="chip-via">${via}</em></span>`;
     })
     .join("");

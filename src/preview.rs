@@ -75,6 +75,7 @@ pub fn lookup_preview(
     };
 
     let mut known: BTreeMap<EndpointId, Option<EndpointId>> = BTreeMap::new();
+    known.insert(source, None);
     for node in routes.get(&source).into_iter().flatten().copied() {
         if node != source {
             known.entry(node).or_insert(None);
@@ -91,7 +92,7 @@ pub fn lookup_preview(
             known
                 .keys()
                 .copied()
-                .filter(|node| !queried.contains(node))
+                .filter(|node| *node != source && !queried.contains(node))
                 .collect(),
         )
         .into_iter()
@@ -221,14 +222,37 @@ mod tests {
     }
 
     #[test]
-    fn empty_source_table_returns_empty_preview() {
+    fn empty_source_table_still_returns_source() {
         let source = identity(1);
+        let target = Target::from(identity(2));
         let routes = BTreeMap::new();
-        let preview = lookup_preview(source, Target::from(identity(2)), &routes, 3, 2);
+        let preview = lookup_preview(source, target, &routes, 3, 2);
 
         assert_eq!(preview.rounds, 0);
-        assert!(preview.final_nodes.is_empty());
+        assert_eq!(preview.final_nodes.len(), 1);
+        assert_eq!(preview.final_nodes[0].node, source);
+        assert_eq!(
+            preview.final_nodes[0].distance,
+            node_distance(source, &target)
+        );
+        assert_eq!(preview.final_nodes[0].discovered_by, None);
+        assert_eq!(preview.seen.len(), 1);
         assert!(preview.path.is_empty());
+    }
+
+    #[test]
+    fn source_is_ranked_but_never_queried() {
+        let nodes: Vec<EndpointId> = (1..=5).map(identity).collect();
+        let source = nodes[0];
+        let mut routes = BTreeMap::new();
+        routes.insert(source, nodes[1..].to_vec());
+        let target = Target::from(source);
+        let preview = lookup_preview(source, target, &routes, 4, 2);
+
+        assert_eq!(preview.final_nodes[0].node, source);
+        assert_eq!(preview.final_nodes[0].distance.leading_zeros(), 256);
+        assert!(preview.path.iter().all(|step| step.node != source));
+        assert!(preview.seen.iter().any(|entry| entry.node == source));
     }
 
     #[test]
@@ -248,7 +272,7 @@ mod tests {
         let target = Target::from(nodes[7]);
         let preview = lookup_preview(source, target, &routes, 3, 2);
 
-        let mut expected: Vec<(Distance, EndpointId)> = nodes[1..]
+        let mut expected: Vec<(Distance, EndpointId)> = nodes
             .iter()
             .map(|node| (node_distance(*node, &target), *node))
             .collect();
@@ -260,7 +284,7 @@ mod tests {
         let actual: Vec<EndpointId> = preview.final_nodes.iter().map(|entry| entry.node).collect();
 
         assert_eq!(actual, expected);
-        assert_eq!(preview.seen.len(), 7);
+        assert_eq!(preview.seen.len(), 8);
         assert_eq!(preview.final_nodes, preview.seen[..3]);
         assert_eq!(preview.k, 3);
         assert_eq!(preview.alpha, 2);
