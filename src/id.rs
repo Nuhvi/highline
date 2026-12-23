@@ -45,12 +45,51 @@ impl<'de> Deserialize<'de> for Bytes32 {
 impl Bytes32 {
     const ZERO: Self = Self([0; ID_LEN]);
 
-    fn xor(&self, other: &Self) -> Self {
+    fn abs_diff(&self, other: &Self) -> Self {
+        let (greater, lesser) = if self.0 >= other.0 {
+            (&self.0, &other.0)
+        } else {
+            (&other.0, &self.0)
+        };
         let mut out = [0u8; ID_LEN];
-        for (slot, (a, b)) in out.iter_mut().zip(self.0.iter().zip(other.0.iter())) {
-            *slot = a ^ b;
+        let mut borrow = 0u16;
+        for index in (0..ID_LEN).rev() {
+            let lhs = u16::from(greater[index]);
+            let rhs = u16::from(lesser[index]) + borrow;
+            if lhs >= rhs {
+                out[index] = (lhs - rhs) as u8;
+                borrow = 0;
+            } else {
+                out[index] = (lhs + 256 - rhs) as u8;
+                borrow = 1;
+            }
         }
         Self(out)
+    }
+
+    /// Two's-complement negation modulo 2^256.
+    fn wrapping_neg(&self) -> Self {
+        let mut out = [0u8; ID_LEN];
+        let mut carry = 1u16;
+        for index in (0..ID_LEN).rev() {
+            let sum = u16::from(!self.0[index]) + carry;
+            out[index] = sum as u8;
+            carry = sum >> 8;
+        }
+        Self(out)
+    }
+
+    fn ring_distance(&self, other: &Self) -> Self {
+        let forward = self.abs_diff(other);
+        if forward == Self::ZERO {
+            return forward;
+        }
+        let backward = forward.wrapping_neg();
+        if forward < backward {
+            forward
+        } else {
+            backward
+        }
     }
 
     fn leading_zeros(&self) -> u16 {
@@ -64,15 +103,16 @@ impl Bytes32 {
 }
 
 /// A value in the 256-bit DHT keyspace: lookup targets, content hashes, and
-/// the keyspace location of an [`EndpointId`].
+/// the keyspace location of an [`EndpointId`] on the numeric ring.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Target(Bytes32);
 
-/// XOR distance between two keyspace values.
+/// Circular distance between two keyspace values on the numeric ring.
 ///
-/// Ordering is lexicographic over the big-endian XOR bytes, so smaller values
-/// are closer.
+/// This is the length of the shorter numeric arc between the two IDs, so
+/// smaller values are closer both clockwise and counterclockwise. Ordering is
+/// lexicographic over the big-endian bytes.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Distance(Bytes32);
@@ -93,7 +133,7 @@ impl Target {
     }
 
     pub fn distance_to(&self, other: &Self) -> Distance {
-        Distance(self.0.xor(&other.0))
+        Distance(self.0.ring_distance(&other.0))
     }
 }
 
@@ -104,7 +144,12 @@ impl From<EndpointId> for Target {
 }
 
 impl Distance {
-    pub const MAX: Self = Self(Bytes32([u8::MAX; ID_LEN]));
+    /// Largest possible ring distance: half the ring (0x8000…0000).
+    pub const MAX: Self = Self(Bytes32({
+        let mut bytes = [0u8; ID_LEN];
+        bytes[0] = 0x80;
+        bytes
+    }));
 
     pub const fn as_bytes(&self) -> &[u8; ID_LEN] {
         &self.0.0
@@ -234,20 +279,25 @@ mod tests {
     use iroh_base::SecretKey;
 
     #[test]
-    fn xor_and_distance_ordering() {
+    fn ring_distance_orders_by_shorter_arc() {
         let zero = Target::ZERO;
-        let farthest = Target::from_bytes([0x80; ID_LEN]);
+        let opposite = Target::from_bytes({
+            let mut bytes = [0u8; ID_LEN];
+            bytes[0] = 0x80;
+            bytes
+        });
         let closest = Target::from_bytes([
             0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
             0, 0, 1,
         ]);
+        let predecessor = Target::from_bytes([0xff; ID_LEN]);
 
-        let farthest_distance = zero.distance_to(&farthest);
-        let closest_distance = zero.distance_to(&closest);
-
-        assert_eq!(farthest_distance.leading_zeros(), 0);
-        assert_eq!(closest_distance.leading_zeros(), 255);
-        assert!(closest_distance < farthest_distance);
+        assert_eq!(zero.distance_to(&opposite), Distance::MAX);
+        assert_eq!(zero.distance_to(&opposite).leading_zeros(), 0);
+        assert_eq!(zero.distance_to(&closest).leading_zeros(), 255);
+        assert_eq!(zero.distance_to(&predecessor).leading_zeros(), 255);
+        assert_eq!(predecessor.distance_to(&zero).leading_zeros(), 255);
+        assert!(zero.distance_to(&closest) < zero.distance_to(&opposite));
     }
 
     #[test]
@@ -260,29 +310,38 @@ mod tests {
     }
 
     #[test]
-    fn distance_to_known_id() {
-        // Mainline test vectors, zero-extended from 20 to 32 bytes. Only the
-        // leading XOR bits affect the leading-zero count.
-        let id = "0639a1e24fbb8ab277df033476ab0de10fab3bdc000000000000000000000000"
-            .parse::<Target>()
-            .unwrap();
-        let target = "035b1aeb9737ade1a80933594f405d3f772aa08e000000000000000000000000"
-            .parse::<Target>()
-            .unwrap();
+    fn ring_distance_is_numeric_not_xor() {
+        let mut left_bytes = [0xff; ID_LEN];
+        left_bytes[0] = 0x1f;
+        let left = Target::from_bytes(left_bytes);
 
-        // Mainline expresses this as distance 155 in a 160-bit keyspace
-        // (160 - 5 leading zero bits).
-        assert_eq!(id.distance_to(&target).leading_zeros(), 5);
+        let mut target_bytes = [0u8; ID_LEN];
+        target_bytes[0] = 0x20;
+        let target = Target::from_bytes(target_bytes);
+
+        let mut right_bytes = [0u8; ID_LEN];
+        right_bytes[0] = 0x20;
+        right_bytes[ID_LEN - 1] = 1;
+        let right = Target::from_bytes(right_bytes);
+
+        assert_eq!(left.distance_to(&target).leading_zeros(), 255);
+        assert_eq!(right.distance_to(&target).leading_zeros(), 255);
+        assert_eq!(left.distance_to(&right).leading_zeros(), 254);
     }
 
     #[test]
     fn distance_to_furthest_is_max() {
         let zero = Target::ZERO;
-        let furthest = Target::from_bytes([0xff; ID_LEN]);
-        let distance = zero.distance_to(&furthest);
+        let opposite = Target::from_bytes({
+            let mut bytes = [0u8; ID_LEN];
+            bytes[0] = 0x80;
+            bytes
+        });
+        let predecessor = Target::from_bytes([0xff; ID_LEN]);
 
-        assert_eq!(distance, Distance::MAX);
-        assert_eq!(distance.leading_zeros(), 0);
+        assert_eq!(zero.distance_to(&opposite), Distance::MAX);
+        assert_eq!(zero.distance_to(&opposite).leading_zeros(), 0);
+        assert_eq!(zero.distance_to(&predecessor).leading_zeros(), 255);
     }
 
     #[test]

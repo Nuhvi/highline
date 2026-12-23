@@ -27,6 +27,9 @@ pub struct LookupStep {
 pub struct LookupResult {
     pub node: EndpointId,
     pub distance: Distance,
+    /// Node whose query first returned this contact, or `None` if it was
+    /// already present in the source's local routing table.
+    pub discovered_by: Option<EndpointId>,
 }
 
 /// Deterministic result of a preview lookup.
@@ -36,7 +39,10 @@ pub struct LookupPreview {
     pub k: usize,
     pub alpha: usize,
     pub rounds: usize,
+    /// The closest K nodes.
     pub final_nodes: Vec<LookupResult>,
+    /// Every reachable node seen during the search, ranked by ring distance.
+    pub seen: Vec<LookupResult>,
     pub path: Vec<LookupStep>,
 }
 
@@ -126,25 +132,23 @@ pub fn lookup_preview(
 
             let step = step_index[node];
             for (_, contact) in contacts.into_iter().take(k) {
-                if !known.contains_key(&contact) {
-                    known.insert(contact, Some(*node));
+                if let std::collections::btree_map::Entry::Vacant(entry) = known.entry(contact) {
+                    entry.insert(Some(*node));
                     steps[step].discovered.push(contact);
                 }
             }
         }
     }
 
-    let final_ranked: Vec<(Distance, EndpointId)> = rank(known.keys().copied().collect())
+    let seen: Vec<LookupResult> = rank(known.keys().copied().collect())
         .into_iter()
-        .take(k)
-        .collect();
-    let final_nodes: Vec<LookupResult> = final_ranked
-        .iter()
         .map(|(distance, node)| LookupResult {
-            node: *node,
-            distance: *distance,
+            node,
+            distance,
+            discovered_by: known.get(&node).copied().flatten(),
         })
         .collect();
+    let final_nodes: Vec<LookupResult> = seen.iter().take(k).cloned().collect();
     let final_ids: BTreeSet<EndpointId> = final_nodes.iter().map(|entry| entry.node).collect();
 
     let last_round = steps
@@ -164,8 +168,43 @@ pub fn lookup_preview(
         alpha,
         rounds: last_round,
         final_nodes,
+        seen,
         path,
     }
+}
+
+/// For every node in `routes`, return the closest `limit` contacts it knows
+/// by ring distance to `target`, excluding itself and `source`.
+pub fn closest_neighbors(
+    routes: &BTreeMap<EndpointId, Vec<EndpointId>>,
+    target: Target,
+    source: EndpointId,
+    limit: usize,
+) -> BTreeMap<EndpointId, Vec<EndpointId>> {
+    assert!(limit > 0, "neighbor limit must be positive");
+    routes
+        .iter()
+        .map(|(node, neighbors)| {
+            let mut ranked: Vec<(Distance, EndpointId)> = neighbors
+                .iter()
+                .copied()
+                .filter(|neighbor| *neighbor != *node && *neighbor != source)
+                .map(|neighbor| (Target::from(neighbor).distance_to(&target), neighbor))
+                .collect();
+            ranked.sort_unstable_by(|left, right| {
+                left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1))
+            });
+            ranked.dedup_by_key(|(_, neighbor)| *neighbor);
+            (
+                *node,
+                ranked
+                    .into_iter()
+                    .take(limit)
+                    .map(|(_, neighbor)| neighbor)
+                    .collect(),
+            )
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -221,6 +260,8 @@ mod tests {
         let actual: Vec<EndpointId> = preview.final_nodes.iter().map(|entry| entry.node).collect();
 
         assert_eq!(actual, expected);
+        assert_eq!(preview.seen.len(), 7);
+        assert_eq!(preview.final_nodes, preview.seen[..3]);
         assert_eq!(preview.k, 3);
         assert_eq!(preview.alpha, 2);
         assert!(preview.rounds > 0);
@@ -239,5 +280,27 @@ mod tests {
                 .iter()
                 .any(|step| final_ids.contains(&step.node))
         );
+    }
+
+    #[test]
+    fn closest_neighbors_are_ranked_by_distance_and_limited() {
+        let nodes: Vec<EndpointId> = (1..=6).map(identity).collect();
+        let source = nodes[0];
+        let target = Target::from(nodes[5]);
+        let mut routes = BTreeMap::new();
+        routes.insert(source, vec![nodes[1], nodes[2], nodes[3], nodes[4]]);
+        routes.insert(
+            nodes[1],
+            vec![source, nodes[2], nodes[3], nodes[4], nodes[5]],
+        );
+
+        let neighbors = closest_neighbors(&routes, target, source, 2);
+        assert_eq!(neighbors[&source].len(), 2);
+        assert!(!neighbors[&nodes[1]].contains(&source));
+
+        let mut all = nodes[1..5].to_vec();
+        all.sort_by_key(|node| (node_distance(*node, &target), *node));
+        assert_eq!(neighbors[&source], all[..2]);
+        assert!(neighbors[&nodes[1]].len() <= 2);
     }
 }

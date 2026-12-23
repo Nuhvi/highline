@@ -1,4 +1,4 @@
-//! Kademlia-style routing table over 256-bit node IDs.
+//! Routing table over 256-bit node IDs on the numeric ID ring.
 //!
 //! Routing placement depends only on endpoint IDs. Addresses, tickets, liveness,
 //! and trust remain in separate local state.
@@ -10,7 +10,7 @@ use crate::{Distance, Target, Tick};
 
 /// Maximum number of entries retained in one bucket.
 pub const BUCKET_SIZE: usize = 20;
-/// Number of buckets covering the 256-bit XOR keyspace.
+/// Number of buckets covering the 256-bit ring keyspace.
 pub const BUCKET_COUNT: usize = 256;
 
 /// One routed node and when this table last confirmed direct contact with it.
@@ -110,8 +110,8 @@ impl RoutingTable {
     /// Index of the bucket that would hold `id`, or `None` for the local node.
     pub fn bucket_index(&self, id: EndpointId) -> Option<usize> {
         let distance = Target::from(self.local).distance_to(&Target::from(id));
-        let shared_prefix = usize::from(distance.leading_zeros());
-        (shared_prefix < BUCKET_COUNT).then_some(shared_prefix)
+        let index = usize::from(distance.leading_zeros());
+        (index < BUCKET_COUNT).then_some(index)
     }
 
     /// Offer a node that has been confirmed by an authenticated session.
@@ -203,6 +203,26 @@ mod tests {
         SecretKey::from_bytes(&bytes).public()
     }
 
+    fn same_bucket(table: &RoutingTable, count: usize) -> (u8, Vec<EndpointId>) {
+        let mut by_bucket: std::collections::BTreeMap<u8, Vec<EndpointId>> = Default::default();
+        let mut seed = 1u64;
+        loop {
+            let candidate = identity(seed);
+            seed += 1;
+            let Some(index) = table.bucket_index(candidate) else {
+                continue;
+            };
+            let bucket = u8::try_from(index).expect("bucket index is below 256");
+            let entries = by_bucket.entry(bucket).or_default();
+            if !entries.contains(&candidate) {
+                entries.push(candidate);
+            }
+            if entries.len() == count {
+                return (bucket, entries.clone());
+            }
+        }
+    }
+
     #[test]
     fn self_entry_is_ignored() {
         let local = identity(0);
@@ -256,22 +276,14 @@ mod tests {
     fn buckets_hold_twenty_entries_then_reject() {
         let local = identity(0);
         let mut table = RoutingTable::new(local);
-        let mut same_bucket = Vec::new();
-        let mut seed = 1u64;
-        while same_bucket.len() < BUCKET_SIZE + 1 {
-            let candidate = identity(seed);
-            if table.bucket_index(candidate) == Some(0) {
-                same_bucket.push(candidate);
-            }
-            seed += 1;
-        }
+        let (bucket, same_bucket) = same_bucket(&table, BUCKET_SIZE + 1);
 
         for (index, candidate) in same_bucket[..BUCKET_SIZE].iter().enumerate() {
             assert_eq!(
                 table.insert(*candidate, index as Tick),
                 RoutingChange::Inserted {
                     id: *candidate,
-                    bucket: 0
+                    bucket
                 }
             );
         }
@@ -281,7 +293,7 @@ mod tests {
             table.insert(same_bucket[BUCKET_SIZE], 100),
             RoutingChange::BucketFull {
                 id: same_bucket[BUCKET_SIZE],
-                bucket: 0
+                bucket
             }
         );
         assert_eq!(table.len(), BUCKET_SIZE);
@@ -291,34 +303,26 @@ mod tests {
     fn custom_k_controls_bucket_capacity() {
         let local = identity(0);
         let mut table = RoutingTable::with_k(local, 3);
-        let mut same_bucket = Vec::new();
-        let mut seed = 1u64;
-        while same_bucket.len() < 4 {
-            let candidate = identity(seed);
-            if table.bucket_index(candidate) == Some(0) {
-                same_bucket.push(candidate);
-            }
-            seed += 1;
-        }
+        let (bucket, same_bucket) = same_bucket(&table, 4);
 
         for (index, candidate) in same_bucket[..3].iter().enumerate() {
             assert!(matches!(
                 table.insert(*candidate, index as Tick),
-                RoutingChange::Inserted { bucket: 0, .. }
+                RoutingChange::Inserted { bucket: inserted, .. } if inserted == bucket
             ));
         }
         assert_eq!(
             table.insert(same_bucket[3], 10),
             RoutingChange::BucketFull {
                 id: same_bucket[3],
-                bucket: 0
+                bucket
             }
         );
         assert_eq!(table.snapshot().bucket_size, 3);
     }
 
     #[test]
-    fn closest_returns_nodes_in_xor_distance_order() {
+    fn closest_returns_nodes_in_ring_distance_order() {
         let mut table = RoutingTable::new(identity(0));
         for seed in 1..=10 {
             table.insert(identity(seed), 0);

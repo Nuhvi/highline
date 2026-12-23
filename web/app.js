@@ -41,6 +41,8 @@ const state = {
   queryPreview: null,
   queryFocusActor: null,
   queryFocusRound: null,
+  previewSeq: 0,
+  previewError: null,
   hoveredActor: null,
 };
 
@@ -107,6 +109,33 @@ function applyQueryFocusClasses() {
   const children = new Set(nodeMode ? focusStep.discovered : []);
   const parent = nodeMode ? focusStep.discoveredBy : null;
   const roundActors = new Set(roundSteps.map((step) => step.actor));
+  const roundUsesOrigin =
+    roundMode && roundSteps.some((step) => step.discoveredBy == null);
+
+  const level2Actors = new Set();
+  const level3Actors = new Set();
+  const secondaryEdges = new Map();
+  if (roundMode && preview) {
+    const neighborsOf = (actor) => preview.neighbors?.[actor] ?? [];
+    const addSecondary = (from, to, level) => {
+      if (from === to || to === state.selectedActor) return;
+      const key = `${from}->${to}`;
+      const existing = secondaryEdges.get(key);
+      if (existing == null || level < existing) {
+        secondaryEdges.set(key, level);
+      }
+    };
+    for (const step of roundSteps) {
+      for (const child of neighborsOf(step.actor)) {
+        addSecondary(step.actor, child, 2);
+        level2Actors.add(child);
+        for (const grandchild of neighborsOf(child)) {
+          addSecondary(child, grandchild, 3);
+          level3Actors.add(grandchild);
+        }
+      }
+    }
+  }
 
   const svg = ui.graph.querySelector("svg");
   if (svg) svg.classList.toggle("query-focus-active", active);
@@ -120,6 +149,23 @@ function applyQueryFocusClasses() {
       nodeMode && parent != null && actor === parent && actor !== focusActor && !children.has(actor),
     );
     element.classList.toggle("query-focus-round", roundMode && roundActors.has(actor));
+    element.classList.toggle(
+      "query-focus-origin",
+      roundUsesOrigin && actor === state.selectedActor,
+    );
+    const isRound = roundMode && roundActors.has(actor);
+    element.classList.toggle(
+      "query-focus-level2",
+      roundMode && !isRound && actor !== state.selectedActor && level2Actors.has(actor),
+    );
+    element.classList.toggle(
+      "query-focus-level3",
+      roundMode &&
+        !isRound &&
+        actor !== state.selectedActor &&
+        !level2Actors.has(actor) &&
+        level3Actors.has(actor),
+    );
   });
 
   ui.graph.querySelectorAll(".connection.discovery").forEach((element) => {
@@ -133,7 +179,47 @@ function applyQueryFocusClasses() {
       "focus-parent",
       nodeMode && parent != null && from === parent && to === focusActor,
     );
+    element.classList.toggle("focus-round", roundMode && roundActors.has(to));
   });
+
+  ui.graph.querySelectorAll(".connection.origin-route").forEach((element) => {
+    const to = Number(element.dataset.to);
+    element.classList.toggle("focus", false);
+    element.classList.toggle("focus-parent", false);
+    element.classList.toggle("focus-round", roundMode && roundActors.has(to));
+  });
+
+  const secondaryGroup = ui.graph.querySelector(".secondary-routes");
+  if (secondaryGroup) {
+    if (!roundMode) {
+      secondaryGroup.innerHTML = "";
+    } else {
+      const active = activeActors();
+      const dense = active.length > 24;
+      const averageArc = (Math.PI * 2 * RING_RADIUS) / Math.max(1, active.length);
+      const compactRadius = Math.max(2.2, Math.min(12, averageArc * 0.32));
+      const endRadius = (dense ? compactRadius : 24) + 2;
+      const positions = nodePositions(active);
+      const lines = [];
+      for (const [key, level] of secondaryEdges) {
+        const [fromActor, toActor] = key.split("->").map(Number);
+        const from = positions.get(fromActor);
+        const to = positions.get(toActor);
+        if (!from || !to) continue;
+        const dx = to.x - from.x;
+        const dy = to.y - from.y;
+        const length = Math.hypot(dx, dy);
+        if (length <= endRadius) continue;
+        const ratio = (length - endRadius) / length;
+        const endX = from.x + dx * ratio;
+        const endY = from.y + dy * ratio;
+        lines.push(
+          `<line class="connection knowledge-edge level-${level}" data-from="${fromActor}" data-to="${toActor}" x1="${from.x.toFixed(1)}" y1="${from.y.toFixed(1)}" x2="${endX.toFixed(1)}" y2="${endY.toFixed(1)}" marker-end="url(#query-arrow)"><title>Level ${level}: ${escapeHtml(actorLabel(fromActor))} → ${escapeHtml(actorLabel(toActor))}</title></line>`,
+        );
+      }
+      secondaryGroup.innerHTML = lines.join("");
+    }
+  }
 
   const box = ui.inspector.querySelector(".query-box");
   if (box) box.classList.toggle("focus-active", active);
@@ -152,7 +238,7 @@ function applyQueryFocusClasses() {
     const nodesHtml = roundSteps
       .map((step) => nodeRefHtmlForLabel(actorLabel(step.actor)))
       .join(" ");
-    detail.innerHTML = `<strong>Round ${focusRound}</strong> queried ${nodesHtml}`;
+    detail.innerHTML = `<strong>Round ${focusRound}</strong> queried ${nodesHtml} · showing two nearest-contact levels below`;
     return;
   }
   if (!nodeMode) {
@@ -163,7 +249,7 @@ function applyQueryFocusClasses() {
   const label = actorLabel(focusActor);
   const via =
     parent == null
-      ? ""
+      ? ` <span class="query-discovery-via">via ${nodeRefHtmlForLabel(actorLabel(state.selectedActor))} table</span>`
       : ` <span class="query-discovery-via">via ${nodeRefHtmlForLabel(actorLabel(parent))}</span>`;
   const count = focusStep.discovered.length;
   if (count === 0) {
@@ -228,122 +314,48 @@ function targetFromFraction(fraction) {
   return (prefix << 203n) & (U256_LIMIT - 1n);
 }
 
-function actorValue(actor) {
-  return BigInt(`0x${state.actorsById.get(actor).identity}`);
-}
-
-function rankedActors(actors, target) {
-  return [...new Set(actors)]
-    .map((actor) => ({
-      actor,
-      distance: actorValue(actor) ^ target,
-    }))
-    .sort((left, right) => {
-      if (left.distance < right.distance) return -1;
-      if (left.distance > right.distance) return 1;
-      return left.actor - right.actor;
-    });
-}
-
-function computeQueryPreview() {
-  if (!state.sim || state.queryTarget == null || state.selectedActor == null) return null;
-  const selected = state.selectedActor;
-  const target = state.queryTarget;
-  const bucketSize = state.sim.config.k;
-  const known = new Map();
-  const distances = new Map();
-
-  const distanceOf = (actor) => {
-    let distance = distances.get(actor);
-    if (distance === undefined) {
-      distance = actorValue(actor) ^ target;
-      distances.set(actor, distance);
-    }
-    return distance;
-  };
-  const rank = (actors) =>
-    [...new Set(actors)]
-      .map((actor) => ({ actor, distance: distanceOf(actor) }))
-      .sort((left, right) => {
-        if (left.distance < right.distance) return -1;
-        if (left.distance > right.distance) return 1;
-        return left.actor - right.actor;
-      });
-
-  const initial = routesOf(state.nodeStates.get(selected))
-    .map((entry) => state.labelToActor.get(entry.label))
-    .filter((actor) => actor != null && actor !== selected);
-  for (const actor of initial) {
-    if (!known.has(actor)) known.set(actor, null);
-  }
-
-  // Explore the reachable contact graph in alpha-wide best-first rounds.
-  // Small or sparse routing tables can produce a K-local minimum, so exhaust
-  // the reachable contacts first, then trim to the rounds needed to reach the
-  // final closest K nodes.
-  const alpha = state.sim.config.alpha;
-  const queried = new Set();
-  const explored = [];
-  const stepByActor = new Map();
-  let round = 0;
-  while (true) {
-    const batch = rank(known.keys())
-      .filter((entry) => !queried.has(entry.actor))
-      .slice(0, alpha);
-    if (batch.length === 0) break;
-    round += 1;
-
-    for (const next of batch) {
-      queried.add(next.actor);
-      const step = {
-        actor: next.actor,
-        distance: next.distance,
-        discoveredBy: known.get(next.actor),
-        discovered: [],
-        round,
-      };
-      explored.push(step);
-      stepByActor.set(next.actor, step);
-    }
-
-    for (const next of batch) {
-      const responder = state.nodeStates.get(next.actor);
-      const contacts = routesOf(responder)
-        .map((entry) => state.labelToActor.get(entry.label))
-        .filter((actor) => actor != null && actor !== selected && actor !== next.actor);
-      const nearest = rank(contacts).slice(0, bucketSize);
-      for (const contact of nearest) {
-        if (!known.has(contact.actor)) {
-          known.set(contact.actor, next.actor);
-          stepByActor.get(next.actor).discovered.push(contact.actor);
-        }
-      }
-    }
-  }
-
-  const final = rank(known.keys()).slice(0, bucketSize);
-  const finalActors = new Set(final.map((entry) => entry.actor));
-  let lastRound = 0;
-  for (const step of explored) {
-    if (finalActors.has(step.actor)) lastRound = step.round;
-  }
-  const path = explored.filter((step) => step.round <= lastRound);
-
-  return {
-    target,
-    targetHex: targetHex(target),
-    bucketSize,
-    alpha,
-    final,
-    path,
-    rounds: lastRound,
-  };
-}
-
-function updateQueryPreview() {
+function invalidatePreviewState() {
+  state.previewSeq += 1;
+  state.queryPreview = null;
   state.queryFocusActor = null;
   state.queryFocusRound = null;
-  state.queryPreview = computeQueryPreview();
+  state.previewError = null;
+}
+
+async function refreshPreview() {
+  if (!state.sim || state.queryTarget == null || state.selectedActor == null || state.playing) {
+    return;
+  }
+  const seq = ++state.previewSeq;
+  state.queryPreview = null;
+  state.queryFocusActor = null;
+  state.queryFocusRound = null;
+  state.previewError = null;
+
+  const params = new URLSearchParams({
+    run: String(state.sim.run_id),
+    frame: String(state.frame),
+    source: String(state.selectedActor),
+    target: `0x${targetHex(state.queryTarget)}`,
+  });
+
+  renderGraph();
+  renderInspector();
+
+  try {
+    const response = await fetch(`api/preview?${params.toString()}`);
+    const payload = await response.json();
+    if (seq !== state.previewSeq) return;
+    if (!response.ok) throw new Error(payload.error ?? `preview failed with ${response.status}`);
+    state.queryPreview = payload;
+  } catch (error) {
+    if (seq !== state.previewSeq) return;
+    state.queryPreview = null;
+    state.previewError = error.message;
+  }
+  if (seq !== state.previewSeq) return;
+  renderGraph();
+  renderInspector();
 }
 
 function bucketColor(index) {
@@ -403,12 +415,13 @@ function seek(target) {
   if (state.selectedActor == null || !active.some((actor) => actor.actor === state.selectedActor)) {
     state.selectedActor = active[0]?.actor ?? null;
   }
+  if (!state.playing) invalidatePreviewState();
   renderAll();
+  if (!state.playing && state.queryTarget != null) refreshPreview();
 }
 
 function renderAll() {
   if (!state.sim) return;
-  updateQueryPreview();
   renderStats();
   renderGraph();
   renderInspector();
@@ -598,6 +611,29 @@ function renderGraph() {
     }
   }
 
+  const originLines = [];
+  if (preview) {
+    const endRadius = (dense ? compactRadius : 24) + 2;
+    const from = positions.get(selected);
+    if (from) {
+      for (const step of preview.path) {
+        if (step.discoveredBy != null) continue;
+        const to = positions.get(step.actor);
+        if (!to || step.actor === selected) continue;
+        const dx = to.x - from.x;
+        const dy = to.y - from.y;
+        const length = Math.hypot(dx, dy);
+        if (length <= endRadius) continue;
+        const ratio = (length - endRadius) / length;
+        const endX = from.x + dx * ratio;
+        const endY = from.y + dy * ratio;
+        originLines.push(
+          `<line class="connection origin-route" data-from="${selected}" data-to="${step.actor}" x1="${from.x.toFixed(1)}" y1="${from.y.toFixed(1)}" x2="${endX.toFixed(1)}" y2="${endY.toFixed(1)}" marker-end="url(#query-arrow)"><title>From ${escapeHtml(actorLabel(selected))} to ${escapeHtml(actorLabel(step.actor))}</title></line>`,
+        );
+      }
+    }
+  }
+
   const nodes = active
     .map((actor) => {
       const position = positions.get(actor.actor);
@@ -649,6 +685,8 @@ function renderGraph() {
       ${renderTargetRay(centerX, centerY)}
       <g class="connections">${lines.join("")}</g>
       <g class="discovery-paths">${discoveryLines.join("")}</g>
+      <g class="origin-paths">${originLines.join("")}</g>
+      <g class="secondary-routes"></g>
       <g class="nodes">${nodes}</g>
       ${renderTargetMarker(centerX, centerY)}
     </svg>`;
@@ -656,9 +694,10 @@ function renderGraph() {
   ui.graph.querySelectorAll(".node").forEach((element) => {
     element.addEventListener("click", () => {
       state.selectedActor = Number(element.dataset.actor);
-      updateQueryPreview();
+      invalidatePreviewState();
       renderGraph();
       renderInspector();
+      if (!state.playing && state.queryTarget != null) refreshPreview();
     });
     element.addEventListener("pointerenter", () => {
       if (!state.queryPreview) return;
@@ -689,9 +728,7 @@ function renderGraph() {
       stopPlayback();
       state.queryTargetFraction = fraction;
       state.queryTarget = targetFromFraction(fraction);
-      updateQueryPreview();
-      renderGraph();
-      renderInspector();
+      refreshPreview();
     });
   }
 
@@ -705,15 +742,41 @@ function queryPreviewHtml(actor) {
       <div class="empty">Click the ID ring to place a query target. The preview runs an iterative lookup from ${nodeRefHtmlForLabel(actor.label)}'s current routing view toward that target.</div>`;
   }
   const preview = state.queryPreview;
-  if (!preview) return "";
+  if (!preview) {
+    const message = state.previewError
+      ? `Rust preview failed: ${escapeHtml(state.previewError)}`
+      : "Computing lookup in Rust…";
+    return `
+      <div class="section-title">Query preview</div>
+      <div class="empty">${message}</div>`;
+  }
 
+  const sourceVia = `${nodeRefHtmlForLabel(actor.label)} table`;
   const finalChips = preview.final
     .map((entry, index) => {
-      const distance = entry.distance.toString(16).padStart(64, "0");
+      const distance = String(entry.distance);
       const label = actorLabel(entry.actor);
-      return `<span class="chip final" data-node-ref="${escapeHtml(label)}" title="XOR distance 0x${distance}">${index + 1}. ${escapeHtml(label)} <em class="xor-distance">0x${distance.slice(0, 8)}…</em></span>`;
+      const via =
+        entry.discoveredBy == null
+          ? `via ${sourceVia}`
+          : `via ${nodeRefHtml(entry.discoveredBy)}`;
+      return `<span class="chip final" data-node-ref="${escapeHtml(label)}" title="ring distance 0x${distance}">${index + 1}. ${escapeHtml(label)} <em class="ring-distance">0x${distance.slice(0, 8)}…</em><em class="chip-via">${via}</em></span>`;
     })
     .join("");
+  const seenChips = (preview.seen ?? [])
+    .slice(preview.final.length)
+    .map((entry, offset) => {
+      const rank = preview.final.length + offset + 1;
+      const distance = String(entry.distance);
+      const label = actorLabel(entry.actor);
+      const via =
+        entry.discoveredBy == null
+          ? `via ${sourceVia}`
+          : `via ${nodeRefHtml(entry.discoveredBy)}`;
+      return `<span class="chip seen" data-node-ref="${escapeHtml(label)}" title="Rank ${rank} by ring distance · 0x${distance}">#${rank} ${escapeHtml(label)} <em class="ring-distance">0x${distance.slice(0, 8)}…</em><em class="chip-via">${via}</em></span>`;
+    })
+    .join("");
+  const seenCount = (preview.seen?.length ?? preview.final.length) - preview.final.length;
   const roundMap = new Map();
   for (const step of preview.path) {
     if (!roundMap.has(step.round)) roundMap.set(step.round, []);
@@ -724,13 +787,13 @@ function queryPreviewHtml(actor) {
     .map(([round, steps]) => {
       const items = steps
         .map((step) => {
-          const distance = step.distance.toString(16).padStart(64, "0");
+          const distance = String(step.distance);
           const label = actorLabel(step.actor);
           const via =
             step.discoveredBy == null
-              ? "known initially"
+              ? `via ${sourceVia}`
               : `via ${nodeRefHtml(step.discoveredBy)}`;
-          return `<span class="path-step" data-query-step="${step.actor}" data-node-ref="${escapeHtml(label)}" title="distance 0x${distance}"><span>${escapeHtml(label)}</span><em>${via}</em></span>`;
+          return `<span class="path-step" data-query-step="${step.actor}" data-node-ref="${escapeHtml(label)}" title="ring distance 0x${distance}"><span>${escapeHtml(label)}</span><em>${via}</em><em class="ring-distance">0x${distance.slice(0, 8)}…</em></span>`;
         })
         .join("");
       return `
@@ -758,10 +821,11 @@ function queryPreviewHtml(actor) {
         <span>${preview.rounds} round${preview.rounds === 1 ? "" : "s"}</span>
         <span>${preview.path.length} queried</span>
       </div>
-      <div class="query-subhead" title="Ring position is numeric ID order; closest means smallest XOR distance to the target.">Closest from ${nodeRefHtmlForLabel(actor.label)}’s view · by XOR distance</div>
+      <div class="query-subhead" title="Ring position is numeric ID order; closest means smallest ring distance to the target.">Closest from ${nodeRefHtmlForLabel(actor.label)}’s view · by ring distance</div>
       ${finalChips ? `<div class="chips">${finalChips}</div>` : '<div class="empty">No known peers to start a lookup from this node at this frame.</div>'}
+      ${seenChips ? `<details class="query-seen"><summary>Seen outside final K · ${seenCount}</summary><div class="chips">${seenChips}</div></details>` : ""}
       <div class="query-subhead">Iterative path by query round</div>
-      <div class="query-note">Each round queries the α closest unqueried candidates from the whole shortlist. A contact returned in an earlier round can be selected in a later round.</div>
+      <div class="query-note">Each round queries the α closest unqueried candidates from the whole shortlist. Rounds are query order, not distance layers: a Round 1 node can be closer than a Round 3 node if it was already known and queried early. Contacts returned earlier can be queried later.</div>
       ${pathRounds || '<div class="empty">No nodes queried.</div>'}
       <div class="query-discovery" data-query-discovery>Hover a round to highlight its alpha batch, or a query node to show its discovery parent and returned contacts.</div>
     </div>`;
@@ -879,7 +943,7 @@ function renderInspector() {
     clearTarget.addEventListener("click", () => {
       state.queryTarget = null;
       state.queryTargetFraction = null;
-      updateQueryPreview();
+      invalidatePreviewState();
       renderGraph();
       renderInspector();
     });
@@ -1006,6 +1070,7 @@ function playbackTick() {
   const last = state.sim.frames.length - 1;
   if (state.frame >= last) {
     stopPlayback();
+    if (state.queryTarget != null) refreshPreview();
     return;
   }
   seek(state.frame + 1);
@@ -1016,13 +1081,18 @@ function togglePlayback() {
   if (!state.sim || state.sim.frames.length === 0) return;
   if (state.playing) {
     stopPlayback();
+    if (state.queryTarget != null) refreshPreview();
     return;
-  }
-  if (state.frame >= state.sim.frames.length - 1) {
-    seek(0);
   }
   state.playing = true;
   ui.play.textContent = "Pause";
+  invalidatePreviewState();
+  if (state.frame >= state.sim.frames.length - 1) {
+    seek(0);
+  } else {
+    renderGraph();
+    renderInspector();
+  }
   state.timer = setTimeout(playbackTick, Number(ui.speed.value));
 }
 
@@ -1072,10 +1142,8 @@ async function runSimulation(event) {
     state.frame = -1;
     state.queryTarget = null;
     state.queryTargetFraction = null;
-    state.queryPreview = null;
-    state.queryFocusActor = null;
-    state.queryFocusRound = null;
     state.hoveredActor = null;
+    invalidatePreviewState();
     state.selectedActor = payload.actors[0]?.actor ?? null;
 
     if (payload.frames.length === 0) {

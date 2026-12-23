@@ -404,16 +404,65 @@ button:disabled {
   stroke-dasharray: 6 4;
 }
 
+.graph svg.query-focus-active .connection.discovery.focus-round {
+  opacity: 1;
+  stroke-opacity: 0.95;
+  stroke-width: 2.5;
+  stroke-dasharray: none;
+}
+
+.graph .connection.origin-route {
+  stroke: var(--violet);
+  stroke-opacity: 0.95;
+  stroke-width: 2.4;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.graph svg.query-focus-active .connection.origin-route.focus-round {
+  opacity: 1;
+}
+
+.graph .connection.knowledge-edge {
+  stroke: var(--violet);
+  pointer-events: none;
+}
+
+.graph .connection.knowledge-edge.level-2 {
+  stroke-opacity: 0.55;
+  stroke-width: 2;
+}
+
+.graph .connection.knowledge-edge.level-3 {
+  stroke-opacity: 0.3;
+  stroke-width: 1.5;
+  stroke-dasharray: 2 5;
+}
+
 .graph svg.query-focus-active .node {
   opacity: 0.18 !important;
 }
 
 .graph svg.query-focus-active .node.hover-ref,
+.graph svg.query-focus-active .node.query-focus-origin,
 .graph svg.query-focus-active .node.query-focus-parent,
 .graph svg.query-focus-active .node.query-focus-round,
 .graph svg.query-focus-active .node.query-focus-root,
 .graph svg.query-focus-active .node.query-focus-child {
   opacity: 1 !important;
+}
+
+.graph svg.query-focus-active .node.query-focus-level2 {
+  opacity: 0.82 !important;
+}
+
+.graph svg.query-focus-active .node.query-focus-level3 {
+  opacity: 0.5 !important;
+}
+
+.graph .node.query-focus-origin .node-circle {
+  stroke: var(--accent) !important;
+  stroke-width: 2.8px !important;
 }
 
 .graph .node.query-focus-parent .node-circle {
@@ -819,11 +868,37 @@ button:disabled {
   color: var(--muted);
 }
 
-.chip .xor-distance {
-  margin-left: 3px;
+.chip .ring-distance,
+.path-step .ring-distance {
   color: var(--faint);
   font-size: 0.58rem;
   font-style: normal;
+}
+
+.chip .ring-distance {
+  margin-left: 3px;
+}
+
+.chip .chip-via {
+  margin-left: 4px;
+  color: var(--muted);
+  font-size: 0.58rem;
+  font-style: normal;
+}
+
+.chip.seen {
+  border-color: var(--line);
+  color: #a8bbd3;
+  background: rgba(20, 32, 51, 0.65);
+}
+
+.query-seen {
+  margin: 6px 0 2px;
+}
+
+.query-seen summary {
+  color: var(--muted);
+  font-size: 0.7rem;
 }
 
 .path-step.focus-root {

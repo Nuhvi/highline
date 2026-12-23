@@ -15,12 +15,14 @@ use std::env;
 use std::error::Error;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use highline::EndpointId;
 use highline::core::{Command, CoreSnapshot, DEFAULT_ALPHA};
+use highline::preview::{closest_neighbors, lookup_preview};
 use highline::sim::{ActorId, TraceRecord, World, identity_from_seed};
+use highline::{EndpointId, Target};
 use serde::Serialize;
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
@@ -33,9 +35,11 @@ const MAX_NODES: usize = 200;
 const DEFAULT_K: usize = 8;
 const MAX_K: usize = 64;
 const MAX_ALPHA: usize = 64;
+const MAX_STORED_RUNS: usize = 4;
 
 #[derive(Serialize)]
 struct SimulationResponse {
+    run_id: u64,
     config: SimConfig,
     actors: Vec<WebActor>,
     initial_nodes: Vec<WebNode>,
@@ -111,17 +115,85 @@ struct PendingActor {
     added_at: usize,
 }
 
+#[derive(Clone)]
+struct StoredActor {
+    actor: u64,
+    identity: EndpointId,
+}
+
+struct StoredRun {
+    k: usize,
+    alpha: usize,
+    by_actor: BTreeMap<u64, StoredActor>,
+    by_identity: BTreeMap<EndpointId, u64>,
+    initial_routes: BTreeMap<EndpointId, Vec<EndpointId>>,
+    frame_routes: Vec<(EndpointId, Vec<EndpointId>)>,
+}
+
+#[derive(Default)]
+struct RunStore {
+    next_id: u64,
+    runs: BTreeMap<u64, StoredRun>,
+}
+
+impl RunStore {
+    fn insert(&mut self, run: StoredRun) -> u64 {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.runs.insert(id, run);
+        while self.runs.len() > MAX_STORED_RUNS {
+            let oldest = *self.runs.keys().next().expect("store is not empty");
+            self.runs.remove(&oldest);
+        }
+        id
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PreviewResponse {
+    target_hex: String,
+    bucket_size: usize,
+    alpha: usize,
+    rounds: usize,
+    #[serde(rename = "final")]
+    final_nodes: Vec<PreviewFinal>,
+    seen: Vec<PreviewFinal>,
+    path: Vec<PreviewStep>,
+    neighbors: BTreeMap<u64, Vec<u64>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PreviewFinal {
+    actor: u64,
+    distance: String,
+    discovered_by: Option<u64>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PreviewStep {
+    actor: u64,
+    distance: String,
+    discovered_by: Option<u64>,
+    discovered: Vec<u64>,
+    round: usize,
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let port = parse_port();
     let listener = TcpListener::bind(("127.0.0.1", port))?;
     println!("Highline routing simulation: http://127.0.0.1:{port}");
     println!("Press Ctrl-C to stop.");
 
+    let store = Arc::new(Mutex::new(RunStore::default()));
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
+                let store = Arc::clone(&store);
                 thread::spawn(move || {
-                    if let Err(error) = handle_connection(stream) {
+                    if let Err(error) = handle_connection(stream, &store) {
                         eprintln!("request failed: {error}");
                     }
                 });
@@ -155,7 +227,10 @@ fn parse_port() -> u16 {
         .unwrap_or(DEFAULT_PORT)
 }
 
-fn handle_connection(mut stream: TcpStream) -> Result<(), Box<dyn Error>> {
+fn handle_connection(
+    mut stream: TcpStream,
+    store: &Arc<Mutex<RunStore>>,
+) -> Result<(), Box<dyn Error>> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     let mut request = Vec::new();
     let mut buffer = [0u8; 1024];
@@ -208,26 +283,21 @@ fn handle_connection(mut stream: TcpStream) -> Result<(), Box<dyn Error>> {
             "text/css; charset=utf-8",
             STYLE_CSS.as_bytes(),
         ),
-        "/api/simulate" => match simulation_from_query(query) {
-            Ok(response) => match serde_json::to_vec(&response) {
-                Ok(body) => respond(
+        "/api/simulate" => match simulation_from_query(query, store) {
+            Ok(response) => respond_json(&mut stream, 200, "OK", &response),
+            Err(message) => {
+                let body = serde_json::json!({ "error": message }).to_string();
+                respond(
                     &mut stream,
-                    200,
-                    "OK",
+                    400,
+                    "Bad Request",
                     "application/json; charset=utf-8",
-                    &body,
-                ),
-                Err(error) => {
-                    let body = serde_json::json!({ "error": error.to_string() }).to_string();
-                    respond(
-                        &mut stream,
-                        500,
-                        "Internal Server Error",
-                        "application/json; charset=utf-8",
-                        body.as_bytes(),
-                    )
-                }
-            },
+                    body.as_bytes(),
+                )
+            }
+        },
+        "/api/preview" => match preview_from_query(query, store) {
+            Ok(response) => respond_json(&mut stream, 200, "OK", &response),
             Err(message) => {
                 let body = serde_json::json!({ "error": message }).to_string();
                 respond(
@@ -266,6 +336,33 @@ fn respond(
     Ok(())
 }
 
+fn respond_json<T: Serialize>(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    value: &T,
+) -> Result<(), Box<dyn Error>> {
+    match serde_json::to_vec(value) {
+        Ok(body) => respond(
+            stream,
+            status,
+            reason,
+            "application/json; charset=utf-8",
+            &body,
+        ),
+        Err(error) => {
+            let body = serde_json::json!({ "error": error.to_string() }).to_string();
+            respond(
+                stream,
+                500,
+                "Internal Server Error",
+                "application/json; charset=utf-8",
+                body.as_bytes(),
+            )
+        }
+    }
+}
+
 fn query_value<'a>(query: &'a str, key: &str) -> Option<&'a str> {
     query.split('&').find_map(|part| {
         let (name, value) = part.split_once('=')?;
@@ -285,7 +382,10 @@ where
     }
 }
 
-fn simulation_from_query(query: &str) -> Result<SimulationResponse, String> {
+fn simulation_from_query(
+    query: &str,
+    store: &Mutex<RunStore>,
+) -> Result<SimulationResponse, String> {
     let nodes: usize = query_number(query, "nodes", 12)?;
     let seeds: usize = query_number(query, "seeds", 2)?;
     let latency: u64 = query_number(query, "latency", 5)?;
@@ -307,7 +407,14 @@ fn simulation_from_query(query: &str) -> Result<SimulationResponse, String> {
     if alpha == 0 || alpha > MAX_ALPHA {
         return Err(format!("alpha must be between 1 and {MAX_ALPHA}"));
     }
-    run_simulation(nodes, seeds, latency, k, alpha).map_err(|error| error.to_string())
+    let (mut response, stored) =
+        run_simulation(nodes, seeds, latency, k, alpha).map_err(|error| error.to_string())?;
+    let run_id = store
+        .lock()
+        .map_err(|_| "simulation store lock poisoned".to_string())?
+        .insert(stored);
+    response.run_id = run_id;
+    Ok(response)
 }
 
 fn run_simulation(
@@ -316,7 +423,7 @@ fn run_simulation(
     latency: u64,
     k: usize,
     alpha: usize,
-) -> Result<SimulationResponse, Box<dyn Error>> {
+) -> Result<(SimulationResponse, StoredRun), Box<dyn Error>> {
     let mut world = World::with_params(latency, k, alpha);
     let mut pending_actors: Vec<PendingActor> = Vec::new();
     let mut initial_snapshots: Vec<(ActorId, CoreSnapshot)> = Vec::new();
@@ -386,6 +493,39 @@ fn run_simulation(
         .map(|(actor, snapshot)| convert_node(*actor, snapshot, &labels))
         .collect();
 
+    let actor_identity: BTreeMap<ActorId, EndpointId> = pending_actors
+        .iter()
+        .map(|actor| (actor.actor, actor.identity))
+        .collect();
+    let initial_routes: BTreeMap<EndpointId, Vec<EndpointId>> = initial_snapshots
+        .iter()
+        .map(|(actor, snapshot)| (actor_identity[actor], routing_neighbors(snapshot)))
+        .collect();
+    let frame_routes: Vec<(EndpointId, Vec<EndpointId>)> = raw_frames
+        .iter()
+        .map(|frame| {
+            (
+                actor_identity[&frame.record.actor],
+                routing_neighbors(&frame.snapshot),
+            )
+        })
+        .collect();
+    let stored_actors: Vec<StoredActor> = pending_actors
+        .iter()
+        .map(|actor| StoredActor {
+            actor: actor.actor.get(),
+            identity: actor.identity,
+        })
+        .collect();
+    let by_actor: BTreeMap<u64, StoredActor> = stored_actors
+        .iter()
+        .map(|actor| (actor.actor, actor.clone()))
+        .collect();
+    let by_identity: BTreeMap<EndpointId, u64> = stored_actors
+        .iter()
+        .map(|actor| (actor.identity, actor.actor))
+        .collect();
+
     let frames = raw_frames
         .into_iter()
         .map(|raw| {
@@ -396,18 +536,165 @@ fn run_simulation(
         })
         .collect::<Result<Vec<_>, serde_json::Error>>()?;
 
-    Ok(SimulationResponse {
-        config: SimConfig {
-            nodes,
-            seeds,
-            latency,
+    Ok((
+        SimulationResponse {
+            run_id: 0,
+            config: SimConfig {
+                nodes,
+                seeds,
+                latency,
+                k,
+                alpha,
+            },
+            actors,
+            initial_nodes,
+            frames,
+            settled,
+        },
+        StoredRun {
             k,
             alpha,
+            by_actor,
+            by_identity,
+            initial_routes,
+            frame_routes,
         },
-        actors,
-        initial_nodes,
-        frames,
-        settled,
+    ))
+}
+
+fn routing_neighbors(snapshot: &CoreSnapshot) -> Vec<EndpointId> {
+    snapshot
+        .routing
+        .buckets
+        .iter()
+        .flat_map(|bucket| bucket.entries.iter().map(|entry| entry.id()))
+        .collect()
+}
+
+fn query_required<'a>(query: &'a str, key: &str) -> Result<&'a str, String> {
+    query_value(query, key).ok_or_else(|| format!("missing {key}"))
+}
+
+fn query_parsed<T>(query: &str, key: &str) -> Result<T, String>
+where
+    T: std::str::FromStr,
+{
+    let value = query_required(query, key)?;
+    value
+        .parse()
+        .map_err(|_| format!("invalid {key}: {value:?}"))
+}
+
+fn preview_from_query(query: &str, store: &Mutex<RunStore>) -> Result<PreviewResponse, String> {
+    let run_id: u64 = query_parsed(query, "run")?;
+    let frame: usize = query_parsed(query, "frame")?;
+    let source: u64 = query_parsed(query, "source")?;
+    let target_text = query_required(query, "target")?;
+    let target: Target = target_text
+        .strip_prefix("0x")
+        .unwrap_or(target_text)
+        .parse()
+        .map_err(|_| "invalid target: expected 64 hex characters".to_string())?;
+
+    let store = store
+        .lock()
+        .map_err(|_| "simulation store lock poisoned".to_string())?;
+    let run = store
+        .runs
+        .get(&run_id)
+        .ok_or_else(|| "simulation run expired; run the simulation again".to_string())?;
+    if frame >= run.frame_routes.len() {
+        return Err(format!("frame {frame} is outside this simulation run"));
+    }
+    let source_actor = run
+        .by_actor
+        .get(&source)
+        .ok_or_else(|| format!("unknown source actor {source}"))?;
+
+    let mut routes = run.initial_routes.clone();
+    for (identity, neighbors) in run.frame_routes.iter().take(frame + 1) {
+        routes.insert(*identity, neighbors.clone());
+    }
+
+    let preview = lookup_preview(source_actor.identity, target, &routes, run.k, run.alpha);
+    let actor_id = |identity: EndpointId| -> Result<u64, String> {
+        run.by_identity
+            .get(&identity)
+            .copied()
+            .ok_or_else(|| "preview referenced an unknown node".to_string())
+    };
+
+    let final_nodes = preview
+        .final_nodes
+        .iter()
+        .map(|entry| {
+            Ok(PreviewFinal {
+                actor: actor_id(entry.node)?,
+                distance: entry.distance.to_string(),
+                discovered_by: match entry.discovered_by {
+                    Some(identity) => Some(actor_id(identity)?),
+                    None => None,
+                },
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+
+    let seen = preview
+        .seen
+        .iter()
+        .map(|entry| {
+            Ok(PreviewFinal {
+                actor: actor_id(entry.node)?,
+                distance: entry.distance.to_string(),
+                discovered_by: match entry.discovered_by {
+                    Some(identity) => Some(actor_id(identity)?),
+                    None => None,
+                },
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+
+    let path = preview
+        .path
+        .iter()
+        .map(|step| {
+            Ok(PreviewStep {
+                actor: actor_id(step.node)?,
+                distance: step.distance.to_string(),
+                discovered_by: match step.discovered_by {
+                    Some(identity) => Some(actor_id(identity)?),
+                    None => None,
+                },
+                discovered: step
+                    .discovered
+                    .iter()
+                    .map(|identity| actor_id(*identity))
+                    .collect::<Result<Vec<_>, _>>()?,
+                round: step.round,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+
+    let mut neighbors = BTreeMap::new();
+    for (node, known) in closest_neighbors(&routes, target, source_actor.identity, run.alpha) {
+        neighbors.insert(
+            actor_id(node)?,
+            known
+                .into_iter()
+                .map(actor_id)
+                .collect::<Result<Vec<_>, _>>()?,
+        );
+    }
+
+    Ok(PreviewResponse {
+        target_hex: preview.target.to_string(),
+        bucket_size: preview.k,
+        alpha: preview.alpha,
+        rounds: preview.rounds,
+        final_nodes,
+        seen,
+        path,
+        neighbors,
     })
 }
 
