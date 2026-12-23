@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use iroh_base::EndpointId;
 use serde::{Deserialize, Serialize};
 
+use crate::lookup::{Lookup, QueryId};
 use crate::{Distance, Target};
 
 /// One queried node and the contacts first discovered through its response.
@@ -74,42 +75,43 @@ pub fn lookup_preview(
         ranked
     };
 
+    let mut state = Lookup::new(source, target, k, alpha);
     let mut known: BTreeMap<EndpointId, Option<EndpointId>> = BTreeMap::new();
     known.insert(source, None);
     for node in routes.get(&source).into_iter().flatten().copied() {
         if node != source {
+            state.add_candidate(node);
             known.entry(node).or_insert(None);
         }
     }
 
-    let mut queried = BTreeSet::new();
     let mut steps: Vec<LookupStep> = Vec::new();
     let mut step_index: BTreeMap<EndpointId, usize> = BTreeMap::new();
     let mut round = 0;
+    let mut next_query = 0;
 
-    loop {
-        let batch: Vec<(Distance, EndpointId)> = rank(
-            known
-                .keys()
-                .copied()
-                .filter(|node| *node != source && !queried.contains(node))
-                .collect(),
-        )
-        .into_iter()
-        .take(alpha)
-        .collect();
+    while !state.is_done() {
+        let mut batch = Vec::new();
+        for _ in 0..alpha {
+            let Some(node) = state.next_candidate() else {
+                break;
+            };
+            next_query += 1;
+            let query = QueryId::new(next_query);
+            state.start_query(query, node);
+            batch.push((query, node));
+        }
         if batch.is_empty() {
             break;
         }
         round += 1;
 
         let start = steps.len();
-        for (index, (node_distance, node)) in batch.iter().copied().enumerate() {
-            queried.insert(node);
+        for (index, (_, node)) in batch.iter().copied().enumerate() {
             let step = LookupStep {
                 node,
-                distance: node_distance,
-                discovered_by: known[&node],
+                distance: distance(node),
+                discovered_by: known.get(&node).copied().flatten(),
                 discovered: Vec::new(),
                 round,
             };
@@ -117,30 +119,46 @@ pub fn lookup_preview(
             step_index.insert(node, start + index);
         }
 
-        for (_, node) in &batch {
+        for (query, node) in batch {
             let mut contacts: Vec<(Distance, EndpointId)> = routes
-                .get(node)
+                .get(&node)
                 .into_iter()
                 .flatten()
                 .copied()
-                .filter(|contact| *contact != source && *contact != *node)
+                .filter(|contact| *contact != source && *contact != node)
                 .map(|contact| (distance(contact), contact))
                 .collect();
             contacts.sort_unstable_by(|left, right| {
                 left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1))
             });
             contacts.dedup_by_key(|(_, contact)| *contact);
-
-            let step = step_index[node];
-            for (_, contact) in contacts.into_iter().take(k) {
+            let contacts: Vec<EndpointId> = contacts
+                .into_iter()
+                .take(k)
+                .map(|(_, contact)| contact)
+                .collect();
+            state
+                .complete_query(query, node, &contacts)
+                .expect("preview query is in flight");
+            let step = step_index[&node];
+            for contact in contacts {
                 if let std::collections::btree_map::Entry::Vacant(entry) = known.entry(contact) {
-                    entry.insert(Some(*node));
+                    entry.insert(Some(node));
                     steps[step].discovered.push(contact);
                 }
             }
         }
     }
 
+    let final_nodes: Vec<LookupResult> = state
+        .closest()
+        .into_iter()
+        .map(|entry| LookupResult {
+            node: entry.id,
+            distance: entry.distance,
+            discovered_by: known.get(&entry.id).copied().flatten(),
+        })
+        .collect();
     let seen: Vec<LookupResult> = rank(known.keys().copied().collect())
         .into_iter()
         .map(|(distance, node)| LookupResult {
@@ -149,7 +167,6 @@ pub fn lookup_preview(
             discovered_by: known.get(&node).copied().flatten(),
         })
         .collect();
-    let final_nodes: Vec<LookupResult> = seen.iter().take(k).cloned().collect();
     let final_ids: BTreeSet<EndpointId> = final_nodes.iter().map(|entry| entry.node).collect();
 
     let last_round = steps
@@ -182,10 +199,23 @@ pub fn closest_neighbors(
     source: EndpointId,
     limit: usize,
 ) -> BTreeMap<EndpointId, Vec<EndpointId>> {
+    let nodes: BTreeSet<EndpointId> = routes.keys().copied().collect();
+    closest_neighbors_for(routes, target, source, limit, &nodes)
+}
+
+/// Closest neighbors for only the requested nodes.
+pub fn closest_neighbors_for(
+    routes: &BTreeMap<EndpointId, Vec<EndpointId>>,
+    target: Target,
+    source: EndpointId,
+    limit: usize,
+    nodes: &BTreeSet<EndpointId>,
+) -> BTreeMap<EndpointId, Vec<EndpointId>> {
     assert!(limit > 0, "neighbor limit must be positive");
-    routes
+    nodes
         .iter()
-        .map(|(node, neighbors)| {
+        .filter_map(|node| {
+            let neighbors = routes.get(node)?;
             let mut ranked: Vec<(Distance, EndpointId)> = neighbors
                 .iter()
                 .copied()
@@ -196,14 +226,14 @@ pub fn closest_neighbors(
                 left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1))
             });
             ranked.dedup_by_key(|(_, neighbor)| *neighbor);
-            (
+            Some((
                 *node,
                 ranked
                     .into_iter()
                     .take(limit)
                     .map(|(_, neighbor)| neighbor)
                     .collect(),
-            )
+            ))
         })
         .collect()
 }

@@ -18,6 +18,15 @@
       </div>
 
       <form id="controls" class="controls">
+        <label title="Scenario shape: bootstrap, joining a warm DHT, majority churn and rejoin, or arbitrary-target lookups">
+          <span>Scenario</span>
+          <select id="scenario">
+            <option value="bootstrap">Bootstrap</option>
+            <option value="warm-join">Warm join</option>
+            <option value="churn-rejoin">Churn &amp; rejoin</option>
+            <option value="lookup-sweep">Lookup sweep</option>
+          </select>
+        </label>
         <label>
           <span>Nodes</span>
           <input id="nodes" type="number" min="2" max="200" step="1" value="60">
@@ -30,9 +39,33 @@
           <span>Alpha <span class="keep-case">α</span></span>
           <input id="alpha" type="number" min="1" max="64" step="1" value="3">
         </label>
-        <label>
-          <span>Seeds</span>
+        <label title="Initial seed nodes brought online at tick 0; every later node bootstraps from this set">
+          <span>Seed nodes</span>
           <input id="seeds" type="number" min="1" max="10" step="1" value="3">
+        </label>
+        <label title="Maximum random delivery delay added to each network leg">
+          <span>Jitter</span>
+          <input id="jitter" type="number" min="0" max="1000" step="1" value="0">
+        </label>
+        <label title="Extra one-way delay applied to replies; makes request and response paths asymmetric">
+          <span>Reply delay</span>
+          <input id="reply-delay" type="number" min="0" max="1000" step="1" value="0">
+        </label>
+        <label title="Deterministic percentage of logical deliveries dropped">
+          <span>Loss %</span>
+          <input id="loss" type="number" min="0" max="100" step="1" value="0">
+        </label>
+        <label title="Deterministic percentage of messages delivered twice">
+          <span>Dup %</span>
+          <input id="duplicate" type="number" min="0" max="100" step="1" value="0">
+        </label>
+        <label title="Seed for jitter, loss/duplication draws, delivery order, and scenario schedule">
+          <span>Schedule seed</span>
+          <input id="schedule-seed" type="number" min="0" step="1" value="0">
+        </label>
+        <label title="Number of consecutive schedule seeds included in the convergence report">
+          <span>Sweep seeds</span>
+          <input id="sweep-runs" type="number" min="1" max="16" step="1" value="1">
         </label>
         <label>
           <span>Latency</span>
@@ -80,9 +113,11 @@
             <span><i class="legend-line route"></i>routed peer</span>
             <span><i class="legend-line candidate"></i>lookup candidate</span>
             <span><i class="legend-line query"></i>lookup route</span>
+            <span><i class="legend-line message"></i>current-step message</span>
             <span><i class="legend-ring final"></i>closest result</span>
             <span><i class="legend-diamond target"></i>query target</span>
             <span><i class="legend-dot current"></i>current actor</span>
+            <span><i class="legend-ring seed"></i>seed node</span>
           </div>
         </div>
         <div class="graph-toolbar">

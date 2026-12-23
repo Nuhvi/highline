@@ -140,6 +140,7 @@ button {
 }
 
 .controls input,
+.controls select,
 .speed-label select {
   width: 82px;
   padding: 7px 8px;
@@ -152,7 +153,12 @@ button {
   font-size: 0.78rem;
 }
 
+.controls select#scenario {
+  width: 118px;
+}
+
 .controls input:focus,
+.controls select:focus,
 .speed-label select:focus {
   border-color: var(--accent);
   box-shadow: 0 0 0 2px var(--accent-soft);
@@ -332,12 +338,24 @@ button:disabled {
   border-top: 2px dashed var(--violet);
 }
 
+.legend-line.message {
+  border-top: 2px dotted var(--accent);
+}
+
 .legend-ring.final {
   width: 9px;
   height: 9px;
   display: inline-block;
   border-radius: 50%;
   border: 2px solid var(--green);
+}
+
+.legend-ring.seed {
+  width: 9px;
+  height: 9px;
+  display: inline-block;
+  border-radius: 50%;
+  border: 2px solid var(--blue);
 }
 
 .legend-dot {
@@ -566,6 +584,55 @@ kbd {
   stroke-dasharray: none;
 }
 
+.graph .connection.message-edge {
+  stroke-width: 2.6;
+  stroke-opacity: 0.95;
+  stroke-dasharray: 7 5;
+  animation: message-flow 0.9s linear infinite;
+  filter: drop-shadow(0 0 2px var(--surface));
+}
+
+.graph .connection.message-edge.query {
+  stroke: var(--accent);
+}
+
+.graph .connection.message-edge.response {
+  stroke: var(--blue);
+}
+
+.graph .connection.message-edge.dial {
+  stroke: var(--violet);
+}
+
+.graph .message-paths {
+  pointer-events: none;
+}
+
+.graph .message-packet {
+  pointer-events: none;
+  stroke: var(--surface);
+  stroke-width: 1.5;
+  filter: drop-shadow(0 1px 2px rgba(23, 23, 19, 0.28));
+}
+
+.graph .message-packet.query {
+  fill: var(--accent);
+}
+
+.graph .message-packet.response {
+  fill: var(--blue);
+}
+
+.graph .message-packet.dial {
+  fill: var(--violet);
+}
+
+@keyframes message-flow {
+  to {
+    stroke-dashoffset: -12;
+  }
+}
+
 .graph .connection.knowledge-edge {
   stroke: var(--violet);
   pointer-events: none;
@@ -646,6 +713,10 @@ kbd {
   stroke: #5f5c53;
   stroke-width: 1.7;
   transition: fill 100ms ease, stroke 100ms ease;
+}
+
+.graph .node.seed .node-circle {
+  stroke: var(--blue);
 }
 
 .graph .node:hover .node-circle {
@@ -837,6 +908,19 @@ kbd {
   font-family: var(--mono);
   font-size: 0.72rem;
   font-weight: 600;
+}
+
+.seed-tag {
+  padding: 1px 4px;
+  border: 1px solid rgba(45, 95, 139, 0.4);
+  border-radius: 2px;
+  color: var(--blue);
+  background: rgba(45, 95, 139, 0.08);
+  font-size: 0.56rem;
+  font-style: normal;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
 }
 
 .identity {
@@ -1373,6 +1457,24 @@ button.pill {
   border-color: rgba(189, 61, 103, 0.35);
   color: var(--pink);
   background: var(--pink-soft);
+}
+
+.pill.message.query {
+  border-color: rgba(217, 74, 43, 0.45);
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.pill.message.response {
+  border-color: rgba(45, 95, 139, 0.45);
+  color: var(--blue);
+  background: rgba(45, 95, 139, 0.08);
+}
+
+.pill.message.dial {
+  border-color: rgba(104, 74, 161, 0.4);
+  color: var(--violet);
+  background: var(--violet-soft);
 }
 
 .detail-lines {

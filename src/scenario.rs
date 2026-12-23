@@ -1,0 +1,944 @@
+//! Declarative scenarios and convergence measurements for the DHT harness.
+//!
+//! A scenario schedules actor state changes and commands on the world's
+//! discrete-event queue. It never drains the world between joins, so
+//! independent joins, lookups, and deliveries can interleave naturally.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::{IpAddr, Ipv4Addr};
+
+use iroh_base::EndpointId;
+use serde::{Deserialize, Serialize};
+
+use crate::core::{Command, Decision};
+use crate::sim::{ActorId, World, WorldConfig, WorldError, identity_from_seed};
+use crate::{Distance, Target, Tick};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScenarioKind {
+    Bootstrap,
+    WarmJoin,
+    ChurnRejoin,
+    LookupSweep,
+}
+
+impl ScenarioKind {
+    pub const ALL: [Self; 4] = [
+        Self::Bootstrap,
+        Self::WarmJoin,
+        Self::ChurnRejoin,
+        Self::LookupSweep,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Bootstrap => "bootstrap",
+            Self::WarmJoin => "warm-join",
+            Self::ChurnRejoin => "churn-rejoin",
+            Self::LookupSweep => "lookup-sweep",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "bootstrap" => Some(Self::Bootstrap),
+            "warm-join" => Some(Self::WarmJoin),
+            "churn-rejoin" => Some(Self::ChurnRejoin),
+            "lookup-sweep" => Some(Self::LookupSweep),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScenarioConfig {
+    pub kind: ScenarioKind,
+    pub nodes: usize,
+    pub seeds: usize,
+    pub latency: Tick,
+    pub reply_delay: Tick,
+    pub jitter: Tick,
+    pub schedule_seed: u64,
+    pub query_timeout: Tick,
+    pub loss_per_mille: u16,
+    pub duplicate_per_mille: u16,
+    /// Number of schedule seeds evaluated by the web convergence report.
+    pub sweep_runs: usize,
+    pub k: usize,
+    pub alpha: usize,
+    /// Spacing between scheduled join/rejoin events.
+    pub join_interval: Tick,
+}
+
+impl ScenarioConfig {
+    pub fn new(kind: ScenarioKind, nodes: usize, seeds: usize) -> Self {
+        let mut config = Self {
+            kind,
+            nodes,
+            seeds,
+            latency: 5,
+            reply_delay: 0,
+            jitter: 0,
+            schedule_seed: 0,
+            query_timeout: 100,
+            loss_per_mille: 0,
+            duplicate_per_mille: 0,
+            sweep_runs: 1,
+            k: 8,
+            alpha: 3,
+            join_interval: 4,
+        };
+        config.normalize();
+        config
+    }
+
+    fn normalize(&mut self) {
+        self.seeds = self.seeds.clamp(1, self.nodes.saturating_sub(1).max(1));
+    }
+
+    pub fn world_config(&self) -> WorldConfig {
+        WorldConfig {
+            latency: self.latency,
+            reply_delay: self.reply_delay,
+            jitter: self.jitter,
+            seed: self.schedule_seed,
+            k: self.k,
+            alpha: self.alpha,
+            query_timeout: self.query_timeout,
+            order: if self.jitter == 0
+                && self.schedule_seed == 0
+                && self.reply_delay == 0
+                && self.loss_per_mille == 0
+                && self.duplicate_per_mille == 0
+            {
+                crate::sim::EventOrder::Fifo
+            } else {
+                crate::sim::EventOrder::Seeded
+            },
+            loss_per_mille: self.loss_per_mille,
+            duplicate_per_mille: self.duplicate_per_mille,
+        }
+    }
+
+    fn settle_pad(&self) -> Tick {
+        self.query_timeout
+            + self
+                .latency
+                .saturating_add(self.reply_delay)
+                .saturating_mul(8)
+            + self.jitter
+            + 20
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScenarioActor {
+    pub index: usize,
+    pub label: String,
+    pub identity: EndpointId,
+    pub address: IpAddr,
+    pub seed: bool,
+    pub initial_online: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ActionKind {
+    SetOnline(bool),
+    Command(Command),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScheduledAction {
+    pub at: Tick,
+    pub actor: usize,
+    pub action: ActionKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Scenario {
+    pub kind: ScenarioKind,
+    pub config: ScenarioConfig,
+    pub actors: Vec<ScenarioActor>,
+    pub actions: Vec<ScheduledAction>,
+}
+
+impl Scenario {
+    pub fn build(kind: ScenarioKind, config: ScenarioConfig) -> Self {
+        let mut config = config;
+        config.kind = kind;
+        config.normalize();
+        let mut actors: Vec<ScenarioActor> = (0..config.nodes).map(actor_spec).collect();
+        for actor in &mut actors {
+            actor.seed = actor.index < config.seeds;
+            actor.initial_online = actor.seed;
+        }
+        let mut scenario = Self {
+            kind,
+            config,
+            actors,
+            actions: Vec::new(),
+        };
+        match kind {
+            ScenarioKind::Bootstrap => scenario.build_bootstrap(),
+            ScenarioKind::WarmJoin => scenario.build_warm_join(),
+            ScenarioKind::ChurnRejoin => scenario.build_churn_rejoin(),
+            ScenarioKind::LookupSweep => scenario.build_lookup_sweep(),
+        }
+        scenario.actions.sort_by_key(|action| action.at);
+        scenario
+    }
+
+    pub fn actor_identity(&self, index: usize) -> EndpointId {
+        self.actors[index].identity
+    }
+
+    pub fn peer(&self, index: usize) -> iroh_base::EndpointAddr {
+        self.actors[index].identity.into()
+    }
+
+    fn schedule_online(&mut self, at: Tick, actor: usize, online: bool) {
+        self.actions.push(ScheduledAction {
+            at,
+            actor,
+            action: ActionKind::SetOnline(online),
+        });
+    }
+
+    fn schedule_command(&mut self, at: Tick, actor: usize, command: Command) {
+        self.actions.push(ScheduledAction {
+            at,
+            actor,
+            action: ActionKind::Command(command),
+        });
+    }
+
+    fn schedule_bootstrap(&mut self, at: Tick, actor: usize, contacts: &[usize]) {
+        let command = Command::Bootstrap {
+            seeds: contacts.iter().map(|index| self.peer(*index)).collect(),
+        };
+        self.schedule_command(at, actor, command);
+    }
+
+    /// Bring non-seed nodes online one at a time, each bootstrapping from the
+    /// initial seed set. Seeds bootstrap among themselves at tick zero.
+    fn schedule_bootstrap_network(&mut self, first_member: usize, start_at: Tick) {
+        let seeds = self.config.seeds;
+        for actor in 1..seeds {
+            self.schedule_bootstrap(0, actor, &(0..actor).collect::<Vec<_>>());
+        }
+        for actor in first_member..self.config.nodes {
+            let join_at = start_at + (actor - first_member) as Tick * self.config.join_interval;
+            self.schedule_online(join_at, actor, true);
+            self.schedule_bootstrap(join_at + 1, actor, &(0..seeds).collect::<Vec<_>>());
+        }
+    }
+
+    fn build_bootstrap(&mut self) {
+        self.schedule_bootstrap_network(self.config.seeds, 1);
+    }
+
+    fn build_warm_join(&mut self) {
+        let nodes = self.config.nodes;
+        let seeds = self.config.seeds;
+        let founding = ((nodes * 3) / 4).max(seeds + 1).min(nodes);
+        self.schedule_bootstrap_network(seeds, 1);
+
+        // The first extra node is part of the founding set, not a late joiner.
+        if founding <= seeds {
+            return;
+        }
+        let late_start =
+            2 + (founding - seeds) as Tick * self.config.join_interval + self.config.settle_pad();
+        let referrers: Vec<usize> = (seeds..founding).collect();
+        let fallback: Vec<usize> = (0..seeds).collect();
+        for (offset, actor) in (founding..nodes).enumerate() {
+            let join_at = late_start + offset as Tick * self.config.join_interval;
+            let pool = if referrers.is_empty() {
+                &fallback
+            } else {
+                &referrers
+            };
+            let first = pool[offset % pool.len()];
+            let second = pool[(offset + 1 + offset / pool.len().max(1)) % pool.len()];
+            let contacts = if first == second {
+                vec![first]
+            } else {
+                vec![first, second]
+            };
+            self.schedule_online(join_at, actor, true);
+            self.schedule_bootstrap(join_at + 1, actor, &contacts);
+        }
+    }
+
+    fn build_churn_rejoin(&mut self) {
+        let nodes = self.config.nodes;
+        let seeds = self.config.seeds;
+        self.schedule_bootstrap_network(seeds, 1);
+        let build_end = 2 + (nodes - seeds) as Tick * self.config.join_interval;
+        let churn_at = build_end + self.config.settle_pad();
+        let rejoin_at = churn_at + 20;
+
+        // Keep a minority of non-seed actors alive. The initial bootstrap
+        // seeds are deliberately among the churned actors for larger runs.
+        let mut survivors: Vec<usize> = (0..nodes).filter(|index| index % 4 == 3).collect();
+        if survivors.is_empty() {
+            survivors.push(nodes - 1);
+        }
+        let survivor_set: BTreeSet<usize> = survivors.iter().copied().collect();
+        let churned: Vec<usize> = (0..nodes)
+            .filter(|index| !survivor_set.contains(index))
+            .collect();
+        let still_offline_count = (nodes / 10).max(1).min(churned.len().saturating_sub(1));
+        let still_offline: BTreeSet<usize> = churned
+            .iter()
+            .rev()
+            .take(still_offline_count)
+            .copied()
+            .collect();
+        let returning: Vec<usize> = churned
+            .iter()
+            .copied()
+            .filter(|index| !still_offline.contains(index))
+            .collect();
+
+        for &actor in &churned {
+            self.schedule_online(churn_at, actor, false);
+        }
+
+        let remembered_non_seeds: Vec<usize> = survivor_set
+            .iter()
+            .copied()
+            .chain(returning.iter().copied())
+            .filter(|index| *index >= seeds)
+            .collect();
+
+        for (offset, &actor) in returning.iter().enumerate() {
+            self.schedule_online(rejoin_at, actor, true);
+            let mut contacts = Vec::new();
+            if !remembered_non_seeds.is_empty() {
+                for step in 0..2 {
+                    let candidate =
+                        remembered_non_seeds[(offset + step) % remembered_non_seeds.len()];
+                    if candidate != actor && !contacts.contains(&candidate) {
+                        contacts.push(candidate);
+                    }
+                }
+            }
+            if contacts.is_empty() {
+                let candidate = survivors[offset % survivors.len()];
+                if candidate != actor {
+                    contacts.push(candidate);
+                }
+            }
+            // Some returners also try a remembered contact that is still down,
+            // exercising timeout and fallback to the live contact.
+            if offset % 3 == 0
+                && let Some(&offline) = still_offline.iter().next()
+                && offline != actor
+                && !contacts.contains(&offline)
+            {
+                contacts.push(offline);
+            }
+            self.schedule_bootstrap(rejoin_at + 2 + (offset % 3) as Tick, actor, &contacts);
+        }
+
+        // Once the live membership has settled again, search from every live
+        // actor. This makes post-churn convergence measurable separately from
+        // the bootstrap lookups that repaired the routes.
+        let sweep_start = rejoin_at + 6 + self.config.settle_pad().max(120);
+        for (offset, actor) in survivors.iter().chain(returning.iter()).enumerate() {
+            self.schedule_command(
+                sweep_start + offset as Tick * 2,
+                *actor,
+                Command::FindNode {
+                    target: target_for(*actor),
+                },
+            );
+        }
+    }
+
+    fn build_lookup_sweep(&mut self) {
+        let nodes = self.config.nodes;
+        let seeds = self.config.seeds;
+        self.schedule_bootstrap_network(seeds, 1);
+        let lookup_start =
+            2 + (nodes - seeds) as Tick * self.config.join_interval + self.config.settle_pad();
+        for actor in 0..nodes {
+            let target = target_for(actor);
+            self.schedule_command(
+                lookup_start + actor as Tick * 2,
+                actor,
+                Command::FindNode { target },
+            );
+        }
+    }
+}
+
+fn actor_spec(index: usize) -> ScenarioActor {
+    let mut bytes = [0u8; 32];
+    bytes[..8].copy_from_slice(&(index as u64 + 1).to_le_bytes());
+    let identity = identity_from_seed(bytes);
+    let last_octet = u8::try_from(index + 1).expect("simulation node count fits in an IPv4 octet");
+    ScenarioActor {
+        index,
+        label: format!("N{}", index + 1),
+        identity,
+        address: IpAddr::V4(Ipv4Addr::new(198, 51, 100, last_octet)),
+        seed: false,
+        initial_online: false,
+    }
+}
+
+fn target_for(index: usize) -> Target {
+    let mut bytes = [0xa5u8; 32];
+    bytes[..8].copy_from_slice(&(0x1000u64 + index as u64).to_le_bytes());
+    Target::from(identity_from_seed(bytes))
+}
+
+pub struct ScenarioRun {
+    pub world: World,
+    pub scenario: Scenario,
+    pub actor_ids: Vec<ActorId>,
+}
+
+impl ScenarioRun {
+    pub fn actor_identity_map(&self) -> BTreeMap<ActorId, EndpointId> {
+        self.actor_ids
+            .iter()
+            .enumerate()
+            .map(|(index, actor)| (*actor, self.scenario.actors[index].identity))
+            .collect()
+    }
+
+    pub fn labels(&self) -> BTreeMap<EndpointId, String> {
+        self.scenario
+            .actors
+            .iter()
+            .map(|actor| (actor.identity, actor.label.clone()))
+            .collect()
+    }
+}
+
+/// Create the world for a scenario and schedule its actions without running.
+pub fn start(scenario: &Scenario) -> Result<ScenarioRun, WorldError> {
+    let mut world = World::with_config(scenario.config.world_config());
+    world.enable_invariant_checks();
+    let mut actor_ids = Vec::with_capacity(scenario.actors.len());
+    for actor in &scenario.actors {
+        let id = if actor.initial_online {
+            world.add_node(actor.identity, actor.address, 100)
+        } else {
+            world.add_node_offline(actor.identity, actor.address, 100)
+        };
+        actor_ids.push(id);
+    }
+    for action in &scenario.actions {
+        let actor = actor_ids[action.actor];
+        match &action.action {
+            ActionKind::SetOnline(online) => world.set_online(actor, action.at, *online)?,
+            ActionKind::Command(command) => world.command(actor, action.at, command.clone())?,
+        }
+    }
+    Ok(ScenarioRun {
+        world,
+        scenario: scenario.clone(),
+        actor_ids,
+    })
+}
+
+pub fn run(scenario: &Scenario) -> Result<ScenarioRun, WorldError> {
+    let mut run = start(scenario)?;
+    while run.world.step().is_some() {}
+    Ok(run)
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LookupMeasurement {
+    pub actor: ActorId,
+    pub lookup: crate::core::LookupId,
+    pub target: Target,
+    pub completed_at: Tick,
+    pub returned: Vec<EndpointId>,
+    pub expected: Vec<EndpointId>,
+    pub hits: usize,
+    pub recall: f64,
+    pub top_correct: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ConvergenceSummary {
+    pub lookups: Vec<LookupMeasurement>,
+    pub mean_recall: f64,
+    pub top_correct_fraction: f64,
+}
+
+/// Compare every recorded lookup completion with the true closest live nodes
+/// at the end of the run. Use this for scenarios whose live membership is
+/// stable while lookups complete, such as lookup sweeps.
+pub fn measure_lookups(
+    world: &World,
+    identities: &BTreeMap<ActorId, EndpointId>,
+    k: usize,
+) -> ConvergenceSummary {
+    measure_lookups_inner(world, identities, k, false)
+}
+
+/// Measure only explicit `FindNode`-style lookups, excluding bootstrap
+/// self-lookups (whose target is the source's own ID).
+pub fn measure_find_node_lookups(
+    world: &World,
+    identities: &BTreeMap<ActorId, EndpointId>,
+    k: usize,
+) -> ConvergenceSummary {
+    measure_lookups_inner(world, identities, k, true)
+}
+
+fn measure_lookups_inner(
+    world: &World,
+    identities: &BTreeMap<ActorId, EndpointId>,
+    k: usize,
+    find_node_only: bool,
+) -> ConvergenceSummary {
+    let live: Vec<EndpointId> = identities
+        .iter()
+        .filter(|(actor, _)| world.is_online(**actor).unwrap_or(false))
+        .map(|(_, identity)| *identity)
+        .collect();
+    let mut lookups = Vec::new();
+    for record in world.trace() {
+        let Some(&actor_identity) = identities.get(&record.actor) else {
+            continue;
+        };
+        for decision in &record.decisions {
+            let Decision::LookupCompleted {
+                lookup,
+                target,
+                closest,
+            } = decision
+            else {
+                continue;
+            };
+            if find_node_only && *target == Target::from(actor_identity) {
+                continue;
+            }
+            let expected = closest_of(&live, target, k);
+            let returned: Vec<EndpointId> = closest.iter().map(|entry| entry.id).collect();
+            let expected_set: BTreeSet<EndpointId> = expected.iter().copied().collect();
+            let hits = returned
+                .iter()
+                .filter(|identity| expected_set.contains(*identity))
+                .count();
+            let recall = if expected.is_empty() {
+                1.0
+            } else {
+                hits as f64 / expected.len() as f64
+            };
+            let top_correct = returned.first() == expected.first();
+            lookups.push(LookupMeasurement {
+                actor: record.actor,
+                lookup: *lookup,
+                target: *target,
+                completed_at: record.at,
+                returned,
+                expected,
+                hits,
+                recall,
+                top_correct,
+            });
+        }
+    }
+
+    summarize(lookups)
+}
+
+fn summarize(lookups: Vec<LookupMeasurement>) -> ConvergenceSummary {
+    let mean_recall = if lookups.is_empty() {
+        1.0
+    } else {
+        lookups.iter().map(|lookup| lookup.recall).sum::<f64>() / lookups.len() as f64
+    };
+    let top_correct_fraction = if lookups.is_empty() {
+        1.0
+    } else {
+        lookups.iter().filter(|lookup| lookup.top_correct).count() as f64 / lookups.len() as f64
+    };
+    ConvergenceSummary {
+        lookups,
+        mean_recall,
+        top_correct_fraction,
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SweepSeedResult {
+    pub schedule_seed: u64,
+    pub lookups: usize,
+    pub mean_recall: f64,
+    pub top_correct_fraction: f64,
+    pub settled: bool,
+    pub invariant_violations: usize,
+    pub events: usize,
+    pub completed_at: Tick,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SweepReport {
+    pub runs: Vec<SweepSeedResult>,
+    pub lookups: usize,
+    pub mean_recall: f64,
+    pub worst_run_recall: f64,
+    pub top_correct_fraction: f64,
+    pub all_settled: bool,
+    pub invariant_violations: usize,
+}
+
+/// Run the same scenario once per schedule seed and aggregate convergence.
+///
+/// The scenario's delivery, latency, churn, and lookup parameters stay fixed;
+/// only the seeded jitter, duplicate/loss draws, and delivery order vary.
+pub fn sweep_convergence(
+    base: &ScenarioConfig,
+    schedule_seeds: &[u64],
+) -> Result<SweepReport, WorldError> {
+    let mut runs = Vec::with_capacity(schedule_seeds.len());
+    let mut scenario = Scenario::build(base.kind, base.clone());
+    for &seed in schedule_seeds {
+        scenario.config.schedule_seed = seed;
+        let run = run(&scenario)?;
+        let identities = run.actor_identity_map();
+        let summary = measure_find_node_lookups(&run.world, &identities, scenario.config.k);
+        let lookups = summary.lookups.len();
+        runs.push(SweepSeedResult {
+            schedule_seed: seed,
+            lookups,
+            mean_recall: if lookups == 0 {
+                0.0
+            } else {
+                summary.mean_recall
+            },
+            top_correct_fraction: if lookups == 0 {
+                0.0
+            } else {
+                summary.top_correct_fraction
+            },
+            settled: run.world.is_quiescent(),
+            invariant_violations: run.world.violations().len(),
+            events: run.world.trace().len(),
+            completed_at: run.world.now(),
+        });
+    }
+
+    let lookups: usize = runs.iter().map(|run| run.lookups).sum();
+    let mean_recall = if lookups == 0 {
+        0.0
+    } else {
+        runs.iter()
+            .map(|run| run.mean_recall * run.lookups as f64)
+            .sum::<f64>()
+            / lookups as f64
+    };
+    let worst_run_recall = runs
+        .iter()
+        .map(|run| run.mean_recall)
+        .fold(1.0_f64, f64::min);
+    let top_correct_fraction = if lookups == 0 {
+        0.0
+    } else {
+        runs.iter()
+            .map(|run| run.top_correct_fraction * run.lookups as f64)
+            .sum::<f64>()
+            / lookups as f64
+    };
+    Ok(SweepReport {
+        all_settled: runs.iter().all(|run| run.settled),
+        invariant_violations: runs.iter().map(|run| run.invariant_violations).sum(),
+        runs,
+        lookups,
+        mean_recall,
+        worst_run_recall,
+        top_correct_fraction,
+    })
+}
+
+pub fn closest_of(nodes: &[EndpointId], target: &Target, k: usize) -> Vec<EndpointId> {
+    let mut ranked: Vec<(Distance, EndpointId)> = nodes
+        .iter()
+        .copied()
+        .map(|node| (Target::from(node).distance_to(target), node))
+        .collect();
+    ranked.sort_unstable_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+    ranked.into_iter().take(k).map(|(_, node)| node).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(kind: ScenarioKind, nodes: usize) -> ScenarioConfig {
+        let mut config = ScenarioConfig::new(kind, nodes, 3);
+        config.latency = 2;
+        config.jitter = 1;
+        config.schedule_seed = 11;
+        config.query_timeout = 40;
+        config.k = 6;
+        config.alpha = 3;
+        config.join_interval = 2;
+        config
+    }
+
+    fn assert_clean(run: &ScenarioRun) {
+        assert!(
+            run.world.violations().is_empty(),
+            "invariant violations: {:#?}",
+            run.world.violations()
+        );
+        assert!(
+            run.world.snapshot().pending_events == 0,
+            "world did not settle"
+        );
+        for actor in &run.actor_ids {
+            assert!(
+                run.world
+                    .core(*actor)
+                    .unwrap()
+                    .snapshot()
+                    .lookups
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn bootstrap_scenario_runs_concurrently_and_settles_cleanly() {
+        let scenario =
+            Scenario::build(ScenarioKind::Bootstrap, config(ScenarioKind::Bootstrap, 16));
+        let run = run(&scenario).unwrap();
+        assert_clean(&run);
+        for (index, actor) in run.actor_ids.iter().enumerate() {
+            assert!(
+                run.world.is_online(*actor).unwrap(),
+                "actor {index} never came online"
+            );
+        }
+        let joins: Vec<Tick> = scenario
+            .actions
+            .iter()
+            .filter(|action| {
+                matches!(
+                    action.action,
+                    ActionKind::Command(Command::Bootstrap { .. })
+                )
+            })
+            .map(|action| action.at)
+            .collect();
+        assert!(joins.windows(2).any(|pair| pair[0] == pair[1]));
+    }
+
+    #[test]
+    fn warm_join_bootstraps_late_nodes_from_non_seed_members() {
+        let scenario = Scenario::build(ScenarioKind::WarmJoin, config(ScenarioKind::WarmJoin, 20));
+        let seeds = scenario.config.seeds;
+        let bootstrap_contacts: Vec<Vec<usize>> = scenario
+            .actions
+            .iter()
+            .filter_map(|action| match &action.action {
+                ActionKind::Command(Command::Bootstrap { seeds }) => Some(
+                    seeds
+                        .iter()
+                        .map(|peer| {
+                            scenario
+                                .actors
+                                .iter()
+                                .position(|actor| actor.identity == peer.id)
+                                .unwrap()
+                        })
+                        .collect(),
+                ),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            bootstrap_contacts
+                .iter()
+                .skip(seeds.saturating_sub(1))
+                .any(|contacts| contacts.iter().all(|index| *index >= seeds))
+        );
+        let run = run(&scenario).unwrap();
+        assert_clean(&run);
+        assert!(
+            run.actor_ids
+                .iter()
+                .all(|actor| run.world.is_online(*actor).unwrap())
+        );
+    }
+
+    #[test]
+    fn churn_rejoin_uses_remembered_peers_and_survives_invariants() {
+        let scenario = Scenario::build(
+            ScenarioKind::ChurnRejoin,
+            config(ScenarioKind::ChurnRejoin, 20),
+        );
+        let run = run(&scenario).unwrap();
+        assert_clean(&run);
+
+        let still_offline = run
+            .actor_ids
+            .iter()
+            .enumerate()
+            .filter(|(index, actor)| {
+                !run.scenario.actors[*index].initial_online
+                    && !run.world.is_online(**actor).unwrap()
+            })
+            .count();
+        assert!(
+            still_offline >= 1,
+            "scenario should retain an offline contact"
+        );
+        let online = run
+            .actor_ids
+            .iter()
+            .filter(|actor| run.world.is_online(**actor).unwrap())
+            .count();
+        assert!(online > scenario.config.nodes / 2);
+
+        let offline_events = run
+            .world
+            .trace()
+            .iter()
+            .filter(|record| {
+                record
+                    .decisions
+                    .iter()
+                    .any(|decision| matches!(decision, Decision::DialTimedOut { .. }))
+            })
+            .count();
+        assert!(
+            offline_events > 0,
+            "remembered offline contacts should time out"
+        );
+
+        let identities = run.actor_identity_map();
+        let summary = measure_lookups(&run.world, &identities, scenario.config.k);
+        let live_sweep_targets: BTreeSet<Target> = run
+            .actor_ids
+            .iter()
+            .enumerate()
+            .filter(|(_, actor)| run.world.is_online(**actor).unwrap())
+            .map(|(index, _)| target_for(index))
+            .collect();
+        let sweep: Vec<_> = summary
+            .lookups
+            .iter()
+            .filter(|measurement| live_sweep_targets.contains(&measurement.target))
+            .collect();
+        assert_eq!(sweep.len(), online);
+        let mean_recall = sweep
+            .iter()
+            .map(|measurement| measurement.recall)
+            .sum::<f64>()
+            / sweep.len() as f64;
+        assert!(
+            mean_recall >= 0.75,
+            "post-churn mean recall was {mean_recall}: {sweep:#?}"
+        );
+    }
+
+    #[test]
+    fn lookup_sweep_reaches_the_true_closest_nodes_under_jitter() {
+        let scenario = Scenario::build(
+            ScenarioKind::LookupSweep,
+            config(ScenarioKind::LookupSweep, 20),
+        );
+        let run = run(&scenario).unwrap();
+        assert_clean(&run);
+        let identities = run.actor_identity_map();
+        let summary = measure_lookups(&run.world, &identities, scenario.config.k);
+        let sweep_targets: BTreeSet<Target> = (0..scenario.config.nodes).map(target_for).collect();
+        let sweep: Vec<_> = summary
+            .lookups
+            .iter()
+            .filter(|measurement| sweep_targets.contains(&measurement.target))
+            .collect();
+        assert_eq!(sweep.len(), scenario.config.nodes);
+        let mean_recall = sweep
+            .iter()
+            .map(|measurement| measurement.recall)
+            .sum::<f64>()
+            / sweep.len() as f64;
+        let top_correct = sweep
+            .iter()
+            .filter(|measurement| measurement.top_correct)
+            .count() as f64
+            / sweep.len() as f64;
+        assert!(
+            mean_recall >= 0.8,
+            "mean recall was {mean_recall}: {sweep:#?}"
+        );
+        assert!(
+            top_correct >= 0.8,
+            "top candidate was correct for {top_correct}: {sweep:#?}"
+        );
+    }
+
+    #[test]
+    fn schedule_seed_sweep_reports_convergence_and_reproducibility() {
+        let mut sweep_config = config(ScenarioKind::LookupSweep, 20);
+        sweep_config.jitter = 4;
+        sweep_config.schedule_seed = 0;
+        let seeds = [0, 1, 2, 3, 4];
+        let report = sweep_convergence(&sweep_config, &seeds).unwrap();
+
+        assert!(report.all_settled, "{report:#?}");
+        assert_eq!(report.invariant_violations, 0);
+        assert_eq!(report.lookups, seeds.len() * sweep_config.nodes);
+        assert!(
+            report
+                .runs
+                .iter()
+                .all(|run| run.lookups == sweep_config.nodes)
+        );
+        assert!(
+            report.worst_run_recall >= 0.8,
+            "worst schedule recall was {}: {report:#?}",
+            report.worst_run_recall
+        );
+        assert!(
+            report.mean_recall >= 0.85,
+            "mean schedule recall was {}: {report:#?}",
+            report.mean_recall
+        );
+
+        let replay = sweep_convergence(&sweep_config, &[seeds[0]]).unwrap();
+        assert_eq!(replay.runs[0].events, report.runs[0].events);
+        assert_eq!(replay.runs[0].mean_recall, report.runs[0].mean_recall);
+        assert_eq!(replay.runs[0].completed_at, report.runs[0].completed_at);
+    }
+
+    #[test]
+    fn lossy_asymmetric_sweep_still_terminates_without_violations() {
+        let mut sweep_config = config(ScenarioKind::LookupSweep, 12);
+        sweep_config.jitter = 2;
+        sweep_config.reply_delay = 3;
+        sweep_config.loss_per_mille = 100;
+        sweep_config.duplicate_per_mille = 100;
+        let report = sweep_convergence(&sweep_config, &[7, 8, 9]).unwrap();
+        assert!(report.all_settled, "{report:#?}");
+        assert_eq!(report.invariant_violations, 0);
+        assert_eq!(report.lookups, 3 * sweep_config.nodes);
+    }
+
+    #[test]
+    fn schedule_seeds_reproduce_or_vary_the_whole_run() {
+        let first = config(ScenarioKind::WarmJoin, 16);
+        let a = run(&Scenario::build(ScenarioKind::WarmJoin, first.clone())).unwrap();
+        let b = run(&Scenario::build(ScenarioKind::WarmJoin, first)).unwrap();
+        assert_eq!(a.world.trace(), b.world.trace());
+
+        let mut other = config(ScenarioKind::WarmJoin, 16);
+        other.schedule_seed = 99;
+        let c = run(&Scenario::build(ScenarioKind::WarmJoin, other)).unwrap();
+        assert_ne!(a.world.trace(), c.world.trace());
+        assert_clean(&a);
+        assert_clean(&c);
+    }
+}

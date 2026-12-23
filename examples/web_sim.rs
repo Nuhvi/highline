@@ -10,18 +10,21 @@
 //! CSS, and JavaScript frontend and computes simulations on demand. No external
 //! web framework or CDN is used.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::error::Error;
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
+use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use highline::core::{Command, CoreSnapshot, DEFAULT_ALPHA};
-use highline::preview::{closest_neighbors, lookup_preview};
-use highline::sim::{ActorId, TraceRecord, World, identity_from_seed};
+use highline::core::{CoreSnapshot, DEFAULT_ALPHA};
+use highline::preview::{closest_neighbors_for, lookup_preview};
+use highline::scenario::{
+    self, Scenario, ScenarioConfig, ScenarioKind, measure_find_node_lookups, sweep_convergence,
+};
+use highline::sim::{ActorId, TraceRecord};
 use highline::{EndpointId, Target};
 use serde::Serialize;
 
@@ -36,11 +39,13 @@ const DEFAULT_K: usize = 8;
 const MAX_K: usize = 64;
 const MAX_ALPHA: usize = 64;
 const MAX_STORED_RUNS: usize = 4;
+const MAX_SWEEP_RUNS: usize = 16;
 
 #[derive(Serialize)]
 struct SimulationResponse {
     run_id: u64,
     config: SimConfig,
+    metrics: SimMetrics,
     actors: Vec<WebActor>,
     initial_nodes: Vec<WebNode>,
     frames: Vec<WebFrame>,
@@ -48,10 +53,29 @@ struct SimulationResponse {
 }
 
 #[derive(Serialize)]
+struct SimMetrics {
+    find_node_lookups: usize,
+    mean_recall: f64,
+    worst_run_recall: f64,
+    top_correct_fraction: f64,
+    sweep_runs: usize,
+    sweep_seeds: Vec<u64>,
+    all_settled: bool,
+    invariant_violations: usize,
+}
+
+#[derive(Serialize)]
 struct SimConfig {
+    scenario: String,
     nodes: usize,
     seeds: usize,
     latency: u64,
+    reply_delay: u64,
+    jitter: u64,
+    schedule_seed: u64,
+    loss_per_mille: u16,
+    duplicate_per_mille: u16,
+    sweep_runs: usize,
     k: usize,
     alpha: usize,
 }
@@ -63,6 +87,8 @@ struct WebActor {
     identity: EndpointId,
     /// First frame index at which this actor should be visible.
     added_at: usize,
+    /// Initial seed node, online at tick zero.
+    seed: bool,
 }
 
 #[derive(Serialize)]
@@ -70,6 +96,8 @@ struct WebFrame {
     /// Trace record with simulated endpoint IDs replaced by short node labels.
     record: serde_json::Value,
     node: WebNode,
+    /// Actors whose process is offline when this event is processed.
+    offline_actors: Vec<u64>,
 }
 
 #[derive(Serialize)]
@@ -103,18 +131,6 @@ struct WebLookup {
     in_flight: usize,
 }
 
-struct RawFrame {
-    record: TraceRecord,
-    snapshot: CoreSnapshot,
-}
-
-struct PendingActor {
-    actor: ActorId,
-    identity: EndpointId,
-    label: String,
-    added_at: usize,
-}
-
 #[derive(Clone)]
 struct StoredActor {
     actor: u64,
@@ -122,12 +138,14 @@ struct StoredActor {
 }
 
 struct StoredRun {
+    frame_count: usize,
     k: usize,
     alpha: usize,
     by_actor: BTreeMap<u64, StoredActor>,
     by_identity: BTreeMap<EndpointId, u64>,
     initial_routes: BTreeMap<EndpointId, Vec<EndpointId>>,
-    frame_routes: Vec<(EndpointId, Vec<EndpointId>)>,
+    /// Sparse per-actor history: `(frame index, complete routing neighbors)`.
+    route_history: BTreeMap<EndpointId, Vec<(usize, Vec<EndpointId>)>>,
 }
 
 #[derive(Default)]
@@ -386,9 +404,18 @@ fn simulation_from_query(
     query: &str,
     store: &Mutex<RunStore>,
 ) -> Result<SimulationResponse, String> {
+    let kind_name = query_value(query, "scenario").unwrap_or("bootstrap");
+    let kind =
+        ScenarioKind::parse(kind_name).ok_or_else(|| format!("unknown scenario {kind_name:?}"))?;
     let nodes: usize = query_number(query, "nodes", 12)?;
     let seeds: usize = query_number(query, "seeds", 2)?;
     let latency: u64 = query_number(query, "latency", 5)?;
+    let reply_delay: u64 = query_number(query, "reply_delay", 0)?;
+    let jitter: u64 = query_number(query, "jitter", 0)?;
+    let schedule_seed: u64 = query_number(query, "schedule_seed", 0)?;
+    let loss_per_mille: u16 = query_number(query, "loss_per_mille", 0)?;
+    let duplicate_per_mille: u16 = query_number(query, "duplicate_per_mille", 0)?;
+    let sweep_runs: usize = query_number(query, "sweep_runs", 1)?;
     let k: usize = query_number(query, "k", DEFAULT_K)?;
     let alpha: usize = query_number(query, "alpha", DEFAULT_ALPHA)?;
 
@@ -401,14 +428,39 @@ fn simulation_from_query(
     if latency == 0 || latency > 1000 {
         return Err("latency must be between 1 and 1000".to_string());
     }
+    if reply_delay > 1000 {
+        return Err("reply delay must be between 0 and 1000".to_string());
+    }
+    if jitter > 1000 {
+        return Err("jitter must be between 0 and 1000".to_string());
+    }
+    if loss_per_mille > 1000 {
+        return Err("loss must be at most 1000 per mille (100%)".to_string());
+    }
+    if duplicate_per_mille > 1000 {
+        return Err("duplication must be at most 1000 per mille (100%)".to_string());
+    }
+    if !(1..=MAX_SWEEP_RUNS).contains(&sweep_runs) {
+        return Err(format!("sweep_runs must be between 1 and {MAX_SWEEP_RUNS}"));
+    }
     if k == 0 || k > MAX_K {
         return Err(format!("k must be between 1 and {MAX_K}"));
     }
     if alpha == 0 || alpha > MAX_ALPHA {
         return Err(format!("alpha must be between 1 and {MAX_ALPHA}"));
     }
-    let (mut response, stored) =
-        run_simulation(nodes, seeds, latency, k, alpha).map_err(|error| error.to_string())?;
+    let mut config = ScenarioConfig::new(kind, nodes, seeds);
+    config.latency = latency;
+    config.reply_delay = reply_delay;
+    config.jitter = jitter;
+    config.schedule_seed = schedule_seed;
+    config.loss_per_mille = loss_per_mille;
+    config.duplicate_per_mille = duplicate_per_mille;
+    config.sweep_runs = sweep_runs;
+    config.query_timeout = 100;
+    config.k = k;
+    config.alpha = alpha;
+    let (mut response, stored) = run_simulation(config).map_err(|error| error.to_string())?;
     let run_id = store
         .lock()
         .map_err(|_| "simulation store lock poisoned".to_string())?
@@ -418,58 +470,15 @@ fn simulation_from_query(
 }
 
 fn run_simulation(
-    nodes: usize,
-    seeds: usize,
-    latency: u64,
-    k: usize,
-    alpha: usize,
+    config: ScenarioConfig,
 ) -> Result<(SimulationResponse, StoredRun), Box<dyn Error>> {
-    let mut world = World::with_params(latency, k, alpha);
-    let mut pending_actors: Vec<PendingActor> = Vec::new();
-    let mut initial_snapshots: Vec<(ActorId, CoreSnapshot)> = Vec::new();
-    let mut raw_frames: Vec<RawFrame> = Vec::new();
+    let kind = config.kind;
+    let scenario = Scenario::build(kind, config);
+    let mut run = scenario::start(&scenario)?;
+    let actor_ids = run.actor_ids.clone();
 
-    for index in 0..nodes {
-        let mut seed = [0u8; 32];
-        seed[..8].copy_from_slice(&(index as u64 + 1).to_le_bytes());
-        let identity = identity_from_seed(seed);
-        let added_at = raw_frames.len();
-        let last_octet = u8::try_from(index + 1).expect("node limit fits in IPv4 octet");
-        let address = IpAddr::V4(Ipv4Addr::new(198, 51, 100, last_octet));
-        let actor = world.add_node(identity, address, 100);
-        initial_snapshots.push((actor, world.core(actor)?.snapshot()));
-
-        if !pending_actors.is_empty() {
-            let seed_peers = pending_actors
-                .iter()
-                .take(seeds)
-                .map(|actor| world.peer(actor.actor).cloned())
-                .collect::<Result<Vec<_>, _>>()?;
-            world.command(actor, world.now(), Command::Bootstrap { seeds: seed_peers })?;
-        }
-
-        while let Some(record) = world.step() {
-            let snapshot = world.core(record.actor)?.snapshot();
-            raw_frames.push(RawFrame { record, snapshot });
-        }
-
-        pending_actors.push(PendingActor {
-            actor,
-            identity,
-            label: format!("N{}", index + 1),
-            added_at,
-        });
-    }
-
-    let settled = world.snapshot().pending_events == 0
-        && pending_actors.iter().all(|actor| {
-            world
-                .core(actor.actor)
-                .map(|core| core.snapshot().lookup.is_none())
-                .unwrap_or(false)
-        });
-
-    let labels: BTreeMap<EndpointId, String> = pending_actors
+    let labels: BTreeMap<EndpointId, String> = scenario
+        .actors
         .iter()
         .map(|actor| (actor.identity, actor.label.clone()))
         .collect();
@@ -477,43 +486,12 @@ fn run_simulation(
         .iter()
         .map(|(id, label)| (id.to_string(), label.clone()))
         .collect();
-
-    let actors = pending_actors
+    let stored_actors: Vec<StoredActor> = scenario
+        .actors
         .iter()
-        .map(|actor| WebActor {
-            actor: actor.actor.get(),
-            label: actor.label.clone(),
-            identity: actor.identity,
-            added_at: actor.added_at,
-        })
-        .collect();
-
-    let initial_nodes = initial_snapshots
-        .iter()
-        .map(|(actor, snapshot)| convert_node(*actor, snapshot, &labels))
-        .collect();
-
-    let actor_identity: BTreeMap<ActorId, EndpointId> = pending_actors
-        .iter()
-        .map(|actor| (actor.actor, actor.identity))
-        .collect();
-    let initial_routes: BTreeMap<EndpointId, Vec<EndpointId>> = initial_snapshots
-        .iter()
-        .map(|(actor, snapshot)| (actor_identity[actor], routing_neighbors(snapshot)))
-        .collect();
-    let frame_routes: Vec<(EndpointId, Vec<EndpointId>)> = raw_frames
-        .iter()
-        .map(|frame| {
-            (
-                actor_identity[&frame.record.actor],
-                routing_neighbors(&frame.snapshot),
-            )
-        })
-        .collect();
-    let stored_actors: Vec<StoredActor> = pending_actors
-        .iter()
-        .map(|actor| StoredActor {
-            actor: actor.actor.get(),
+        .enumerate()
+        .map(|(index, actor)| StoredActor {
+            actor: actor_ids[index].get(),
             identity: actor.identity,
         })
         .collect();
@@ -525,39 +503,174 @@ fn run_simulation(
         .iter()
         .map(|actor| (actor.identity, actor.actor))
         .collect();
+    let actor_identity: BTreeMap<ActorId, EndpointId> = scenario
+        .actors
+        .iter()
+        .enumerate()
+        .map(|(index, actor)| (actor_ids[index], actor.identity))
+        .collect();
 
-    let frames = raw_frames
+    let mut initial_nodes = Vec::with_capacity(actor_ids.len());
+    let mut initial_routes = BTreeMap::new();
+    let mut last_routes = BTreeMap::new();
+    let mut route_history: BTreeMap<EndpointId, Vec<(usize, Vec<EndpointId>)>> = BTreeMap::new();
+    for (index, actor) in actor_ids.iter().enumerate() {
+        let snapshot = run.world.core(*actor)?.snapshot();
+        initial_nodes.push(convert_node(*actor, &snapshot, &labels));
+        let identity = scenario.actors[index].identity;
+        let routes = routing_neighbors(&snapshot);
+        initial_routes.insert(identity, routes.clone());
+        last_routes.insert(identity, routes);
+    }
+
+    let mut added_at: Vec<Option<usize>> = vec![None; actor_ids.len()];
+    let mut frames = Vec::new();
+
+    while let Some(record) = run.world.step() {
+        let frame_index = frames.len();
+        let mut offline = Vec::new();
+        for (index, actor) in actor_ids.iter().enumerate() {
+            let is_online = run.world.is_online(*actor).unwrap_or(false);
+            if is_online {
+                if added_at[index].is_none() {
+                    added_at[index] = Some(frame_index);
+                }
+            } else {
+                offline.push(actor.get());
+            }
+        }
+
+        let snapshot = run.world.core(record.actor)?.snapshot();
+        let identity = actor_identity[&record.actor];
+        let neighbors = routing_neighbors(&snapshot);
+        if last_routes.get(&identity) != Some(&neighbors) {
+            last_routes.insert(identity, neighbors.clone());
+            route_history
+                .entry(identity)
+                .or_default()
+                .push((frame_index, neighbors));
+        }
+        frames.push(WebFrame {
+            node: convert_node(record.actor, &snapshot, &labels),
+            record: compact_trace(&record, &labels_hex)?,
+            offline_actors: offline,
+        });
+    }
+    if !run.world.violations().is_empty() {
+        return Err(format!("invariant violations: {:#?}", run.world.violations()).into());
+    }
+
+    let added_at: Vec<usize> = added_at
         .into_iter()
-        .map(|raw| {
-            Ok(WebFrame {
-                node: convert_node(raw.record.actor, &raw.snapshot, &labels),
-                record: compact_trace(&raw.record, &labels_hex)?,
-            })
+        .map(|index| index.unwrap_or(frames.len()))
+        .collect();
+    let settled = run.world.is_quiescent();
+    let actors: Vec<WebActor> = scenario
+        .actors
+        .iter()
+        .enumerate()
+        .map(|(index, actor)| WebActor {
+            actor: actor_ids[index].get(),
+            label: actor.label.clone(),
+            identity: actor.identity,
+            added_at: added_at[index],
+            seed: actor.seed,
         })
-        .collect::<Result<Vec<_>, serde_json::Error>>()?;
+        .collect();
 
+    let current_summary = measure_find_node_lookups(&run.world, &actor_identity, scenario.config.k);
+    let sweep_supported = matches!(
+        scenario.kind,
+        ScenarioKind::LookupSweep | ScenarioKind::ChurnRejoin
+    );
+    let metrics = if sweep_supported && scenario.config.sweep_runs > 1 {
+        let extra_seeds: Vec<u64> = (1..scenario.config.sweep_runs)
+            .map(|offset| scenario.config.schedule_seed.wrapping_add(offset as u64))
+            .collect();
+        let report = sweep_convergence(&scenario.config, &extra_seeds)?;
+        let current_lookups = current_summary.lookups.len();
+        let current_mean = if current_lookups == 0 {
+            0.0
+        } else {
+            current_summary.mean_recall
+        };
+        let current_top = if current_lookups == 0 {
+            0.0
+        } else {
+            current_summary.top_correct_fraction
+        };
+        let total_lookups = current_lookups + report.lookups;
+        let mean_recall = if total_lookups == 0 {
+            0.0
+        } else {
+            (current_mean * current_lookups as f64 + report.mean_recall * report.lookups as f64)
+                / total_lookups as f64
+        };
+        let top_correct_fraction = if total_lookups == 0 {
+            0.0
+        } else {
+            (current_top * current_lookups as f64
+                + report.top_correct_fraction * report.lookups as f64)
+                / total_lookups as f64
+        };
+        let sweep_seeds: Vec<u64> = std::iter::once(scenario.config.schedule_seed)
+            .chain(extra_seeds)
+            .collect();
+        SimMetrics {
+            find_node_lookups: total_lookups,
+            mean_recall,
+            worst_run_recall: current_mean.min(report.worst_run_recall),
+            top_correct_fraction,
+            sweep_runs: 1 + report.runs.len(),
+            sweep_seeds,
+            all_settled: settled && report.all_settled,
+            invariant_violations: run.world.violations().len() + report.invariant_violations,
+        }
+    } else {
+        SimMetrics {
+            find_node_lookups: current_summary.lookups.len(),
+            mean_recall: current_summary.mean_recall,
+            worst_run_recall: current_summary.mean_recall,
+            top_correct_fraction: current_summary.top_correct_fraction,
+            sweep_runs: 1,
+            sweep_seeds: vec![scenario.config.schedule_seed],
+            all_settled: settled,
+            invariant_violations: run.world.violations().len(),
+        }
+    };
+
+    let frame_count = frames.len();
     Ok((
         SimulationResponse {
             run_id: 0,
             config: SimConfig {
-                nodes,
-                seeds,
-                latency,
-                k,
-                alpha,
+                scenario: kind.name().to_string(),
+                nodes: scenario.config.nodes,
+                seeds: scenario.config.seeds,
+                latency: scenario.config.latency,
+                reply_delay: scenario.config.reply_delay,
+                jitter: scenario.config.jitter,
+                schedule_seed: scenario.config.schedule_seed,
+                loss_per_mille: scenario.config.loss_per_mille,
+                duplicate_per_mille: scenario.config.duplicate_per_mille,
+                sweep_runs: scenario.config.sweep_runs,
+                k: scenario.config.k,
+                alpha: scenario.config.alpha,
             },
+            metrics,
             actors,
             initial_nodes,
             frames,
             settled,
         },
         StoredRun {
-            k,
-            alpha,
+            frame_count,
+            k: scenario.config.k,
+            alpha: scenario.config.alpha,
             by_actor,
             by_identity,
             initial_routes,
-            frame_routes,
+            route_history,
         },
     ))
 }
@@ -596,29 +709,40 @@ fn preview_from_query(query: &str, store: &Mutex<RunStore>) -> Result<PreviewRes
         .parse()
         .map_err(|_| "invalid target: expected 64 hex characters".to_string())?;
 
-    let store = store
-        .lock()
-        .map_err(|_| "simulation store lock poisoned".to_string())?;
-    let run = store
-        .runs
-        .get(&run_id)
-        .ok_or_else(|| "simulation run expired; run the simulation again".to_string())?;
-    if frame >= run.frame_routes.len() {
-        return Err(format!("frame {frame} is outside this simulation run"));
-    }
-    let source_actor = run
-        .by_actor
-        .get(&source)
-        .ok_or_else(|| format!("unknown source actor {source}"))?;
+    let (k, alpha, source_identity, routes, by_identity) = {
+        let store = store
+            .lock()
+            .map_err(|_| "simulation store lock poisoned".to_string())?;
+        let run = store
+            .runs
+            .get(&run_id)
+            .ok_or_else(|| "simulation run expired; run the simulation again".to_string())?;
+        if frame >= run.frame_count {
+            return Err(format!("frame {frame} is outside this simulation run"));
+        }
+        let source_actor = run
+            .by_actor
+            .get(&source)
+            .ok_or_else(|| format!("unknown source actor {source}"))?;
+        let mut routes = run.initial_routes.clone();
+        for (identity, history) in &run.route_history {
+            let index = history.partition_point(|(at, _)| *at <= frame);
+            if index > 0 {
+                routes.insert(*identity, history[index - 1].1.clone());
+            }
+        }
+        (
+            run.k,
+            run.alpha,
+            source_actor.identity,
+            routes,
+            run.by_identity.clone(),
+        )
+    };
 
-    let mut routes = run.initial_routes.clone();
-    for (identity, neighbors) in run.frame_routes.iter().take(frame + 1) {
-        routes.insert(*identity, neighbors.clone());
-    }
-
-    let preview = lookup_preview(source_actor.identity, target, &routes, run.k, run.alpha);
+    let preview = lookup_preview(source_identity, target, &routes, k, alpha);
     let actor_id = |identity: EndpointId| -> Result<u64, String> {
-        run.by_identity
+        by_identity
             .get(&identity)
             .copied()
             .ok_or_else(|| "preview referenced an unknown node".to_string())
@@ -675,8 +799,13 @@ fn preview_from_query(query: &str, store: &Mutex<RunStore>) -> Result<PreviewRes
         })
         .collect::<Result<Vec<_>, String>>()?;
 
+    let relevant: BTreeSet<EndpointId> = preview
+        .path
+        .iter()
+        .flat_map(|step| std::iter::once(step.node).chain(step.discovered.iter().copied()))
+        .collect();
     let mut neighbors = BTreeMap::new();
-    for (node, known) in closest_neighbors(&routes, target, source_actor.identity, run.alpha) {
+    for (node, known) in closest_neighbors_for(&routes, target, source_identity, alpha, &relevant) {
         neighbors.insert(
             actor_id(node)?,
             known
@@ -757,7 +886,7 @@ fn convert_node(
         })
         .collect();
 
-    let lookup = snapshot.lookup.as_ref().map(|lookup| WebLookup {
+    let lookup = snapshot.lookups.first().map(|lookup| WebLookup {
         target: lookup.target.to_string(),
         candidates: lookup
             .candidates

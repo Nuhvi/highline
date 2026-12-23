@@ -19,8 +19,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::Tick;
 use crate::core::{
-    self, Command, Core, CoreSnapshot, DEFAULT_ALPHA, DialId, Effect, Input, Observation, TimerId,
+    self, Command, Core, CoreSnapshot, DEFAULT_ALPHA, DEFAULT_QUERY_TIMEOUT, DialId, Effect, Input,
+    Observation, TimerId,
 };
+use crate::invariants::{self, InvariantViolation};
 use crate::routing::BUCKET_SIZE;
 
 /// Derive a simulated node identity from a deterministic 32-byte seed.
@@ -59,6 +61,81 @@ pub struct TraceRecord {
     pub decisions: Vec<core::Decision>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorldConfig {
+    /// Base one-way delay for requests and dial handshakes.
+    pub latency: Tick,
+    /// Extra one-way delay applied to responses after the peer receives a
+    /// request. Zero keeps request and response paths symmetric.
+    pub reply_delay: Tick,
+    pub jitter: Tick,
+    pub seed: u64,
+    pub k: usize,
+    pub alpha: usize,
+    pub query_timeout: Tick,
+    pub order: EventOrder,
+    /// Deterministic probability that a logical delivery is dropped, in
+    /// parts per thousand.
+    pub loss_per_mille: u16,
+    /// Deterministic probability that a delivered message is sent twice, in
+    /// parts per thousand.
+    pub duplicate_per_mille: u16,
+}
+
+impl WorldConfig {
+    pub fn new(latency: Tick) -> Self {
+        Self {
+            latency,
+            reply_delay: 0,
+            jitter: 0,
+            seed: 0,
+            k: BUCKET_SIZE,
+            alpha: DEFAULT_ALPHA,
+            query_timeout: DEFAULT_QUERY_TIMEOUT,
+            order: EventOrder::Fifo,
+            loss_per_mille: 0,
+            duplicate_per_mille: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EventOrder {
+    /// Events due at the same tick are delivered in scheduling order.
+    Fifo,
+    /// Each delivery gets a seeded priority, so equal-tick events interleave
+    /// differently for different seeds while remaining reproducible.
+    Seeded,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Rng {
+    state: u64,
+}
+
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        // SplitMix64: small, deterministic, and sufficient for simulation.
+        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut value = self.state;
+        value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        value ^ (value >> 31)
+    }
+
+    fn below(&mut self, upper: u64) -> u64 {
+        if upper == 0 {
+            0
+        } else {
+            self.next_u64() % upper
+        }
+    }
+}
+
 /// Serializable state of every actor at a point in time.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorldSnapshot {
@@ -71,6 +148,7 @@ pub struct WorldSnapshot {
 pub struct ActorSnapshot {
     pub actor: ActorId,
     pub address: IpAddr,
+    pub online: bool,
     pub core: CoreSnapshot,
 }
 
@@ -89,32 +167,44 @@ impl fmt::Display for WorldError {
 
 impl std::error::Error for WorldError {}
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct SimActor {
     address: IpAddr,
     peer: EndpointAddr,
+    online: bool,
     core: Core,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 enum CancelKey {
     Dial { source: ActorId, dial: DialId },
     Timer { actor: ActorId, timer: TimerId },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+enum Work {
+    Core {
+        input: Input,
+        cause: Option<u64>,
+        cancel: Option<CancelKey>,
+    },
+    SetOnline {
+        online: bool,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Queued {
     at: Tick,
     seq: u64,
+    priority: u64,
     actor: ActorId,
-    input: Input,
-    cause: Option<u64>,
-    cancel: Option<CancelKey>,
+    work: Work,
 }
 
 impl PartialEq for Queued {
     fn eq(&self, other: &Self) -> bool {
-        self.at == other.at && self.seq == other.seq
+        self.at == other.at && self.seq == other.seq && self.priority == other.priority
     }
 }
 
@@ -128,10 +218,11 @@ impl PartialOrd for Queued {
 
 impl Ord for Queued {
     fn cmp(&self, other: &Self) -> Ordering {
-        // BinaryHeap is a max-heap; reverse so the smallest (at, seq) wins.
+        // BinaryHeap is a max-heap; reverse so the smallest ordering key wins.
         other
             .at
             .cmp(&self.at)
+            .then_with(|| other.priority.cmp(&self.priority))
             .then_with(|| other.seq.cmp(&self.seq))
     }
 }
@@ -139,17 +230,44 @@ impl Ord for Queued {
 /// A discrete-event simulation of several cores.
 #[derive(Clone)]
 pub struct World {
-    latency: Tick,
-    k: usize,
-    alpha: usize,
+    config: WorldConfig,
+    rng: Rng,
     now: Tick,
     actors: BTreeMap<ActorId, SimActor>,
+    by_peer: BTreeMap<EndpointId, ActorId>,
     events: BinaryHeap<Queued>,
     cancelled: BTreeSet<CancelKey>,
+    pending_cancels: BTreeMap<CancelKey, usize>,
     next_actor: u64,
     next_event: u64,
     next_trace: u64,
     trace: Vec<TraceRecord>,
+    check_invariants: bool,
+    violations: Vec<InvariantViolation>,
+}
+
+/// Complete resumable state of a simulation world.
+///
+/// The checkpoint includes actor cores, queued deliveries with their ordering
+/// priorities, the RNG state, cancellations, trace history, and invariant
+/// status. Serialize it, restore it elsewhere, and continue with the same
+/// future trace.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WorldCheckpoint {
+    config: WorldConfig,
+    rng: Rng,
+    now: Tick,
+    actors: BTreeMap<ActorId, SimActor>,
+    by_peer: BTreeMap<EndpointId, ActorId>,
+    pending: Vec<Queued>,
+    cancelled: BTreeSet<CancelKey>,
+    pending_cancels: Vec<(CancelKey, usize)>,
+    next_actor: u64,
+    next_event: u64,
+    next_trace: u64,
+    trace: Vec<TraceRecord>,
+    check_invariants: bool,
+    violations: Vec<InvariantViolation>,
 }
 
 impl World {
@@ -169,24 +287,107 @@ impl World {
     /// capacity and the final closest set; alpha controls how many lookups may
     /// be active at once. Nodes do not configure them independently.
     pub fn with_params(latency: Tick, k: usize, alpha: usize) -> Self {
-        assert!(k > 0, "K must be positive");
-        assert!(alpha > 0, "alpha must be positive");
+        let mut config = WorldConfig::new(latency);
+        config.k = k;
+        config.alpha = alpha;
+        Self::with_config(config)
+    }
+
+    pub fn with_config(config: WorldConfig) -> Self {
+        assert!(config.k > 0, "K must be positive");
+        assert!(config.alpha > 0, "alpha must be positive");
+        assert!(config.query_timeout > 0, "query timeout must be positive");
+        assert!(
+            config.loss_per_mille <= 1000,
+            "loss must be at most 1000 per mille"
+        );
+        assert!(
+            config.duplicate_per_mille <= 1000,
+            "duplication must be at most 1000 per mille"
+        );
         Self {
-            latency,
-            k,
-            alpha,
+            rng: Rng::new(config.seed),
+            config,
             now: 0,
             actors: BTreeMap::new(),
+            by_peer: BTreeMap::new(),
             events: BinaryHeap::new(),
             cancelled: BTreeSet::new(),
+            pending_cancels: BTreeMap::new(),
             next_actor: 1,
             next_event: 1,
             next_trace: 1,
             trace: Vec::new(),
+            check_invariants: false,
+            violations: Vec::new(),
         }
     }
 
-    /// Add a node with its own core and endpoint ID.
+    pub fn config(&self) -> &WorldConfig {
+        &self.config
+    }
+
+    /// Check protocol and world invariants after every core transition.
+    pub fn enable_invariant_checks(&mut self) {
+        self.check_invariants = true;
+    }
+
+    pub fn violations(&self) -> &[InvariantViolation] {
+        &self.violations
+    }
+
+    /// True when no deliveries remain and no core has an active lookup.
+    pub fn is_quiescent(&self) -> bool {
+        self.events.is_empty()
+            && self
+                .actors
+                .values()
+                .all(|actor| !actor.core.has_active_lookups())
+    }
+
+    pub fn checkpoint(&self) -> WorldCheckpoint {
+        WorldCheckpoint {
+            config: self.config.clone(),
+            rng: self.rng.clone(),
+            now: self.now,
+            actors: self.actors.clone(),
+            by_peer: self.by_peer.clone(),
+            pending: self.events.clone().into_vec(),
+            cancelled: self.cancelled.clone(),
+            pending_cancels: self
+                .pending_cancels
+                .iter()
+                .map(|(key, count)| (*key, *count))
+                .collect(),
+            next_actor: self.next_actor,
+            next_event: self.next_event,
+            next_trace: self.next_trace,
+            trace: self.trace.clone(),
+            check_invariants: self.check_invariants,
+            violations: self.violations.clone(),
+        }
+    }
+
+    pub fn from_checkpoint(checkpoint: WorldCheckpoint) -> Self {
+        Self {
+            config: checkpoint.config,
+            rng: checkpoint.rng,
+            now: checkpoint.now,
+            actors: checkpoint.actors,
+            by_peer: checkpoint.by_peer,
+            events: BinaryHeap::from(checkpoint.pending),
+            cancelled: checkpoint.cancelled,
+            pending_cancels: checkpoint.pending_cancels.into_iter().collect(),
+            next_actor: checkpoint.next_actor,
+            next_event: checkpoint.next_event,
+            next_trace: checkpoint.next_trace,
+            trace: checkpoint.trace,
+            check_invariants: checkpoint.check_invariants,
+            violations: checkpoint.violations,
+        }
+    }
+
+    /// Add an online node with its own core and endpoint ID.
     ///
     /// Simulated contacts use an [`EndpointAddr`] containing only the endpoint
     /// ID. Network location remains separate world metadata.
@@ -196,14 +397,43 @@ impl World {
         address: IpAddr,
         connect_timeout: Tick,
     ) -> ActorId {
+        self.add_node_with_online(identity, address, connect_timeout, true)
+    }
+
+    /// Add a node that starts offline and can later be brought online with a
+    /// scheduled [`World::set_online`] action.
+    pub fn add_node_offline(
+        &mut self,
+        identity: EndpointId,
+        address: IpAddr,
+        connect_timeout: Tick,
+    ) -> ActorId {
+        self.add_node_with_online(identity, address, connect_timeout, false)
+    }
+
+    pub fn add_node_with_online(
+        &mut self,
+        identity: EndpointId,
+        address: IpAddr,
+        connect_timeout: Tick,
+        online: bool,
+    ) -> ActorId {
         let actor = ActorId(self.next_actor);
         self.next_actor += 1;
+        self.by_peer.insert(identity, actor);
         self.actors.insert(
             actor,
             SimActor {
                 address,
                 peer: identity.into(),
-                core: Core::with_params(identity, connect_timeout, self.k, self.alpha),
+                online,
+                core: Core::with_config(
+                    identity,
+                    connect_timeout,
+                    self.config.query_timeout,
+                    self.config.k,
+                    self.config.alpha,
+                ),
             },
         );
         actor
@@ -214,11 +444,18 @@ impl World {
     }
 
     pub fn k(&self) -> usize {
-        self.k
+        self.config.k
     }
 
     pub fn alpha(&self) -> usize {
-        self.alpha
+        self.config.alpha
+    }
+
+    pub fn is_online(&self, actor: ActorId) -> Result<bool, WorldError> {
+        self.actors
+            .get(&actor)
+            .map(|actor| actor.online)
+            .ok_or(WorldError::UnknownActor(actor))
     }
 
     pub fn peer(&self, actor: ActorId) -> Result<&EndpointAddr, WorldError> {
@@ -249,6 +486,7 @@ impl World {
                 .map(|(&actor, state)| ActorSnapshot {
                     actor,
                     address: state.address,
+                    online: state.online,
                     core: state.core.snapshot(),
                 })
                 .collect(),
@@ -265,54 +503,134 @@ impl World {
         if !self.actors.contains_key(&actor) {
             return Err(WorldError::UnknownActor(actor));
         }
-        self.schedule(at, actor, Input::Command(command), None, None);
+        self.schedule_core(at, actor, Input::Command(command), None, None);
+        Ok(())
+    }
+
+    /// Schedule an actor going offline or coming back online.
+    ///
+    /// An offline actor receives no network inputs. Its local timers continue
+    /// to run so pending dials and queries reach their deadlines rather than
+    /// leaving dangling protocol state when it returns.
+    pub fn set_online(&mut self, actor: ActorId, at: Tick, online: bool) -> Result<(), WorldError> {
+        if !self.actors.contains_key(&actor) {
+            return Err(WorldError::UnknownActor(actor));
+        }
+        self.schedule_work(at, actor, Work::SetOnline { online });
         Ok(())
     }
 
     /// Process the next non-cancelled event.
     ///
     /// Returns `None` when no events remain. Tie-breaking is by scheduling
-    /// order, which is deterministic because effects are processed in order.
+    /// order, or by seeded priority when [`EventOrder::Seeded`] is selected.
     pub fn step(&mut self) -> Option<TraceRecord> {
         loop {
             let queued = self.events.pop()?;
-            if queued
-                .cancel
-                .is_some_and(|key| self.cancelled.contains(&key))
+            let mut was_cancelled = false;
+            if let Work::Core {
+                cancel: Some(key), ..
+            } = &queued.work
             {
+                let key = *key;
+                was_cancelled = self.cancelled.contains(&key);
+                let remaining = self
+                    .pending_cancels
+                    .get_mut(&key)
+                    .map(|count| {
+                        *count = count.saturating_sub(1);
+                        *count
+                    })
+                    .unwrap_or(0);
+                if remaining == 0 {
+                    self.pending_cancels.remove(&key);
+                    self.cancelled.remove(&key);
+                }
+            }
+            if was_cancelled {
                 continue;
             }
 
             self.now = queued.at;
             let actor = queued.actor;
-            let state = self
-                .actors
-                .get_mut(&actor)
-                .expect("events are only scheduled for existing actors");
-            let outcome = state.core.step(queued.at, queued.input.clone());
+            match queued.work {
+                Work::SetOnline { online } => {
+                    if let Some(state) = self.actors.get_mut(&actor) {
+                        state.online = online;
+                    }
+                    continue;
+                }
+                Work::Core { input, cause, .. } => {
+                    let state = self
+                        .actors
+                        .get_mut(&actor)
+                        .expect("events are only scheduled for existing actors");
+                    if !state.online && drops_while_offline(&input) {
+                        continue;
+                    }
+                    let outcome = state.core.step(queued.at, input.clone());
 
-            let id = self.next_trace;
-            self.next_trace += 1;
-            let record = TraceRecord {
-                id,
-                cause: queued.cause,
-                at: queued.at,
-                actor,
-                revision: state.core.revision(),
-                input: queued.input,
-                effects: outcome.effects,
-                decisions: outcome.decisions,
-            };
+                    let id = self.next_trace;
+                    self.next_trace += 1;
+                    let record = TraceRecord {
+                        id,
+                        cause,
+                        at: queued.at,
+                        actor,
+                        revision: state.core.revision(),
+                        input,
+                        effects: outcome.effects,
+                        decisions: outcome.decisions,
+                    };
 
-            for effect in &record.effects {
-                self.apply_effect(actor, record.at, record.id, effect);
+                    for effect in &record.effects {
+                        self.apply_effect(actor, record.at, record.id, effect);
+                    }
+                    self.trace.push(record.clone());
+                    if self.check_invariants {
+                        let violations = invariants::check_step(self, &record);
+                        self.violations.extend(violations);
+                    }
+                    return Some(record);
+                }
             }
-            self.trace.push(record.clone());
-            return Some(record);
         }
     }
 
-    fn schedule(
+    fn jitter_delay(&mut self) -> Tick {
+        if self.config.jitter == 0 {
+            0
+        } else {
+            self.rng.below(self.config.jitter.saturating_add(1))
+        }
+    }
+
+    fn request_delay(&mut self) -> Tick {
+        self.config.latency.saturating_add(self.jitter_delay())
+    }
+
+    fn reply_delay(&mut self) -> Tick {
+        self.config.reply_delay.saturating_add(self.jitter_delay())
+    }
+
+    fn packet_lost(&mut self) -> bool {
+        self.config.loss_per_mille > 0
+            && self.rng.below(1000) < u64::from(self.config.loss_per_mille)
+    }
+
+    fn packet_duplicated(&mut self) -> bool {
+        self.config.duplicate_per_mille > 0
+            && self.rng.below(1000) < u64::from(self.config.duplicate_per_mille)
+    }
+
+    fn priority(&mut self) -> u64 {
+        match self.config.order {
+            EventOrder::Fifo => 0,
+            EventOrder::Seeded => self.rng.next_u64(),
+        }
+    }
+
+    fn schedule_core(
         &mut self,
         at: Tick,
         actor: ActorId,
@@ -320,23 +638,43 @@ impl World {
         cause: Option<u64>,
         cancel: Option<CancelKey>,
     ) {
+        self.schedule_work(
+            at,
+            actor,
+            Work::Core {
+                input,
+                cause,
+                cancel,
+            },
+        );
+    }
+
+    fn schedule_work(&mut self, at: Tick, actor: ActorId, work: Work) {
         let seq = self.next_event;
         self.next_event += 1;
+        let priority = self.priority();
+        if let Work::Core {
+            cancel: Some(key), ..
+        } = &work
+        {
+            *self.pending_cancels.entry(*key).or_insert(0) += 1;
+        }
         self.events.push(Queued {
             at,
             seq,
+            priority,
             actor,
-            input,
-            cause,
-            cancel,
+            work,
         });
     }
 
     fn apply_effect(&mut self, actor: ActorId, at: Tick, cause: u64, effect: &Effect) {
         match effect {
             Effect::Dial { dial, peer } => {
+                if !self.actors[&actor].online {
+                    return;
+                }
                 let source_peer = self.actors[&actor].peer.clone();
-                let delay = self.latency;
                 let cancel = Some(CancelKey::Dial {
                     source: actor,
                     dial: *dial,
@@ -352,20 +690,39 @@ impl World {
                     });
 
                 match target {
-                    Some(target) => {
-                        // Deliver inbound before outbound completion so a
-                        // single-tick latency still has a deterministic order.
-                        self.schedule(
-                            at.saturating_add(delay),
+                    Some(target) if self.actors[&target].online => {
+                        if self.packet_lost() {
+                            return;
+                        }
+                        let requested_at = at.saturating_add(self.request_delay());
+                        self.schedule_core(
+                            requested_at,
                             target,
                             Input::Observation(Observation::InboundSessionConfirmed {
-                                peer: source_peer,
+                                peer: source_peer.clone(),
                             }),
                             Some(cause),
                             cancel,
                         );
-                        self.schedule(
-                            at.saturating_add(delay),
+                        if self.packet_duplicated() {
+                            let duplicate_at = requested_at.saturating_add(self.jitter_delay());
+                            self.schedule_core(
+                                duplicate_at,
+                                target,
+                                Input::Observation(Observation::InboundSessionConfirmed {
+                                    peer: source_peer,
+                                }),
+                                Some(cause),
+                                cancel,
+                            );
+                        }
+
+                        if self.packet_lost() {
+                            return;
+                        }
+                        let completed_at = requested_at.saturating_add(self.reply_delay());
+                        self.schedule_core(
+                            completed_at,
                             actor,
                             Input::Observation(Observation::DialFinished {
                                 dial: *dial,
@@ -374,9 +731,30 @@ impl World {
                             Some(cause),
                             cancel,
                         );
+                        if self.packet_duplicated() {
+                            let duplicate_at = completed_at.saturating_add(self.jitter_delay());
+                            self.schedule_core(
+                                duplicate_at,
+                                actor,
+                                Input::Observation(Observation::DialFinished {
+                                    dial: *dial,
+                                    result: core::DialResult::Connected,
+                                }),
+                                Some(cause),
+                                cancel,
+                            );
+                        }
+                    }
+                    Some(_) => {
+                        // A known but offline peer silently drops the dial.
+                        // The caller's dial timeout is the only notification.
                     }
                     None => {
-                        self.schedule(
+                        // No online peer has this identity: this is the
+                        // transport's local resolution failure, not a packet
+                        // that can be lost on an established path.
+                        let delay = self.request_delay();
+                        self.schedule_core(
                             at.saturating_add(delay),
                             actor,
                             Input::Observation(Observation::DialFinished {
@@ -390,18 +768,20 @@ impl World {
                 }
             }
             Effect::CancelDial { dial } => {
-                self.cancelled.insert(CancelKey::Dial {
+                let key = CancelKey::Dial {
                     source: actor,
                     dial: *dial,
-                });
-                self.prune_cancelled_events();
+                };
+                if self.pending_cancels.contains_key(&key) {
+                    self.cancelled.insert(key);
+                }
             }
             Effect::ScheduleTimer { timer, at: fire_at } => {
                 let cancel = Some(CancelKey::Timer {
                     actor,
                     timer: *timer,
                 });
-                self.schedule(
+                self.schedule_core(
                     *fire_at,
                     actor,
                     Input::Observation(Observation::TimerFired { timer: *timer }),
@@ -410,31 +790,55 @@ impl World {
                 );
             }
             Effect::CancelTimer { timer } => {
-                self.cancelled.insert(CancelKey::Timer {
+                let key = CancelKey::Timer {
                     actor,
                     timer: *timer,
-                });
-                self.prune_cancelled_events();
+                };
+                if self.pending_cancels.contains_key(&key) {
+                    self.cancelled.insert(key);
+                }
             }
             Effect::SendQuery { query, to, target } => {
                 let Some(target_actor) = self.resolve_peer(to) else {
                     return;
                 };
-                if target_actor == actor || self.actors[&target_actor].peer.id != to.id {
+                if !self.actors[&actor].online
+                    || !self.actors[&target_actor].online
+                    || target_actor == actor
+                    || self.actors[&target_actor].peer.id != to.id
+                {
+                    return;
+                }
+                if self.packet_lost() {
                     return;
                 }
                 let source_peer = self.actors[&actor].peer.clone();
-                self.schedule(
-                    at.saturating_add(self.latency),
+                let received_at = at.saturating_add(self.request_delay());
+                self.schedule_core(
+                    received_at,
                     target_actor,
                     Input::Observation(Observation::QueryReceived {
                         query: *query,
-                        from: source_peer,
+                        from: source_peer.clone(),
                         target: *target,
                     }),
                     Some(cause),
                     None,
                 );
+                if self.packet_duplicated() {
+                    let duplicate_at = received_at.saturating_add(self.jitter_delay());
+                    self.schedule_core(
+                        duplicate_at,
+                        target_actor,
+                        Input::Observation(Observation::QueryReceived {
+                            query: *query,
+                            from: source_peer,
+                            target: *target,
+                        }),
+                        Some(cause),
+                        None,
+                    );
+                }
             }
             Effect::SendQueryResponse {
                 query,
@@ -444,43 +848,71 @@ impl World {
                 let Some(target_actor) = self.resolve_peer(to) else {
                     return;
                 };
-                if target_actor == actor || self.actors[&target_actor].peer.id != to.id {
+                if !self.actors[&actor].online
+                    || !self.actors[&target_actor].online
+                    || target_actor == actor
+                    || self.actors[&target_actor].peer.id != to.id
+                {
+                    return;
+                }
+                if self.packet_lost() {
                     return;
                 }
                 let source_peer = self.actors[&actor].peer.clone();
-                self.schedule(
-                    at.saturating_add(self.latency),
+                let received_at = at
+                    .saturating_add(self.config.latency)
+                    .saturating_add(self.reply_delay());
+                self.schedule_core(
+                    received_at,
                     target_actor,
                     Input::Observation(Observation::QueryResponse {
                         query: *query,
-                        from: source_peer,
+                        from: source_peer.clone(),
                         contacts: contacts.clone(),
                     }),
                     Some(cause),
                     None,
                 );
+                if self.packet_duplicated() {
+                    let duplicate_at = received_at.saturating_add(self.jitter_delay());
+                    self.schedule_core(
+                        duplicate_at,
+                        target_actor,
+                        Input::Observation(Observation::QueryResponse {
+                            query: *query,
+                            from: source_peer,
+                            contacts: contacts.clone(),
+                        }),
+                        Some(cause),
+                        None,
+                    );
+                }
             }
         }
     }
 
-    fn prune_cancelled_events(&mut self) {
-        self.events.retain(|queued| {
-            !queued
-                .cancel
-                .is_some_and(|key| self.cancelled.contains(&key))
-        });
-    }
-
     fn resolve_peer(&self, peer: &EndpointAddr) -> Option<ActorId> {
-        self.actors
-            .iter()
-            .find_map(|(&actor, state)| (state.peer.id == peer.id).then_some(actor))
+        self.by_peer.get(&peer.id).copied()
+    }
+}
+
+fn drops_while_offline(input: &Input) -> bool {
+    match input {
+        Input::Command(_) => true,
+        Input::Observation(
+            Observation::DialFinished { .. }
+            | Observation::InboundSessionConfirmed { .. }
+            | Observation::QueryReceived { .. }
+            | Observation::QueryResponse { .. },
+        ) => true,
+        Input::Observation(Observation::TimerFired { .. }) => false,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Target;
     use crate::core::{Decision, SessionOrigin, StaleObservation};
     use std::net::Ipv4Addr;
 
@@ -609,7 +1041,7 @@ mod tests {
     }
 
     #[test]
-    fn canceled_timer_is_pruned_when_dial_completes() {
+    fn canceled_timer_is_lazily_ignored_when_dial_completes() {
         let mut world = World::new(4);
         let alice = world.add_node(identity(0x01), ip(1), 100);
         let bob = world.add_node(identity(0x02), ip(2), 100);
@@ -623,8 +1055,10 @@ mod tests {
         assert_eq!(first.at, 0);
         assert_eq!(second.at, 4);
         assert_eq!(third.at, 4);
-        // The dial finish event was scheduled after the timeout event, but the
-        // timeout is canceled and removed from the queue.
+        // The canceled timeout stays queued for lazy disposal but produces no
+        // transition when it is eventually popped.
+        while world.step().is_some() {}
+        assert_eq!(world.trace().len(), 3);
         assert!(world.snapshot().pending_events == 0);
         assert!(world.trace().iter().all(|record| !matches!(
             record.decisions.as_slice(),
@@ -674,7 +1108,7 @@ mod tests {
                 routed.len(),
                 expected
             );
-            assert_eq!(world.core(actor).unwrap().snapshot().lookup, None);
+            assert!(world.core(actor).unwrap().snapshot().lookups.is_empty());
         }
     }
 
@@ -717,5 +1151,400 @@ mod tests {
         while branch.step().is_some() {}
         assert_eq!(original.trace().len(), 3);
         assert!(branch.trace().len() > original.trace().len());
+    }
+
+    fn config(
+        latency: Tick,
+        jitter: Tick,
+        seed: u64,
+        order: EventOrder,
+        query_timeout: Tick,
+    ) -> WorldConfig {
+        WorldConfig {
+            latency,
+            reply_delay: 0,
+            jitter,
+            seed,
+            k: 8,
+            alpha: 3,
+            query_timeout,
+            order,
+            loss_per_mille: 0,
+            duplicate_per_mille: 0,
+        }
+    }
+
+    fn seeded_run(seed: u64, jitter: Tick) -> World {
+        let mut world = World::with_config(config(5, jitter, seed, EventOrder::Seeded, 100));
+        let alice = world.add_node(identity(0x01), ip(1), 100);
+        let bob = world.add_node(identity(0x02), ip(2), 100);
+        let carol = world.add_node(identity(0x03), ip(3), 100);
+        connect(&mut world, alice, bob, 0);
+        connect(&mut world, bob, carol, 0);
+        connect(&mut world, alice, carol, 0);
+        while world.step().is_some() {}
+        world
+    }
+
+    #[test]
+    fn seeded_jitter_and_order_are_reproducible_and_vary_across_seeds() {
+        let first = seeded_run(7, 4);
+        let replay = seeded_run(7, 4);
+        assert_eq!(first.trace(), replay.trace());
+        assert_eq!(first.snapshot(), replay.snapshot());
+        assert!(
+            first
+                .trace()
+                .iter()
+                .any(|record| record.at > 5 && record.at < 100)
+        );
+
+        let mut outcomes = BTreeSet::new();
+        for seed in 0..8 {
+            let run = seeded_run(seed, 4);
+            let signature: Vec<_> = run
+                .trace()
+                .iter()
+                .map(|record| (record.at, record.actor, record.id))
+                .collect();
+            outcomes.insert(signature);
+        }
+        assert!(
+            outcomes.len() > 1,
+            "seeded order and jitter should explore more than one delivery schedule"
+        );
+    }
+
+    #[test]
+    fn offline_dial_times_out_and_rejoined_node_can_connect() {
+        let mut world = World::with_config(config(3, 0, 0, EventOrder::Fifo, 10));
+        world.enable_invariant_checks();
+        let alice = world.add_node(identity(0x01), ip(1), 10);
+        let bob = world.add_node_offline(identity(0x02), ip(2), 10);
+
+        connect(&mut world, alice, bob, 0);
+        while world.step().is_some() {}
+
+        assert!(!world.is_online(bob).unwrap());
+        assert!(world.core(alice).unwrap().sessions().next().is_none());
+        assert!(world.core(bob).unwrap().sessions().next().is_none());
+        assert!(
+            world.trace().iter().any(|record| matches!(
+                record.decisions.as_slice(),
+                [Decision::DialTimedOut { .. }]
+            ))
+        );
+
+        world.set_online(bob, 20, true).unwrap();
+        connect(&mut world, alice, bob, 21);
+        while world.step().is_some() {}
+
+        assert!(world.is_online(bob).unwrap());
+        let alice_peer = world
+            .core(alice)
+            .unwrap()
+            .sessions()
+            .next()
+            .unwrap()
+            .1
+            .peer()
+            .id;
+        let bob_peer = world
+            .core(bob)
+            .unwrap()
+            .sessions()
+            .next()
+            .unwrap()
+            .1
+            .peer()
+            .id;
+        assert_eq!(alice_peer, identity(0x02));
+        assert_eq!(bob_peer, identity(0x01));
+        assert!(world.violations().is_empty(), "{:?}", world.violations());
+    }
+
+    #[test]
+    fn total_loss_drops_dials_until_the_deadline_fires() {
+        let mut config = config(5, 0, 0, EventOrder::Fifo, 20);
+        config.loss_per_mille = 1000;
+        let mut world = World::with_config(config);
+        world.enable_invariant_checks();
+        let alice = world.add_node(identity(0x01), ip(1), 10);
+        let bob = world.add_node(identity(0x02), ip(2), 10);
+
+        connect(&mut world, alice, bob, 0);
+        while world.step().is_some() {}
+
+        assert!(world.core(alice).unwrap().sessions().next().is_none());
+        assert!(world.core(bob).unwrap().sessions().next().is_none());
+        assert!(
+            world.trace().iter().any(|record| matches!(
+                record.decisions.as_slice(),
+                [Decision::DialTimedOut { .. }]
+            ))
+        );
+        assert!(world.violations().is_empty(), "{:?}", world.violations());
+    }
+
+    #[test]
+    fn duplicate_delivery_replays_queries_and_is_ignored_when_already_answered() {
+        let mut config = config(5, 0, 1, EventOrder::Seeded, 100);
+        config.duplicate_per_mille = 1000;
+        let mut world = World::with_config(config);
+        world.enable_invariant_checks();
+        let alice = world.add_node(identity(0x01), ip(1), 100);
+        let bob = world.add_node(identity(0x02), ip(2), 100);
+
+        connect(&mut world, alice, bob, 0);
+        while world.step().is_some() {}
+        let bob_peer = world.peer(bob).unwrap().clone();
+        let start = world.now() + 1;
+        world
+            .command(
+                alice,
+                start,
+                Command::Bootstrap {
+                    seeds: vec![bob_peer],
+                },
+            )
+            .unwrap();
+        while world.step().is_some() {}
+
+        let received = world
+            .trace()
+            .iter()
+            .filter(|record| {
+                matches!(
+                    &record.input,
+                    Input::Observation(Observation::QueryReceived { .. })
+                )
+            })
+            .count();
+        let answered = world
+            .trace()
+            .iter()
+            .filter(|record| {
+                record
+                    .decisions
+                    .iter()
+                    .any(|decision| matches!(decision, Decision::QueryAnswered { .. }))
+            })
+            .count();
+        let ignored = world
+            .trace()
+            .iter()
+            .filter(|record| {
+                record.decisions.iter().any(|decision| {
+                    matches!(
+                        decision,
+                        Decision::QueryIgnored {
+                            reason: crate::core::QueryIgnoreReason::NotInFlight,
+                            ..
+                        }
+                    )
+                })
+            })
+            .count();
+        assert!(received >= 2, "expected duplicate query deliveries");
+        assert_eq!(answered, received);
+        assert!(ignored >= 1, "duplicate response should be ignored");
+        assert_eq!(world.core(alice).unwrap().sessions().count(), 1);
+        assert_eq!(world.core(bob).unwrap().sessions().count(), 1);
+        assert!(world.violations().is_empty(), "{:?}", world.violations());
+    }
+
+    #[test]
+    fn reply_delay_asymmetrically_delays_dial_completion_and_responses() {
+        let mut config = config(5, 0, 0, EventOrder::Fifo, 100);
+        config.reply_delay = 9;
+        let mut world = World::with_config(config);
+        world.enable_invariant_checks();
+        let alice = world.add_node(identity(0x01), ip(1), 100);
+        let bob = world.add_node(identity(0x02), ip(2), 100);
+        let bob_identity = identity(0x02);
+
+        connect(&mut world, alice, bob, 0);
+        while world.step().is_some() {}
+        let inbound = world
+            .trace()
+            .iter()
+            .find(|record| {
+                matches!(
+                    record.input,
+                    Input::Observation(Observation::InboundSessionConfirmed { .. })
+                )
+            })
+            .unwrap();
+        let finish = world
+            .trace()
+            .iter()
+            .find(|record| {
+                record.decisions.iter().any(|decision| {
+                    matches!(
+                        decision,
+                        Decision::SessionEstablished {
+                            origin: SessionOrigin::Outbound,
+                            ..
+                        }
+                    )
+                })
+            })
+            .unwrap();
+        assert_eq!(inbound.at, 5);
+        assert_eq!(finish.at, 14);
+
+        let request_at = world.now() + 1;
+        world
+            .command(
+                alice,
+                request_at,
+                Command::FindNode {
+                    target: Target::from(bob_identity),
+                },
+            )
+            .unwrap();
+        while world.step().is_some() {}
+        let query_received = world
+            .trace()
+            .iter()
+            .find(|record| {
+                matches!(
+                    &record.input,
+                    Input::Observation(Observation::QueryReceived { .. })
+                )
+            })
+            .unwrap();
+        let response_received = world
+            .trace()
+            .iter()
+            .find(|record| {
+                matches!(
+                    &record.input,
+                    Input::Observation(Observation::QueryResponse { .. })
+                )
+            })
+            .unwrap();
+        assert_eq!(query_received.at, request_at + 5);
+        assert_eq!(response_received.at, query_received.at + 14);
+        assert!(world.violations().is_empty(), "{:?}", world.violations());
+    }
+
+    #[test]
+    fn checkpoint_roundtrip_resumes_the_identical_future_trace() {
+        let mut config = config(5, 3, 42, EventOrder::Seeded, 100);
+        config.reply_delay = 4;
+        config.loss_per_mille = 150;
+        config.duplicate_per_mille = 200;
+        let mut world = World::with_config(config);
+        world.enable_invariant_checks();
+        let alice = world.add_node(identity(0x01), ip(1), 100);
+        let bob = world.add_node(identity(0x02), ip(2), 100);
+        let carol = world.add_node(identity(0x03), ip(3), 100);
+        connect(&mut world, alice, bob, 0);
+        connect(&mut world, bob, carol, 0);
+        connect(&mut world, alice, carol, 0);
+
+        for _ in 0..5 {
+            world.step();
+        }
+        let checkpoint = world.checkpoint();
+        let encoded = serde_json::to_string(&checkpoint).unwrap();
+        let decoded = serde_json::from_str(&encoded).unwrap();
+        let mut restored = World::from_checkpoint(decoded);
+        let mut original = world.clone();
+
+        let mut original_future = Vec::new();
+        while let Some(record) = original.step() {
+            original_future.push(record);
+        }
+        let mut restored_future = Vec::new();
+        while let Some(record) = restored.step() {
+            restored_future.push(record);
+        }
+        assert_eq!(original_future, restored_future);
+        assert_eq!(original.trace(), restored.trace());
+        assert_eq!(original.snapshot(), restored.snapshot());
+        assert!(
+            original.violations().is_empty(),
+            "{:?}",
+            original.violations()
+        );
+        assert!(
+            restored.violations().is_empty(),
+            "{:?}",
+            restored.violations()
+        );
+    }
+
+    #[test]
+    fn query_to_offline_peer_times_out_and_works_after_rejoin() {
+        let mut world = World::with_config(config(2, 0, 0, EventOrder::Fifo, 10));
+        world.enable_invariant_checks();
+        let alice = world.add_node(identity(0x01), ip(1), 20);
+        let bob = world.add_node(identity(0x02), ip(2), 20);
+
+        connect(&mut world, alice, bob, 0);
+        while world.step().is_some() {}
+        let bob_peer = world.peer(bob).unwrap().clone();
+
+        let online_until = world.now() + 1;
+        world.set_online(bob, online_until, false).unwrap();
+        let lookup_at = online_until + 1;
+        world
+            .command(
+                alice,
+                lookup_at,
+                Command::Bootstrap {
+                    seeds: vec![bob_peer.clone()],
+                },
+            )
+            .unwrap();
+        while world.step().is_some() {}
+
+        let completed: Vec<_> = world
+            .trace()
+            .iter()
+            .filter_map(|record| {
+                record.decisions.iter().find_map(|decision| match decision {
+                    Decision::LookupCompleted { closest, .. } => Some(closest.clone()),
+                    _ => None,
+                })
+            })
+            .collect();
+        assert_eq!(completed.len(), 1);
+        assert!(completed[0].iter().all(|entry| entry.id != bob_peer.id));
+
+        let rejoin_at = world.now() + 1;
+        world.set_online(bob, rejoin_at, true).unwrap();
+        world
+            .command(
+                alice,
+                rejoin_at + 1,
+                Command::Bootstrap {
+                    seeds: vec![bob_peer.clone()],
+                },
+            )
+            .unwrap();
+        while world.step().is_some() {}
+
+        let final_closest = world
+            .trace()
+            .iter()
+            .rev()
+            .find_map(|record| {
+                record.decisions.iter().find_map(|decision| match decision {
+                    Decision::LookupCompleted { closest, .. } => Some(closest.clone()),
+                    _ => None,
+                })
+            })
+            .unwrap();
+        assert!(final_closest.iter().any(|entry| entry.id == bob_peer.id));
+        assert!(world.trace().iter().any(|record| {
+            record
+                .decisions
+                .iter()
+                .any(|decision| matches!(decision, Decision::QueryTimedOut { .. }))
+        }));
+        assert!(world.violations().is_empty(), "{:?}", world.violations());
     }
 }

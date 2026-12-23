@@ -1,7 +1,10 @@
 pub mod core;
 pub mod id;
+pub mod invariants;
+pub mod lookup;
 pub mod preview;
 pub mod routing;
+pub mod scenario;
 pub mod sim;
 
 pub use iroh_base::EndpointId;

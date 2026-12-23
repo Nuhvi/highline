@@ -42,6 +42,10 @@ pub enum RoutingChange {
         bucket: u8,
         last_seen: Tick,
     },
+    Removed {
+        id: EndpointId,
+        bucket: u8,
+    },
     SelfIgnored,
     BucketFull {
         id: EndpointId,
@@ -65,7 +69,7 @@ pub struct BucketSnapshot {
 }
 
 /// A local node's routing table.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoutingTable {
     local: EndpointId,
     k: usize,
@@ -105,6 +109,13 @@ impl RoutingTable {
     pub fn get(&self, id: EndpointId) -> Option<&RoutingEntry> {
         let bucket = self.bucket_index(id)?;
         self.buckets[bucket].iter().find(|entry| entry.id == id)
+    }
+
+    /// Iterate over routed nodes without allocating a snapshot.
+    pub fn ids(&self) -> impl Iterator<Item = EndpointId> + '_ {
+        self.buckets
+            .iter()
+            .flat_map(|entries| entries.iter().map(|entry| entry.id))
     }
 
     /// Index of the bucket that would hold `id`, or `None` for the local node.

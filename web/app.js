@@ -2,10 +2,17 @@ const $ = (id) => document.getElementById(id);
 
 const ui = {
   controls: $("controls"),
+  scenario: $("scenario"),
   nodes: $("nodes"),
   k: $("k"),
   alpha: $("alpha"),
   seeds: $("seeds"),
+  jitter: $("jitter"),
+  replyDelay: $("reply-delay"),
+  loss: $("loss"),
+  duplicate: $("duplicate"),
+  sweepRuns: $("sweep-runs"),
+  scheduleSeed: $("schedule-seed"),
   latency: $("latency"),
   run: $("run"),
   status: $("status"),
@@ -44,6 +51,8 @@ const state = {
   queryFocusActor: null,
   queryFocusRound: null,
   previewSeq: 0,
+  previewTimer: null,
+  previewAbort: null,
   previewError: null,
   hoveredActor: null,
   hoveredBucket: null,
@@ -360,7 +369,19 @@ function targetFromFraction(fraction) {
   return (prefix << 203n) & (U256_LIMIT - 1n);
 }
 
+function cancelPendingPreview() {
+  if (state.previewTimer != null) {
+    clearTimeout(state.previewTimer);
+    state.previewTimer = null;
+  }
+  if (state.previewAbort != null) {
+    state.previewAbort.abort();
+    state.previewAbort = null;
+  }
+}
+
 function invalidatePreviewState() {
+  cancelPendingPreview();
   state.previewSeq += 1;
   state.queryPreview = null;
   state.queryFocusActor = null;
@@ -373,6 +394,7 @@ async function refreshPreview() {
     return;
   }
   const seq = ++state.previewSeq;
+  cancelPendingPreview();
   state.queryPreview = null;
   state.queryFocusActor = null;
   state.queryFocusRound = null;
@@ -388,20 +410,30 @@ async function refreshPreview() {
   renderGraph();
   renderInspector();
 
-  try {
-    const response = await fetch(`api/preview?${params.toString()}`);
-    const payload = await response.json();
+  state.previewTimer = setTimeout(async () => {
+    state.previewTimer = null;
     if (seq !== state.previewSeq) return;
-    if (!response.ok) throw new Error(payload.error ?? `preview failed with ${response.status}`);
-    state.queryPreview = payload;
-  } catch (error) {
+    const controller = new AbortController();
+    state.previewAbort = controller;
+    try {
+      const response = await fetch(`api/preview?${params.toString()}`, {
+        signal: controller.signal,
+      });
+      const payload = await response.json();
+      if (seq !== state.previewSeq) return;
+      if (!response.ok) throw new Error(payload.error ?? `preview failed with ${response.status}`);
+      state.queryPreview = payload;
+    } catch (error) {
+      if (error.name === "AbortError" || seq !== state.previewSeq) return;
+      state.queryPreview = null;
+      state.previewError = error.message;
+    } finally {
+      if (state.previewAbort === controller) state.previewAbort = null;
+    }
     if (seq !== state.previewSeq) return;
-    state.queryPreview = null;
-    state.previewError = error.message;
-  }
-  if (seq !== state.previewSeq) return;
-  renderGraph();
-  renderInspector();
+    renderGraph();
+    renderInspector();
+  }, 45);
 }
 
 const BUCKET_COLORS = [
@@ -421,7 +453,8 @@ function bucketColor(index) {
 
 function activeActors() {
   if (!state.sim) return [];
-  return state.sim.actors.filter((actor) => state.frame >= actor.added_at);
+  const offline = new Set(currentFrame()?.offline_actors ?? []);
+  return state.sim.actors.filter((actor) => state.frame >= actor.added_at && !offline.has(actor.actor));
 }
 
 function currentFrame() {
@@ -662,6 +695,43 @@ function clearQueryTarget() {
   renderInspector();
 }
 
+function actorIdFromEndpoint(endpoint) {
+  if (endpoint == null) return null;
+  const label = typeof endpoint === "string" ? endpoint : endpoint.id;
+  if (label == null) return null;
+  if (state.labelToActor.has(label)) return state.labelToActor.get(label);
+  const actor = Number(label);
+  return Number.isInteger(actor) && state.actorsById.has(actor) ? actor : null;
+}
+
+function messageForRecord(record) {
+  const observation = record?.input?.Observation;
+  if (!observation) return null;
+  let from = null;
+  let kind = null;
+  let description = "";
+  if (observation.QueryReceived) {
+    const message = observation.QueryReceived;
+    from = actorIdFromEndpoint(message.from);
+    kind = "query";
+    description = `query #${message.query}`;
+  } else if (observation.QueryResponse) {
+    const message = observation.QueryResponse;
+    from = actorIdFromEndpoint(message.from);
+    kind = "response";
+    description = `response #${message.query}`;
+  } else if (observation.InboundSessionConfirmed) {
+    const message = observation.InboundSessionConfirmed;
+    from = actorIdFromEndpoint(message.peer);
+    kind = "dial";
+    description = "dial handshake";
+  } else {
+    return null;
+  }
+  if (from == null || kind == null || from === record.actor) return null;
+  return { from, to: record.actor, kind, description };
+}
+
 function renderGraph() {
   const active = activeActors();
   const frame = currentFrame();
@@ -754,6 +824,27 @@ function renderGraph() {
     }
   }
 
+  const message = messageForRecord(frame.record);
+  const messageLines = [];
+  if (message) {
+    const from = positions.get(message.from);
+    const to = positions.get(message.to);
+    if (from && to) {
+      const path = inwardPath(from, to, {
+        startRadius: startRadiusFor(message.from) + 2,
+        endRadius: startRadiusFor(message.to) + 4,
+        bend: 0.31,
+      });
+      const title = `${actorLabel(message.from)} → ${actorLabel(message.to)} · ${message.description}`;
+      messageLines.push(
+        `<path class="connection message-edge ${message.kind}" d="${path}" marker-end="url(#message-arrow)"><title>${escapeHtml(title)}</title></path>`,
+      );
+      messageLines.push(
+        `<circle class="message-packet ${message.kind}" r="${dense ? 2.6 : 4}"><animateMotion dur="0.8s" repeatCount="indefinite" rotate="auto" path="${path}"/></circle>`,
+      );
+    }
+  }
+
   const orderedActive = [...active].sort((left, right) => {
     const leftPriority = left.actor === selected ? 2 : left.actor === frame.record.actor ? 1 : 0;
     const rightPriority = right.actor === selected ? 2 : right.actor === frame.record.actor ? 1 : 0;
@@ -772,6 +863,7 @@ function renderGraph() {
       const pathClass = pathActors.has(actor.actor) ? " query-path" : "";
       const finalClass = finalActors.has(actor.actor) ? " query-final" : "";
       const hoverClass = actor.actor === state.hoveredActor ? " hover-ref" : "";
+      const seedClass = actor.seed ? " seed" : "";
       const radius = dense ? compactRadius + (isSelected ? 2.6 : 0) : isSelected ? 28 : 24;
       let label = "";
       let countLabel = "";
@@ -796,31 +888,39 @@ function renderGraph() {
 
       const hitRadius = dense ? Math.max(radius + 4, 10) : radius + 5;
       return `
-        <g class="node${selectedClass}${currentClass}${pathClass}${finalClass}${hoverClass}" data-actor="${actor.actor}" data-node-ref="${escapeHtml(actor.label)}" transform="translate(${position.x.toFixed(1)} ${position.y.toFixed(1)})">
+        <g class="node${selectedClass}${currentClass}${pathClass}${finalClass}${hoverClass}${seedClass}" data-actor="${actor.actor}" data-node-ref="${escapeHtml(actor.label)}" transform="translate(${position.x.toFixed(1)} ${position.y.toFixed(1)})">
           <circle class="node-hit" r="${hitRadius}"></circle>
           <circle class="node-halo" r="${radius + (dense ? 4 : 8)}"></circle>
           <circle class="node-circle" r="${radius}"></circle>
           ${label}
           ${countLabel}
-          <title>${escapeHtml(actor.label)} · ${escapeHtml(actor.identity)}\nrouted peers: ${count}</title>
+          <title>${escapeHtml(actor.label)} · ${escapeHtml(actor.identity)}${actor.seed ? " · seed node" : ""}\nrouted peers: ${count}</title>
         </g>`;
     })
     .join("");
 
   const centerX = GRAPH_CENTER_X;
   const centerY = GRAPH_CENTER_Y;
-  const marker = preview
-    ? `<defs><marker id="query-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="4.8" markerHeight="4.8" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" fill="context-stroke"></path></marker></defs>`
-    : "";
+  const markers = [
+    preview
+      ? `<marker id="query-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="4.8" markerHeight="4.8" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" fill="context-stroke"></path></marker>`
+      : "",
+    `<marker id="message-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.2" markerHeight="5.2" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" fill="context-stroke"></path></marker>`,
+  ].join("");
+  const messageAttrs =
+    message && messageLines.length > 0
+      ? ` data-message-from="${message.from}" data-message-to="${message.to}" data-message-kind="${message.kind}"`
+      : "";
   const focusActive = preview && state.queryFocusActor != null;
   ui.graph.innerHTML = `
-    <svg class="routing-ring${dense ? " dense" : ""}${preview ? " query-mode" : ""}${focusActive ? " query-focus-active" : ""}" viewBox="0 0 ${SVG_WIDTH} ${SVG_HEIGHT}" role="img" aria-label="Nodes placed around the 256-bit ID ring with routing connections from the selected node">
-      ${marker}
+    <svg class="routing-ring${dense ? " dense" : ""}${preview ? " query-mode" : ""}${focusActive ? " query-focus-active" : ""}${messageLines.length ? " message-active" : ""}" viewBox="0 0 ${SVG_WIDTH} ${SVG_HEIGHT}" role="img" aria-label="Nodes placed around the 256-bit ID ring with routing connections from the selected node">
+      <defs>${markers}</defs>
       ${renderRingGuide(centerX, centerY)}
       ${renderTargetRay(centerX, centerY)}
       <g class="connections">${lines.join("")}</g>
       <g class="discovery-paths">${discoveryLines.join("")}</g>
       <g class="origin-paths">${originLines.join("")}</g>
+      <g class="message-paths"${messageAttrs}>${messageLines.join("")}</g>
       <g class="secondary-routes"></g>
       <g class="nodes">${nodes}</g>
       <circle class="target-track-hit" cx="${centerX}" cy="${centerY}" r="${TARGET_RING_RADIUS}"></circle>
@@ -1038,7 +1138,7 @@ function renderInspector() {
   ui.inspector.innerHTML = `
     <div class="inspector-head">
       <h2>Node inspector</h2>
-      <span class="node-badge" data-node-ref="${escapeHtml(actor.label)}">${escapeHtml(actor.label)}</span>
+      <span class="node-badge" data-node-ref="${escapeHtml(actor.label)}">${escapeHtml(actor.label)}${actor.seed ? ' <em class="seed-tag">seed</em>' : ""}</span>
     </div>
     <p class="identity" data-node-ref="${escapeHtml(actor.label)}" title="${escapeHtml(actor.identity)}">${escapeHtml(actor.identity)}</p>
     <div class="metrics">
@@ -1139,6 +1239,10 @@ function renderEventDetail() {
   }
   const record = frame.record;
   const input = describeInput(record.input);
+  const message = messageForRecord(record);
+  const messagePill = message
+    ? `<span class="pill message ${message.kind}">${nodeRefHtml(message.from)} → ${nodeRefHtml(message.to)} · ${escapeHtml(message.description)}</span>`
+    : "";
   const kindClass = input.kind === "Command" ? "command" : "observation";
   const decisions = record.decisions ?? [];
   const effects = record.effects ?? [];
@@ -1163,6 +1267,7 @@ function renderEventDetail() {
   ui.eventDetail.innerHTML = `
     <h3>Event #${record.id} · ${nodeRefHtml(record.actor)}</h3>
     <div class="event-meta">
+      ${messagePill}
       <span class="pill ${kindClass}">${escapeHtml(input.kind)} · ${escapeHtml(input.name)}</span>
       <span>tick ${record.at}</span>
       <span>revision ${record.revision}</span>
@@ -1276,10 +1381,17 @@ async function runSimulation(event) {
   setStatus("Running simulation…");
 
   const params = new URLSearchParams({
+    scenario: ui.scenario.value,
     nodes: ui.nodes.value,
     k: ui.k.value,
     alpha: ui.alpha.value,
     seeds: ui.seeds.value,
+    jitter: ui.jitter.value,
+    reply_delay: ui.replyDelay.value,
+    loss_per_mille: Number(ui.loss.value) * 10,
+    duplicate_per_mille: Number(ui.duplicate.value) * 10,
+    sweep_runs: ui.sweepRuns.value,
+    schedule_seed: ui.scheduleSeed.value,
     latency: ui.latency.value,
   });
 
@@ -1307,8 +1419,15 @@ async function runSimulation(event) {
       throw new Error("simulation produced no events");
     }
 
+    const cfg = payload.config;
+    const delivery = `${cfg.latency}${cfg.jitter ? `+${cfg.jitter} jitter` : ""}${cfg.reply_delay ? `+${cfg.reply_delay} reply` : ""}${cfg.loss_per_mille ? ` · loss ${cfg.loss_per_mille / 10}%` : ""}${cfg.duplicate_per_mille ? ` · dup ${cfg.duplicate_per_mille / 10}%` : ""}`;
+    const metrics = payload.metrics;
+    const convergence =
+      metrics?.find_node_lookups > 0
+        ? ` · recall ${(metrics.mean_recall * 100).toFixed(1)}% · top ${(metrics.top_correct_fraction * 100).toFixed(1)}%${metrics.sweep_runs > 1 ? ` over ${metrics.sweep_runs} seeds (worst ${(metrics.worst_run_recall * 100).toFixed(1)}%)` : ""}`
+        : "";
     setStatus(
-      `${payload.config.nodes} nodes · K ${payload.config.k} · α ${payload.config.alpha} · ${payload.config.seeds} seed${payload.config.seeds === 1 ? "" : "s"} · latency ${payload.config.latency} · ${payload.frames.length} events · lookups settled: ${payload.settled ? "yes" : "no"}`,
+      `${cfg.scenario} · ${cfg.nodes} nodes · ${cfg.seeds} seed node${cfg.seeds === 1 ? "" : "s"} · K ${cfg.k} · α ${cfg.alpha} · ${delivery} · seed ${cfg.schedule_seed} · ${payload.frames.length} events · settled: ${payload.settled ? "yes" : "no"}${convergence}`,
       payload.settled ? "ok" : "",
     );
     ui.play.disabled = false;
