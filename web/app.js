@@ -1565,16 +1565,16 @@ const GENERIC_ONLY_CONTROLS = [
 
 function syncScenarioControls() {
   const scenario = ui.scenario.value;
-  const eclipse = scenario === "sybil-eclipse";
-  const flood = scenario === "sybil-bucket-flood";
-  const attack = eclipse || flood;
+  const eclipse = scenario === "sybil-target-eclipse";
+  const saturation = scenario === "sybil-bucket-saturation";
+  const attack = eclipse || saturation;
   for (const id of GENERIC_ONLY_CONTROLS) {
     const element = $(id);
     if (element) element.hidden = attack;
   }
   $("control-sybils").hidden = !eclipse;
-  $("control-buckets").hidden = !flood;
-  $("label-nodes").textContent = eclipse ? "Honest nodes" : flood ? "Newcomers" : "Nodes";
+  $("control-buckets").hidden = !saturation;
+  $("label-nodes").textContent = eclipse ? "Honest nodes" : saturation ? "Newcomers" : "Nodes";
 }
 
 async function runSimulation(event) {

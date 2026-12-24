@@ -96,7 +96,7 @@ pub enum AttackPlan {
         join_at: Duration,
         attack_query_at: Duration,
     },
-    BucketFlood {
+    BucketSaturation {
         victim: EndpointId,
         placements: Vec<SybilPlacement>,
         bucket_count: usize,
@@ -146,18 +146,18 @@ pub(crate) fn prepare_target_eclipse(honest_nodes: usize, sybils: usize) -> Targ
     }
 }
 
-pub(crate) struct BucketFloodSetup {
+pub(crate) struct BucketSaturationSetup {
     pub victim: EndpointId,
     pub victim_address: IpAddr,
     pub placements: Vec<SybilPlacement>,
     pub newcomers: Vec<(EndpointId, IpAddr)>,
 }
 
-pub(crate) fn prepare_bucket_flood(
+pub(crate) fn prepare_bucket_saturation(
     k: usize,
     bucket_count: usize,
     newcomers: usize,
-) -> BucketFloodSetup {
+) -> BucketSaturationSetup {
     assert!(k > 0, "K must be positive");
     assert!(
         (1..=8).contains(&bucket_count),
@@ -193,7 +193,7 @@ pub(crate) fn prepare_bucket_flood(
             .all(|(identity, _)| !unique.contains(identity) && *identity != victim),
         "generated identities collided"
     );
-    BucketFloodSetup {
+    BucketSaturationSetup {
         victim,
         victim_address: VICTIM_ADDRESS,
         placements,
@@ -368,7 +368,7 @@ fn choose_eclipse_target(honest_identities: &[EndpointId]) -> (Target, Distance,
 
 fn target_eclipse_scenario_config(config: &TargetEclipseConfig) -> ScenarioConfig {
     let mut scenario_config =
-        ScenarioConfig::new(ScenarioKind::SybilEclipse, config.honest_nodes, 1);
+        ScenarioConfig::new(ScenarioKind::SybilTargetEclipse, config.honest_nodes, 1);
     scenario_config.k = config.k;
     scenario_config.alpha = config.alpha;
     scenario_config.latency = config.latency;
@@ -388,7 +388,7 @@ pub fn run_target_eclipse(
 ) -> Result<TargetEclipseReport, super::sim::WorldError> {
     config.validate();
     let scenario = Scenario::build(
-        ScenarioKind::SybilEclipse,
+        ScenarioKind::SybilTargetEclipse,
         target_eclipse_scenario_config(config),
     );
     let run = scenario::run(&scenario)?;
@@ -501,9 +501,9 @@ pub fn analyze_target_eclipse(run: &ScenarioRun) -> TargetEclipseReport {
     }
 }
 
-/// Configuration for same-address bucket flooding of one victim.
+/// Configuration for same-address bucket saturation of one victim.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BucketFloodConfig {
+pub struct BucketSaturationConfig {
     pub k: usize,
     /// Fill buckets `1..=bucket_count` relative to the victim.
     pub bucket_count: usize,
@@ -513,7 +513,7 @@ pub struct BucketFloodConfig {
     pub request_timeout: Duration,
 }
 
-impl Default for BucketFloodConfig {
+impl Default for BucketSaturationConfig {
     fn default() -> Self {
         Self {
             k: 8,
@@ -526,13 +526,13 @@ impl Default for BucketFloodConfig {
     }
 }
 
-impl BucketFloodConfig {
+impl BucketSaturationConfig {
     fn validate(&self) {
         assert!(self.k > 0, "K must be positive");
         assert!(self.bucket_count > 0, "bucket count must be positive");
         assert!(
             self.bucket_count <= 8,
-            "bucket flooding is limited to buckets 1..=8"
+            "bucket saturation is limited to buckets 1..=8"
         );
         assert!(self.newcomers > 0, "newcomer count must be positive");
         assert!(self.newcomers <= 254, "newcomer count must fit in one /24");
@@ -551,7 +551,7 @@ pub struct BucketOccupancy {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct BucketFloodReport {
+pub struct BucketSaturationReport {
     pub victim: EndpointId,
     pub victim_address: IpAddr,
     pub k: usize,
@@ -567,7 +567,7 @@ pub struct BucketFloodReport {
     pub newcomers_admitted: usize,
     pub newcomers_rejected_bucket_full: usize,
     pub newcomer_rejection_decisions: usize,
-    /// Bootstrap queries run by the newcomers against the flooded victim.
+    /// Bootstrap queries run by the newcomers against the saturated victim.
     pub bootstrap_lookups: Vec<LookupOutcome>,
     pub newcomer_route_entries: usize,
     pub newcomer_sybil_route_entries: usize,
@@ -600,40 +600,40 @@ fn grind_into_bucket(victim: &EndpointId, bucket: u8, slot: usize) -> SybilPlace
     }
 }
 
-fn bucket_flood_scenario_config(config: &BucketFloodConfig) -> ScenarioConfig {
+fn bucket_saturation_scenario_config(config: &BucketSaturationConfig) -> ScenarioConfig {
     let mut scenario_config =
-        ScenarioConfig::new(ScenarioKind::SybilBucketFlood, config.newcomers, 1);
+        ScenarioConfig::new(ScenarioKind::SybilBucketSaturation, config.newcomers, 1);
     scenario_config.k = config.k;
     scenario_config.alpha = config.alpha;
     scenario_config.latency = config.latency;
     scenario_config.request_timeout = config.request_timeout;
-    scenario_config.attack = Some(AttackParams::BucketFlood {
+    scenario_config.attack = Some(AttackParams::BucketSaturation {
         bucket_count: config.bucket_count,
     });
     scenario_config
 }
 
-/// Flood one victim's routing buckets from a single shared address, then let
+/// Saturate one victim's routing buckets from a single shared address, then let
 /// honest newcomers bootstrap from it.
 ///
 /// Sybils only connect to the victim. They receive no trust and forge no
 /// messages; the current table admits them solely because each session is
 /// confirmed and its bucket has space.
-pub fn run_bucket_flood(
-    config: &BucketFloodConfig,
-) -> Result<BucketFloodReport, super::sim::WorldError> {
+pub fn run_bucket_saturation(
+    config: &BucketSaturationConfig,
+) -> Result<BucketSaturationReport, super::sim::WorldError> {
     config.validate();
     let scenario = Scenario::build(
-        ScenarioKind::SybilBucketFlood,
-        bucket_flood_scenario_config(config),
+        ScenarioKind::SybilBucketSaturation,
+        bucket_saturation_scenario_config(config),
     );
     let run = scenario::run(&scenario)?;
-    Ok(analyze_bucket_flood(&run))
+    Ok(analyze_bucket_saturation(&run))
 }
 
-/// Measure a finished bucket-flood scenario.
-pub fn analyze_bucket_flood(run: &ScenarioRun) -> BucketFloodReport {
-    let AttackPlan::BucketFlood {
+/// Measure a finished bucket-saturation scenario.
+pub fn analyze_bucket_saturation(run: &ScenarioRun) -> BucketSaturationReport {
+    let AttackPlan::BucketSaturation {
         victim,
         placements,
         bucket_count,
@@ -642,16 +642,16 @@ pub fn analyze_bucket_flood(run: &ScenarioRun) -> BucketFloodReport {
         .scenario
         .attack_plan
         .as_ref()
-        .expect("bucket-flood scenario has an attack plan")
+        .expect("bucket-saturation scenario has an attack plan")
     else {
-        panic!("bucket-flood analysis received another attack plan");
+        panic!("bucket-saturation analysis received another attack plan");
     };
     let victim_actor = run
         .actor_ids
         .iter()
         .zip(run.scenario.actors.iter())
         .find_map(|(actor, spec)| (spec.role == ScenarioRole::Victim).then_some(*actor))
-        .expect("bucket-flood scenario has a victim");
+        .expect("bucket-saturation scenario has a victim");
     let newcomer_by_actor: BTreeMap<ActorId, EndpointId> = run
         .actor_ids
         .iter()
@@ -785,7 +785,7 @@ pub fn analyze_bucket_flood(run: &ScenarioRun) -> BucketFloodReport {
         .iter()
         .map(|placement| placement.keypairs_tried)
         .sum();
-    BucketFloodReport {
+    BucketSaturationReport {
         victim: *victim,
         victim_address: VICTIM_ADDRESS,
         k: run.scenario.config.k,
@@ -860,7 +860,7 @@ mod tests {
 
         let config = TargetEclipseConfig::default();
         let mut scenario = Scenario::build(
-            ScenarioKind::SybilEclipse,
+            ScenarioKind::SybilTargetEclipse,
             target_eclipse_scenario_config(&config),
         );
         let AttackPlan::TargetEclipse {
@@ -928,20 +928,20 @@ mod tests {
     }
 
     #[test]
-    fn bucket_flood_survives_routing_maintenance_while_sybils_stay_online() {
+    fn bucket_saturation_survives_routing_maintenance_while_sybils_stay_online() {
         use super::super::scenario::{ActionKind, ScheduledAction};
         use crate::core::Command;
 
-        let config = BucketFloodConfig::default();
+        let config = BucketSaturationConfig::default();
         let mut scenario = Scenario::build(
-            ScenarioKind::SybilBucketFlood,
-            bucket_flood_scenario_config(&config),
+            ScenarioKind::SybilBucketSaturation,
+            bucket_saturation_scenario_config(&config),
         );
         let (victim, placements) = match scenario.attack_plan.clone().unwrap() {
-            AttackPlan::BucketFlood {
+            AttackPlan::BucketSaturation {
                 victim, placements, ..
             } => (victim, placements),
-            _ => panic!("expected bucket-flood plan"),
+            _ => panic!("expected bucket-saturation plan"),
         };
         let victim_index = scenario
             .actors
@@ -1030,9 +1030,9 @@ mod tests {
     }
 
     #[test]
-    fn bucket_flood_fills_six_buckets_from_one_ip_and_rejects_newcomers() {
-        let config = BucketFloodConfig::default();
-        let report = run_bucket_flood(&config).unwrap();
+    fn bucket_saturation_fills_six_buckets_from_one_ip_and_rejects_newcomers() {
+        let config = BucketSaturationConfig::default();
+        let report = run_bucket_saturation(&config).unwrap();
 
         assert_eq!(report.placements.len(), config.k * config.bucket_count);
         assert!(report.placements.iter().all(|placement| {
@@ -1069,7 +1069,7 @@ mod tests {
         assert!(report.settled);
         assert_eq!(report.invariant_violations, 0);
 
-        let replay = run_bucket_flood(&config).unwrap();
+        let replay = run_bucket_saturation(&config).unwrap();
         assert_eq!(report, replay);
     }
 }

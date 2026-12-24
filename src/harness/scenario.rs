@@ -31,8 +31,8 @@ pub enum ScenarioKind {
     WarmJoin,
     ChurnRejoin,
     QuerySweep,
-    SybilEclipse,
-    SybilBucketFlood,
+    SybilTargetEclipse,
+    SybilBucketSaturation,
 }
 
 impl ScenarioKind {
@@ -41,8 +41,8 @@ impl ScenarioKind {
         Self::WarmJoin,
         Self::ChurnRejoin,
         Self::QuerySweep,
-        Self::SybilEclipse,
-        Self::SybilBucketFlood,
+        Self::SybilTargetEclipse,
+        Self::SybilBucketSaturation,
     ];
 
     pub fn name(self) -> &'static str {
@@ -51,8 +51,8 @@ impl ScenarioKind {
             Self::WarmJoin => "warm-join",
             Self::ChurnRejoin => "churn-rejoin",
             Self::QuerySweep => "query-sweep",
-            Self::SybilEclipse => "sybil-eclipse",
-            Self::SybilBucketFlood => "sybil-bucket-flood",
+            Self::SybilTargetEclipse => "sybil-target-eclipse",
+            Self::SybilBucketSaturation => "sybil-bucket-saturation",
         }
     }
 
@@ -62,27 +62,27 @@ impl ScenarioKind {
             "warm-join" => Some(Self::WarmJoin),
             "churn-rejoin" => Some(Self::ChurnRejoin),
             "query-sweep" => Some(Self::QuerySweep),
-            "sybil-eclipse" => Some(Self::SybilEclipse),
-            "sybil-bucket-flood" => Some(Self::SybilBucketFlood),
+            "sybil-target-eclipse" => Some(Self::SybilTargetEclipse),
+            "sybil-bucket-saturation" => Some(Self::SybilBucketSaturation),
             _ => None,
         }
     }
 
     pub fn is_attack(self) -> bool {
-        matches!(self, Self::SybilEclipse | Self::SybilBucketFlood)
+        matches!(self, Self::SybilTargetEclipse | Self::SybilBucketSaturation)
     }
 }
 
 /// Attack-specific parameters layered on top of [`ScenarioConfig`].
 ///
 /// For `TargetEclipse`, `nodes` is the number of honest nodes. For
-/// `BucketFlood`, `nodes` is the number of honest newcomers; the victim is
+/// `BucketSaturation`, `nodes` is the number of honest newcomers; the victim is
 /// additional. `seeds`, jitter, loss, and the other generic scenario knobs do
 /// not apply to the attack scenarios.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AttackParams {
     TargetEclipse { sybils: usize },
-    BucketFlood { bucket_count: usize },
+    BucketSaturation { bucket_count: usize },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -237,8 +237,8 @@ impl Scenario {
             attack_plan: None,
         };
         match kind {
-            ScenarioKind::SybilEclipse => scenario.build_sybil_eclipse(),
-            ScenarioKind::SybilBucketFlood => scenario.build_sybil_bucket_flood(),
+            ScenarioKind::SybilTargetEclipse => scenario.build_sybil_eclipse(),
+            ScenarioKind::SybilBucketSaturation => scenario.build_sybil_bucket_saturation(),
             _ => {
                 let mut actors: Vec<ScenarioActor> =
                     (0..scenario.config.nodes).map(actor_spec).collect();
@@ -252,7 +252,9 @@ impl Scenario {
                     ScenarioKind::WarmJoin => scenario.build_warm_join(),
                     ScenarioKind::ChurnRejoin => scenario.build_churn_rejoin(),
                     ScenarioKind::QuerySweep => scenario.build_query_sweep(),
-                    ScenarioKind::SybilEclipse | ScenarioKind::SybilBucketFlood => unreachable!(),
+                    ScenarioKind::SybilTargetEclipse | ScenarioKind::SybilBucketSaturation => {
+                        unreachable!()
+                    }
                 }
             }
         }
@@ -264,7 +266,7 @@ impl Scenario {
         let sybils = match self.config.attack {
             Some(AttackParams::TargetEclipse { sybils }) => sybils,
             None => self.config.k,
-            Some(AttackParams::BucketFlood { .. }) => {
+            Some(AttackParams::BucketSaturation { .. }) => {
                 panic!("target-eclipse scenario requires TargetEclipse attack params")
             }
         };
@@ -350,12 +352,12 @@ impl Scenario {
         });
     }
 
-    fn build_sybil_bucket_flood(&mut self) {
+    fn build_sybil_bucket_saturation(&mut self) {
         let bucket_count = match self.config.attack {
-            Some(AttackParams::BucketFlood { bucket_count }) => bucket_count,
+            Some(AttackParams::BucketSaturation { bucket_count }) => bucket_count,
             None => 6,
             Some(AttackParams::TargetEclipse { .. }) => {
-                panic!("bucket-flood scenario requires BucketFlood attack params")
+                panic!("bucket-saturation scenario requires BucketSaturation attack params")
             }
         };
         assert!(self.config.k > 0, "K must be positive");
@@ -365,9 +367,10 @@ impl Scenario {
         );
         assert!(
             self.config.nodes > 0,
-            "bucket-flood scenario needs at least one newcomer"
+            "bucket-saturation scenario needs at least one newcomer"
         );
-        let setup = attack::prepare_bucket_flood(self.config.k, bucket_count, self.config.nodes);
+        let setup =
+            attack::prepare_bucket_saturation(self.config.k, bucket_count, self.config.nodes);
         let mut actors = vec![ScenarioActor {
             index: 0,
             label: "V1".to_string(),
@@ -439,7 +442,7 @@ impl Scenario {
                 },
             );
         }
-        self.attack_plan = Some(AttackPlan::BucketFlood {
+        self.attack_plan = Some(AttackPlan::BucketSaturation {
             victim: setup.victim,
             placements: setup.placements,
             bucket_count,

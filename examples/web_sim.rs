@@ -478,7 +478,7 @@ fn simulation_from_query(
         let sybils: usize = query_number(query, "sybils", k)?;
         let buckets: usize = query_number(query, "buckets", 6)?;
         match kind {
-            ScenarioKind::SybilEclipse => {
+            ScenarioKind::SybilTargetEclipse => {
                 if !(1..=MAX_SYBILS).contains(&sybils) {
                     return Err(format!("sybils must be between 1 and {MAX_SYBILS}"));
                 }
@@ -487,7 +487,7 @@ fn simulation_from_query(
                 }
                 config.attack = Some(AttackParams::TargetEclipse { sybils });
             }
-            ScenarioKind::SybilBucketFlood => {
+            ScenarioKind::SybilBucketSaturation => {
                 if !(1..=MAX_ATTACK_BUCKETS).contains(&buckets) {
                     return Err(format!(
                         "buckets must be between 1 and {MAX_ATTACK_BUCKETS}"
@@ -499,7 +499,7 @@ fn simulation_from_query(
                 if actors > MAX_ACTORS {
                     return Err(format!("attack actors must be at most {MAX_ACTORS}"));
                 }
-                config.attack = Some(AttackParams::BucketFlood {
+                config.attack = Some(AttackParams::BucketSaturation {
                     bucket_count: buckets,
                 });
             }
@@ -618,12 +618,12 @@ fn run_simulation(
         return Err(format!("invariant violations: {:#?}", run.world.violations()).into());
     }
     let attack = match scenario.kind {
-        ScenarioKind::SybilEclipse => {
+        ScenarioKind::SybilTargetEclipse => {
             Some(serde_json::to_value(attack::analyze_target_eclipse(&run))?)
         }
-        ScenarioKind::SybilBucketFlood => {
-            Some(serde_json::to_value(attack::analyze_bucket_flood(&run))?)
-        }
+        ScenarioKind::SybilBucketSaturation => Some(serde_json::to_value(
+            attack::analyze_bucket_saturation(&run),
+        )?),
         _ => None,
     };
 

@@ -8,8 +8,8 @@
 use std::error::Error;
 
 use highline::harness::attack::{
-    BucketFloodConfig, BucketFloodReport, TargetEclipseConfig, TargetEclipseReport,
-    run_bucket_flood, run_target_eclipse,
+    BucketSaturationConfig, BucketSaturationReport, TargetEclipseConfig, TargetEclipseReport,
+    run_bucket_saturation, run_target_eclipse,
 };
 
 fn print_eclipse(report: &TargetEclipseReport) {
@@ -35,7 +35,7 @@ fn print_eclipse(report: &TargetEclipseReport) {
         .sum();
     let routes_total = report.attacker_route_entries + report.honest_route_entries;
 
-    println!("Target eclipse (ID grinding)");
+    println!("Target eclipse (ID clustering / grinding)");
     println!(
         "  honest nodes: {}, Sybils: {} (all from {}), K: {}, alpha: {}",
         report.honest_nodes, report.sybils, report.sybil_address, report.k, report.alpha
@@ -92,7 +92,7 @@ fn print_eclipse(report: &TargetEclipseReport) {
     );
 }
 
-fn print_bucket_flood(report: &BucketFloodReport) {
+fn print_bucket_saturation(report: &BucketSaturationReport) {
     let bootstrap_returned: usize = report
         .bootstrap_lookups
         .iter()
@@ -105,7 +105,7 @@ fn print_bucket_flood(report: &BucketFloodReport) {
         .sum();
 
     println!();
-    println!("Bucket flooding (single-address inbound Sybils)");
+    println!("Bucket saturation (single-address inbound Sybils)");
     println!(
         "  victim: {}; Sybils: {} from {}, K: {}; targeted buckets: 1..={}",
         report.victim,
@@ -174,12 +174,15 @@ fn print_bucket_flood(report: &BucketFloodReport) {
 
 fn main() -> Result<(), Box<dyn Error>> {
     let eclipse = run_target_eclipse(&TargetEclipseConfig::default())?;
-    let flood = run_bucket_flood(&BucketFloodConfig::default())?;
+    let saturation = run_bucket_saturation(&BucketSaturationConfig::default())?;
     if std::env::args().any(|argument| argument == "--json") {
-        println!("{}", serde_json::to_string_pretty(&(&eclipse, &flood))?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&(&eclipse, &saturation))?
+        );
     } else {
         print_eclipse(&eclipse);
-        print_bucket_flood(&flood);
+        print_bucket_saturation(&saturation);
     }
     Ok(())
 }
