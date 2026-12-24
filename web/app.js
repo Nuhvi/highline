@@ -424,7 +424,7 @@ async function refreshPreview() {
 
   const params = new URLSearchParams({
     run: String(state.sim.run_id),
-    frame: String(state.frame),
+    frame: String(Math.min(state.frame, state.sim.frames.length - 1)),
     source: String(state.selectedActor),
     target: `0x${targetHex(state.queryTarget)}`,
   });
@@ -473,9 +473,18 @@ function bucketColor(index) {
   return BUCKET_COLORS[Math.abs(Number(index)) % BUCKET_COLORS.length];
 }
 
+function isRestFrame() {
+  return !!state.sim && state.frame >= state.sim.frames.length;
+}
+
+function visualFrame() {
+  if (!state.sim || state.frame < 0) return null;
+  return state.sim.frames[Math.min(state.frame, state.sim.frames.length - 1)] ?? null;
+}
+
 function activeActors() {
   if (!state.sim) return [];
-  const offline = new Set(currentFrame()?.offline_actors ?? []);
+  const offline = new Set(visualFrame()?.offline_actors ?? []);
   return state.sim.actors.filter((actor) => state.frame >= actor.added_at && !offline.has(actor.actor));
 }
 
@@ -505,20 +514,24 @@ function rebuildState(target) {
   for (const node of state.sim.initial_nodes) {
     state.nodeStates.set(node.actor, node);
   }
-  for (let index = 0; index <= target; index += 1) {
+  const lastEvent = Math.min(target, state.sim.frames.length - 1);
+  for (let index = 0; index <= lastEvent; index += 1) {
     applyNode(state.sim.frames[index].node);
   }
 }
 
 function seek(target) {
   if (!state.sim || state.sim.frames.length === 0) return;
-  const last = state.sim.frames.length - 1;
+  // One extra position after the last event is the calm "rest" state.
+  const last = state.sim.frames.length;
   const next = Math.max(0, Math.min(last, Number(target)));
   if (next <= state.frame) {
     rebuildState(next);
   } else {
     for (let index = state.frame + 1; index <= next; index += 1) {
-      applyNode(state.sim.frames[index].node);
+      if (index < state.sim.frames.length) {
+        applyNode(state.sim.frames[index].node);
+      }
     }
   }
   state.frame = next;
@@ -540,13 +553,15 @@ function renderAll() {
   renderInspector();
   renderEventDetail();
   renderEventList();
-  ui.scrubber.max = Math.max(0, state.sim.frames.length - 1);
+  ui.scrubber.max = state.sim.frames.length;
   ui.scrubber.value = state.frame;
-  ui.frameCounter.textContent = `${state.frame + 1} / ${state.sim.frames.length}`;
+  ui.frameCounter.textContent = isRestFrame()
+    ? `Rest · ${state.sim.frames.length} events`
+    : `${state.frame + 1} / ${state.sim.frames.length}`;
 }
 
 function renderStats() {
-  const frame = currentFrame();
+  const frame = visualFrame();
   if (!frame) return;
   const active = activeActors();
   const bucketSize = state.sim.config.k;
@@ -905,11 +920,12 @@ function messageForRecord(record) {
 
 function renderGraph() {
   const active = activeActors();
-  const frame = currentFrame();
+  const frame = visualFrame();
   if (!frame || active.length === 0) {
     ui.graph.innerHTML = `<div class="empty">No simulation frames.</div>`;
     return;
   }
+  const record = isRestFrame() ? null : frame.record;
   const dense = active.length > 24;
   const averageArc = (Math.PI * 2 * RING_RADIUS) / active.length;
   const compactRadius = Math.max(2.2, Math.min(12, averageArc * 0.32));
@@ -995,7 +1011,7 @@ function renderGraph() {
     }
   }
 
-  const message = messageForRecord(frame.record);
+  const message = record ? messageForRecord(record) : null;
   const messageLines = [];
   if (message) {
     const from = positions.get(message.from);
@@ -1016,9 +1032,10 @@ function renderGraph() {
     }
   }
 
+  const currentActor = record?.actor ?? null;
   const orderedActive = [...active].sort((left, right) => {
-    const leftPriority = left.actor === selected ? 2 : left.actor === frame.record.actor ? 1 : 0;
-    const rightPriority = right.actor === selected ? 2 : right.actor === frame.record.actor ? 1 : 0;
+    const leftPriority = left.actor === selected ? 2 : left.actor === currentActor ? 1 : 0;
+    const rightPriority = right.actor === selected ? 2 : right.actor === currentActor ? 1 : 0;
     if (leftPriority !== rightPriority) return leftPriority - rightPriority;
     return left.actor - right.actor;
   });
@@ -1028,7 +1045,7 @@ function renderGraph() {
       const node = state.nodeStates.get(actor.actor);
       const count = routeCount(node);
       const isSelected = actor.actor === selected;
-      const isCurrent = actor.actor === frame.record.actor;
+      const isCurrent = actor.actor === currentActor;
       const selectedClass = isSelected ? " selected" : "";
       const currentClass = isCurrent ? " current" : "";
       const pathClass = pathActors.has(actor.actor) ? " query-path" : "";
@@ -1427,6 +1444,20 @@ function humanize(value) {
 }
 
 function renderEventDetail() {
+  if (isRestFrame()) {
+    const last = visualFrame();
+    ui.eventDetail.innerHTML = `
+      <h3>Simulation at rest</h3>
+      <div class="event-meta">
+        <span class="pill rest">rest</span>
+        <span>time ${escapeHtml(formatTime(last?.record?.at))}</span>
+        <span>${state.sim.frames.length} events complete</span>
+      </div>
+      <div class="detail-lines">
+        <div><strong>State</strong> No event, message, or active query is in flight. This is the final settled state of the simulation.</div>
+      </div>`;
+    return;
+  }
   const frame = currentFrame();
   if (!frame) {
     ui.eventDetail.innerHTML = `<div class="empty">No event selected.</div>`;
@@ -1506,6 +1537,16 @@ function renderEventList() {
       </button>`);
   }
 
+  if (isRestFrame()) {
+    const last = visualFrame();
+    rows.push(`
+      <button type="button" class="event-row rest active" data-event="${frames.length}" title="Simulation at rest">
+        <span class="event-time">${escapeHtml(formatTime(last?.record?.at))}</span>
+        <span class="event-index">—</span>
+        <span class="event-actor">—</span>
+        <span class="event-name">Rest · idle</span>
+      </button>`);
+  }
   ui.eventList.innerHTML = rows.join("");
   const activeRow = ui.eventList.querySelector(".event-row.active");
   if (activeRow) {
@@ -1524,13 +1565,17 @@ function renderEventList() {
 
 function playbackTick() {
   if (!state.playing || !state.sim) return;
-  const last = state.sim.frames.length - 1;
-  if (state.frame >= last) {
+  if (state.frame >= state.sim.frames.length) {
     stopPlayback();
     if (state.queryTarget != null) refreshPreview();
     return;
   }
   seek(state.frame + 1);
+  if (state.frame >= state.sim.frames.length) {
+    stopPlayback();
+    if (state.queryTarget != null) refreshPreview();
+    return;
+  }
   state.timer = setTimeout(playbackTick, Number(ui.speed.value));
 }
 
@@ -1544,7 +1589,7 @@ function togglePlayback() {
   state.playing = true;
   ui.play.textContent = "Pause";
   invalidatePreviewState();
-  if (state.frame >= state.sim.frames.length - 1) {
+  if (state.frame >= state.sim.frames.length) {
     seek(0);
   } else {
     renderGraph();

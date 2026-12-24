@@ -1515,6 +1515,17 @@ kbd {
 
 /* Timeline */
 
+.event-row.rest .event-name {
+  color: var(--green);
+  font-style: italic;
+}
+
+.pill.rest {
+  border-color: rgba(47, 125, 79, 0.35);
+  color: var(--green);
+  background: var(--green-soft);
+}
+
 .timeline-panel {
   padding: 12px 16px 16px;
 }
