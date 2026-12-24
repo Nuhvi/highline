@@ -81,6 +81,10 @@
           <span>Latency ms</span>
           <input id="latency" type="number" min="1" max="100" step="1" value="5">
         </label>
+        <label class="toggle" title="Ask every actor to run Command::Maintain once per virtual minute for 20 minutes; Core decides due pings, refreshes, and stale purges. Best with a small node count.">
+          <span>Maintain</span>
+          <input id="maintenance" type="checkbox">
+        </label>
         <button id="run" type="submit">Run simulation</button>
       </form>
     </header>

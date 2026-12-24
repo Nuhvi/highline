@@ -23,7 +23,9 @@ use serde::{Deserialize, Serialize};
 
 use self::id::Target;
 use self::query::{ClosestNode, Query};
-use self::routing::{BUCKET_SIZE, RoutingChange, RoutingEntry, RoutingSnapshot, RoutingTable};
+use self::routing::{
+    BUCKET_COUNT, BUCKET_SIZE, RoutingChange, RoutingEntry, RoutingSnapshot, RoutingTable,
+};
 
 pub use self::query::{QueryId, RequestId};
 pub use self::routing::DEFAULT_STALE_TIMEOUT;
@@ -270,6 +272,11 @@ pub enum Decision {
         target: Target,
         seeds: usize,
     },
+    BucketRefreshStarted {
+        bucket: u8,
+        query: QueryId,
+        target: Target,
+    },
     RequestStarted {
         request: RequestId,
         peer: EndpointId,
@@ -444,6 +451,14 @@ pub struct Core {
     bootstrap: Vec<EndpointId>,
     last_refresh: Duration,
     last_ping: Duration,
+    /// Last time each non-empty bucket was refreshed or changed by an
+    /// insertion/replacement. Ordinary ping responses do not reset this, so
+    /// eager liveness sweeps cannot starve bucket refresh.
+    bucket_refresh_at: Vec<Duration>,
+    /// Active bucket-refresh queries keyed by query ID.
+    bucket_refresh_queries: BTreeMap<QueryId, u8>,
+    /// Monotonic entropy counter for deterministic bucket-refresh targets.
+    refresh_nonce: u64,
     routing: RoutingTable,
     failures: BTreeMap<EndpointId, u32>,
     alpha: usize,
@@ -499,6 +514,9 @@ impl Core {
             bootstrap: Vec::new(),
             last_refresh: Duration::ZERO,
             last_ping: Duration::ZERO,
+            bucket_refresh_at: vec![Duration::ZERO; BUCKET_COUNT],
+            bucket_refresh_queries: BTreeMap::new(),
+            refresh_nonce: 0,
             routing: RoutingTable::with_k(identity, k),
             failures: BTreeMap::new(),
             alpha,
@@ -670,6 +688,56 @@ impl Core {
             self.last_refresh = at;
             self.populate(outcome);
         }
+
+        self.refresh_stale_buckets(at, outcome);
+    }
+
+    fn refresh_stale_buckets(&mut self, at: Duration, outcome: &mut Outcome) {
+        let interval = self.maintenance.refresh_interval;
+        let due: Vec<u8> = self
+            .routing
+            .non_empty_buckets()
+            .filter(|&bucket| {
+                at.saturating_sub(self.bucket_refresh_at[usize::from(bucket)]) >= interval
+                    && !self
+                        .bucket_refresh_queries
+                        .values()
+                        .any(|active| *active == bucket)
+            })
+            .collect();
+
+        for bucket in due {
+            let target = self.next_bucket_refresh_target(bucket);
+            let initial: Vec<EndpointId> = self
+                .routing
+                .closest(&target, self.routing.k())
+                .into_iter()
+                .map(|entry| entry.id())
+                .collect();
+            if initial.is_empty() {
+                continue;
+            }
+            let query = self.start_query(target, initial, outcome);
+            self.bucket_refresh_queries.insert(query, bucket);
+            self.bucket_refresh_at[usize::from(bucket)] = at;
+            outcome.decisions.push(Decision::BucketRefreshStarted {
+                bucket,
+                query,
+                target,
+            });
+        }
+    }
+
+    fn next_bucket_refresh_target(&mut self, bucket: u8) -> Target {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(self.identity.as_bytes());
+        hasher.update(&[bucket]);
+        hasher.update(&self.refresh_nonce.to_le_bytes());
+        let digest = hasher.finalize();
+        let material = *digest.as_bytes();
+        let subtract = material[0] & 1 != 0;
+        self.refresh_nonce = self.refresh_nonce.wrapping_add(1);
+        Target::in_ring_bucket(&Target::from(self.identity), bucket, &material, subtract)
     }
 
     fn ping_and_purge(&mut self, at: Duration, outcome: &mut Outcome) {
@@ -684,6 +752,7 @@ impl Core {
                 };
                 if self.routing.remove(id).is_some() {
                     self.record_routing(
+                        at,
                         RoutingChange::Removed {
                             id,
                             bucket: u8::try_from(bucket).expect("bucket index is below 256"),
@@ -759,7 +828,12 @@ impl Core {
         self.start_query(target, initial, outcome);
     }
 
-    fn start_query(&mut self, target: Target, initial: Vec<EndpointId>, outcome: &mut Outcome) {
+    fn start_query(
+        &mut self,
+        target: Target,
+        initial: Vec<EndpointId>,
+        outcome: &mut Outcome,
+    ) -> QueryId {
         let query_id = self.allocate_query();
         let mut query = Query::new(self.identity, target, self.routing.k(), self.alpha);
         for node in initial {
@@ -772,6 +846,7 @@ impl Core {
             target,
             seeds,
         });
+        query_id
     }
 
     fn handle_observation(
@@ -816,7 +891,7 @@ impl Core {
                         self.dial_succeeded_queries(pending.peer.id);
                     } else if !self.has_pending_dial(pending.peer.id) {
                         self.dial_failed_queries(pending.peer.id);
-                        self.note_peer_failure(pending.peer.id, outcome);
+                        self.note_peer_failure(pending.peer.id, at, outcome);
                     }
                     outcome.decisions.push(Decision::DialFailed {
                         dial,
@@ -865,7 +940,7 @@ impl Core {
                 let change =
                     self.routing
                         .insert_with_stale(from.id, at, self.maintenance.stale_timeout);
-                self.record_routing(change, outcome);
+                self.record_routing(at, change, outcome);
             }
             Observation::ResponseReceived {
                 request,
@@ -894,7 +969,7 @@ impl Core {
                             self.dial_succeeded_queries(pending.peer.id);
                         } else if !self.has_pending_dial(pending.peer.id) {
                             self.dial_failed_queries(pending.peer.id);
-                            self.note_peer_failure(pending.peer.id, outcome);
+                            self.note_peer_failure(pending.peer.id, at, outcome);
                         }
                         outcome.effects.push(Effect::CancelDial { dial });
                         outcome.decisions.push(Decision::DialTimedOut {
@@ -919,7 +994,7 @@ impl Core {
                             RequestOwner::Probe => Some(pending.peer),
                         };
                         if let Some(peer) = peer {
-                            self.note_peer_failure(peer, outcome);
+                            self.note_peer_failure(peer, at, outcome);
                             outcome.decisions.push(Decision::RequestTimedOut {
                                 query: match owner {
                                     RequestOwner::Query(query) => Some(query),
@@ -1027,7 +1102,7 @@ impl Core {
         let change =
             self.routing
                 .insert_with_stale(pending.peer, at, self.maintenance.stale_timeout);
-        self.record_routing(change, outcome);
+        self.record_routing(at, change, outcome);
     }
 
     fn establish_session(
@@ -1055,7 +1130,7 @@ impl Core {
             let change =
                 self.routing
                     .insert_with_stale(peer.id, at, self.maintenance.stale_timeout);
-            self.record_routing(change, outcome);
+            self.record_routing(at, change, outcome);
             return;
         }
 
@@ -1079,7 +1154,7 @@ impl Core {
         let change = self
             .routing
             .insert_with_stale(peer.id, at, self.maintenance.stale_timeout);
-        self.record_routing(change, outcome);
+        self.record_routing(at, change, outcome);
     }
 
     fn begin_dial(&mut self, peer: EndpointAddr, at: Duration, outcome: &mut Outcome) {
@@ -1112,6 +1187,7 @@ impl Core {
             self.pump_query(query_id, at, outcome);
             let done = self.queries.get(&query_id).is_some_and(Query::is_done);
             if done {
+                self.bucket_refresh_queries.remove(&query_id);
                 let query = self
                     .queries
                     .remove(&query_id)
@@ -1249,7 +1325,7 @@ impl Core {
         self.failures.remove(&id);
     }
 
-    fn note_peer_failure(&mut self, id: EndpointId, outcome: &mut Outcome) {
+    fn note_peer_failure(&mut self, id: EndpointId, at: Duration, outcome: &mut Outcome) {
         if self.routing.get(id).is_none() {
             return;
         }
@@ -1263,6 +1339,7 @@ impl Core {
         };
         if self.routing.remove(id).is_some() {
             self.record_routing(
+                at,
                 RoutingChange::Removed {
                     id,
                     bucket: u8::try_from(bucket).expect("bucket index is below 256"),
@@ -1272,7 +1349,14 @@ impl Core {
         }
     }
 
-    fn record_routing(&mut self, change: RoutingChange, outcome: &mut Outcome) {
+    fn record_routing(&mut self, at: Duration, change: RoutingChange, outcome: &mut Outcome) {
+        match change {
+            RoutingChange::Inserted { bucket, .. } | RoutingChange::Replaced { bucket, .. } => {
+                let index = usize::from(bucket);
+                self.bucket_refresh_at[index] = self.bucket_refresh_at[index].max(at);
+            }
+            _ => {}
+        }
         if let RoutingChange::Removed { id, .. } | RoutingChange::Replaced { evicted: id, .. } =
             change
         {
@@ -2127,6 +2211,65 @@ mod tests {
         assert!(second_timeout.decisions.iter().any(|decision| matches!(
             decision,
             Decision::Routing(RoutingChange::Removed { id, .. }) if *id == remote.id
+        )));
+    }
+
+    #[test]
+    fn maintenance_refreshes_non_empty_buckets_with_deterministic_targets() {
+        let source = identity(0x01);
+        let remote = peer(0x02);
+        let mut core = maintenance_core(source, 10, 50, 8, 3, maintenance(100, 1000, 1000, 0));
+        core.step(
+            ms(0),
+            Input::Observation(Observation::InboundSessionConfirmed {
+                peer: remote.clone(),
+            }),
+        );
+        let bucket = core.routing().bucket_index(remote.id).unwrap() as u8;
+
+        let not_due = core.step(ms(99), Input::Command(Command::Maintain));
+        assert!(
+            !not_due
+                .decisions
+                .iter()
+                .any(|decision| matches!(decision, Decision::BucketRefreshStarted { .. }))
+        );
+
+        let due = core.step(ms(100), Input::Command(Command::Maintain));
+        let refresh = due
+            .decisions
+            .iter()
+            .find_map(|decision| match decision {
+                Decision::BucketRefreshStarted {
+                    bucket: refreshed,
+                    query,
+                    target,
+                } => Some((*refreshed, *query, *target)),
+                _ => None,
+            })
+            .expect("stale bucket should schedule a refresh query");
+        assert_eq!(refresh.0, bucket);
+        assert_eq!(
+            Target::from(source).distance_to(&refresh.2).leading_zeros(),
+            u16::from(bucket)
+        );
+        assert!(core.bucket_refresh_queries.contains_key(&refresh.1));
+        assert!(due.decisions.iter().any(|decision| matches!(
+            decision,
+            Decision::QueryStarted { target, .. } if *target == refresh.2
+        )));
+        assert!(due.effects.iter().any(|effect| matches!(
+            effect,
+            Effect::SendRequest {
+                kind: RequestKind::FindNode { target },
+                ..
+            } if *target == refresh.2
+        )));
+
+        let again = core.step(ms(101), Input::Command(Command::Maintain));
+        assert!(!again.decisions.iter().any(|decision| matches!(
+            decision,
+            Decision::BucketRefreshStarted { bucket: refreshed, .. } if *refreshed == bucket
         )));
     }
 

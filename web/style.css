@@ -156,6 +156,13 @@ button {
   width: 216px;
 }
 
+.controls input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  margin: 8px 0 7px;
+  accent-color: var(--accent);
+}
+
 .controls input:focus,
 .controls select:focus,
 .speed-label select:focus {

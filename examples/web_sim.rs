@@ -23,7 +23,7 @@ use highline::core::{CoreSnapshot, DEFAULT_ALPHA};
 use highline::harness::attack;
 use highline::harness::preview::{closest_neighbors_for, query_preview};
 use highline::harness::scenario::{
-    self, AttackParams, Scenario, ScenarioConfig, ScenarioKind, ScenarioRole,
+    self, AttackParams, MaintenancePoll, Scenario, ScenarioConfig, ScenarioKind, ScenarioRole,
     measure_find_node_queries, sweep_convergence,
 };
 use highline::harness::sim::{ActorId, TraceRecord};
@@ -88,6 +88,8 @@ struct SimConfig {
     sweep_runs: usize,
     k: usize,
     alpha: usize,
+    /// Actor-side `Command::Maintain` polling was enabled for 20 virtual minutes.
+    maintenance: bool,
 }
 
 #[derive(Serialize)]
@@ -434,6 +436,7 @@ fn simulation_from_query(
     let sweep_runs: usize = query_number(query, "sweep_runs", 1)?;
     let k: usize = query_number(query, "k", DEFAULT_K)?;
     let alpha: usize = query_number(query, "alpha", DEFAULT_ALPHA)?;
+    let maintenance = matches!(query_value(query, "maintenance"), Some("1" | "true" | "on"));
 
     if !(MIN_NODES..=MAX_NODES).contains(&nodes) {
         return Err(format!("nodes must be between {MIN_NODES} and {MAX_NODES}"));
@@ -476,6 +479,12 @@ fn simulation_from_query(
     config.request_timeout = Duration::from_millis(100);
     config.k = k;
     config.alpha = alpha;
+    if maintenance {
+        config.maintenance_poll = Some(MaintenancePoll {
+            interval: Duration::from_secs(60),
+            until: Duration::from_secs(20 * 60),
+        });
+    }
     if kind.is_attack() {
         let sybils: usize = query_number(query, "sybils", k)?;
         let buckets: usize = query_number(query, "buckets", 6)?;
@@ -732,6 +741,7 @@ fn run_simulation(
                 sweep_runs: scenario.config.sweep_runs,
                 k: scenario.config.k,
                 alpha: scenario.config.alpha,
+                maintenance: scenario.config.maintenance_poll.is_some(),
             },
             metrics,
             actors,

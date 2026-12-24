@@ -133,6 +133,15 @@ impl RoutingTable {
         self.buckets.iter().flat_map(|entries| entries.iter())
     }
 
+    /// Indices of buckets that currently contain at least one routed node.
+    pub(crate) fn non_empty_buckets(&self) -> impl Iterator<Item = u8> + '_ {
+        self.buckets
+            .iter()
+            .enumerate()
+            .filter(|(_, entries)| !entries.is_empty())
+            .map(|(index, _)| u8::try_from(index).expect("bucket index is below 256"))
+    }
+
     /// Index of the bucket that would hold `id`, or `None` for the local node.
     pub fn bucket_index(&self, id: EndpointId) -> Option<usize> {
         let distance = Target::from(self.local).distance_to(&Target::from(id));

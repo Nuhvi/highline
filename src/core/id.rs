@@ -135,6 +135,67 @@ impl Target {
     pub fn distance_to(&self, other: &Self) -> Distance {
         Distance(self.0.ring_distance(&other.0))
     }
+
+    /// Construct a deterministic target in the ring-distance bucket `bucket`
+    /// relative to `local`.
+    ///
+    /// `material` supplies the random-looking lower bits of the ring distance;
+    /// `subtract` chooses which side of the ring to place the target on. The
+    /// resulting target is always in the requested bucket.
+    pub(crate) fn in_ring_bucket(
+        local: &Self,
+        bucket: u8,
+        material: &[u8; ID_LEN],
+        subtract: bool,
+    ) -> Self {
+        let local = *local.as_bytes();
+        if bucket == 0 {
+            let mut target = local;
+            target[0] ^= 0x80;
+            return Self::from_bytes(target);
+        }
+
+        let byte_index = usize::from(bucket / 8);
+        let bit_index = bucket % 8;
+        let mut distance = *material;
+        distance[..byte_index].fill(0);
+        let leading_bit = 1u8 << (7 - bit_index);
+        distance[byte_index] = leading_bit | (distance[byte_index] & (leading_bit - 1));
+
+        let target = if subtract {
+            wrapping_sub(&local, &distance)
+        } else {
+            wrapping_add(&local, &distance)
+        };
+        Self::from_bytes(target)
+    }
+}
+
+fn wrapping_add(left: &[u8; ID_LEN], right: &[u8; ID_LEN]) -> [u8; ID_LEN] {
+    let mut out = [0u8; ID_LEN];
+    let mut carry = 0u16;
+    for index in (0..ID_LEN).rev() {
+        let sum = u16::from(left[index]) + u16::from(right[index]) + carry;
+        out[index] = sum as u8;
+        carry = sum >> 8;
+    }
+    out
+}
+
+fn wrapping_sub(left: &[u8; ID_LEN], right: &[u8; ID_LEN]) -> [u8; ID_LEN] {
+    let mut out = [0u8; ID_LEN];
+    let mut borrow = 0i16;
+    for index in (0..ID_LEN).rev() {
+        let difference = i16::from(left[index]) - i16::from(right[index]) - borrow;
+        if difference < 0 {
+            out[index] = (difference + 256) as u8;
+            borrow = 1;
+        } else {
+            out[index] = difference as u8;
+            borrow = 0;
+        }
+    }
+    out
 }
 
 impl From<EndpointId> for Target {
@@ -431,6 +492,22 @@ mod tests {
             format!("\"{hex}\"")
         );
         assert!(serde_json::from_str::<Target>("\"not-hex\"").is_err());
+    }
+
+    #[test]
+    fn ring_bucket_targets_land_in_the_requested_bucket() {
+        let local = Target::from_bytes([0x11; ID_LEN]);
+        let material = [0xa7; ID_LEN];
+        for bucket in 0..=u8::MAX {
+            for subtract in [false, true] {
+                let target = Target::in_ring_bucket(&local, bucket, &material, subtract);
+                assert_eq!(
+                    local.distance_to(&target).leading_zeros(),
+                    u16::from(bucket),
+                    "bucket {bucket}, subtract {subtract}"
+                );
+            }
+        }
     }
 
     #[test]

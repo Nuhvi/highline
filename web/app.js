@@ -16,6 +16,7 @@ const ui = {
   sweepRuns: $("sweep-runs"),
   scheduleSeed: $("schedule-seed"),
   latency: $("latency"),
+  maintenance: $("maintenance"),
   run: $("run"),
   status: $("status"),
   statTime: $("stat-time"),
@@ -1674,6 +1675,7 @@ async function runSimulation(event) {
     sweep_runs: ui.sweepRuns.value,
     schedule_seed: ui.scheduleSeed.value,
     latency: ui.latency.value,
+    maintenance: ui.maintenance.checked ? "1" : "0",
   });
 
   try {
@@ -1710,12 +1712,12 @@ async function runSimulation(event) {
     if (attack) {
       if ("attacked_lookups" in attack) {
         setStatus(
-          `${cfg.scenario} · ${attack.honest_nodes} honest nodes · ${attack.sybils} Sybils from one IP · K ${cfg.k} · α ${cfg.alpha} · ${delivery} · baseline lookups all honest: ${attack.baseline_all_honest_lookups}/${attack.baseline_lookups.length} · attacked lookups all Sybil: ${attack.attacked_all_attacker_lookups}/${attack.attacked_lookups.length} · ${payload.frames.length} events`,
+          `${cfg.scenario} · ${attack.honest_nodes} honest nodes · ${attack.sybils} Sybils from one IP · K ${cfg.k} · α ${cfg.alpha} · ${delivery}${cfg.maintenance ? " · maintenance 20m" : ""} · baseline lookups all honest: ${attack.baseline_all_honest_lookups}/${attack.baseline_lookups.length} · attacked lookups all Sybil: ${attack.attacked_all_attacker_lookups}/${attack.attacked_lookups.length} · ${payload.frames.length} events`,
           "attack",
         );
       } else {
         setStatus(
-          `${cfg.scenario} · 1 victim · ${attack.placements.length} Sybils from one IP · ${attack.newcomers} newcomers · K ${cfg.k} · α ${cfg.alpha} · ${delivery} · rejected by full buckets: ${attack.newcomers_rejected_bucket_full}/${attack.newcomers} · ${payload.frames.length} events`,
+          `${cfg.scenario} · 1 victim · ${attack.placements.length} Sybils from one IP · ${attack.newcomers} newcomers · K ${cfg.k} · α ${cfg.alpha} · ${delivery}${cfg.maintenance ? " · maintenance 20m" : ""} · rejected by full buckets: ${attack.newcomers_rejected_bucket_full}/${attack.newcomers} · ${payload.frames.length} events`,
           "attack",
         );
       }
@@ -1726,7 +1728,7 @@ async function runSimulation(event) {
           ? ` · recall ${(metrics.mean_recall * 100).toFixed(1)}% · top ${(metrics.top_correct_fraction * 100).toFixed(1)}%${metrics.sweep_runs > 1 ? ` over ${metrics.sweep_runs} seeds (worst ${(metrics.worst_run_recall * 100).toFixed(1)}%)` : ""}`
           : "";
       setStatus(
-        `${cfg.scenario} · ${cfg.nodes} nodes · ${cfg.seeds} seed node${cfg.seeds === 1 ? "" : "s"} · K ${cfg.k} · α ${cfg.alpha} · ${delivery} · seed ${cfg.schedule_seed} · ${payload.frames.length} events · settled: ${payload.settled ? "yes" : "no"}${convergence}`,
+        `${cfg.scenario} · ${cfg.nodes} nodes · ${cfg.seeds} seed node${cfg.seeds === 1 ? "" : "s"} · K ${cfg.k} · α ${cfg.alpha} · ${delivery}${cfg.maintenance ? " · maintenance 20m" : ""} · seed ${cfg.schedule_seed} · ${payload.frames.length} events · settled: ${payload.settled ? "yes" : "no"}${convergence}`,
         payload.settled ? "ok" : "",
       );
     }

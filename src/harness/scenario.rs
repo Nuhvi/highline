@@ -104,6 +104,17 @@ impl ScenarioRole {
     }
 }
 
+/// Actor-side maintenance polling schedule.
+///
+/// Every actor is asked to run [`Command::Maintain`] at `interval` until
+/// `until`. The core still decides whether pings, stale purges, self-refresh,
+/// or bucket refresh are actually due.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MaintenancePoll {
+    pub interval: Duration,
+    pub until: Duration,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScenarioConfig {
     pub kind: ScenarioKind,
@@ -124,6 +135,8 @@ pub struct ScenarioConfig {
     pub join_interval: Duration,
     /// Set for Sybil attack scenarios; ignored by ordinary scenarios.
     pub attack: Option<AttackParams>,
+    /// Optional actor-side periodic `Maintain` polling schedule.
+    pub maintenance_poll: Option<MaintenancePoll>,
 }
 
 impl ScenarioConfig {
@@ -144,6 +157,7 @@ impl ScenarioConfig {
             alpha: 3,
             join_interval: ms(4),
             attack: None,
+            maintenance_poll: None,
         };
         config.normalize();
         config
@@ -258,8 +272,26 @@ impl Scenario {
                 }
             }
         }
+        scenario.add_maintenance_poll();
         scenario.actions.sort_by_key(|action| action.at);
         scenario
+    }
+
+    fn add_maintenance_poll(&mut self) {
+        let Some(poll) = self.config.maintenance_poll else {
+            return;
+        };
+        assert!(
+            !poll.interval.is_zero(),
+            "maintenance poll interval must be positive"
+        );
+        let mut at = poll.interval;
+        while at <= poll.until {
+            for actor in 0..self.actors.len() {
+                self.schedule_command(at, actor, Command::Maintain);
+            }
+            at = at.saturating_add(poll.interval);
+        }
     }
 
     fn build_sybil_eclipse(&mut self) {
@@ -987,6 +1019,57 @@ mod tests {
                     .is_empty()
             );
         }
+    }
+
+    #[test]
+    fn maintenance_poll_drives_core_bucket_refresh_and_pings() {
+        use crate::core::{Input, RequestKind};
+
+        let mut config = config(ScenarioKind::Bootstrap, 4);
+        config.jitter = Duration::ZERO;
+        config.schedule_seed = 0;
+        config.request_timeout = ms(100);
+        config.maintenance_poll = Some(MaintenancePoll {
+            interval: Duration::from_secs(60),
+            until: Duration::from_secs(20 * 60),
+        });
+        let scenario = Scenario::build(ScenarioKind::Bootstrap, config);
+        let maintenance_actions = scenario
+            .actions
+            .iter()
+            .filter(|action| matches!(action.action, ActionKind::Command(Command::Maintain)))
+            .count();
+        assert_eq!(maintenance_actions, 4 * 20);
+
+        let run = run(&scenario).unwrap();
+        assert_clean(&run);
+        let trace = run.world.trace();
+        let inputs = trace
+            .iter()
+            .filter(|record| matches!(record.input, Input::Command(Command::Maintain)))
+            .count();
+        assert!(inputs >= 4 * 20, "online actors should issue their polls");
+        let bucket_refreshes = trace
+            .iter()
+            .flat_map(|record| record.decisions.iter())
+            .filter(|decision| matches!(decision, Decision::BucketRefreshStarted { .. }))
+            .count();
+        assert!(
+            bucket_refreshes > 0,
+            "the maintenance polls should start bucket refresh queries"
+        );
+        assert!(
+            trace
+                .iter()
+                .any(|record| record.decisions.iter().any(|decision| matches!(
+                    decision,
+                    Decision::RequestStarted {
+                        kind: RequestKind::Ping,
+                        ..
+                    }
+                )))
+        );
+        assert!(run.world.now() >= Duration::from_secs(20 * 60));
     }
 
     #[test]
