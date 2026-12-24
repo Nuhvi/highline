@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Highline — Trust-flow explorer</title>
+  <link rel="stylesheet" href="trust.css">
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="topline">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">H</div>
+          <div>
+            <h1>Highline</h1>
+            <p>Trust-flow explorer</p>
+          </div>
+        </div>
+        <nav class="view-nav" aria-label="Other simulations">
+          <a href="/">Routing simulator</a>
+        </nav>
+      </div>
+
+      <form id="trust-controls" class="controls" novalidate>
+        <label title="Deterministic graph seed. The graph below is fully reproducible from this value and the sizes.">
+          <span>Seed</span>
+          <input id="trust-seed" type="number" min="0" max="99999" step="1" value="7">
+        </label>
+        <label title="Number of honest identities. They form connected communities joined by sparse bridges.">
+          <span>Honest</span>
+          <input id="trust-honest" type="number" min="12" max="48" step="1" value="28">
+        </label>
+        <label title="Number of Sybil identities. They form a dense cluster with no trust path unless an honest node endorses one.">
+          <span>Sybils</span>
+          <input id="trust-sybils" type="number" min="0" max="10" step="1" value="6">
+        </label>
+        <label title="One-way endorsements from honest nodes into the Sybil cluster. More attack links leak more trust mass.">
+          <span>Attack links</span>
+          <input id="trust-attacks" type="number" min="0" max="5" step="1" value="2">
+        </label>
+        <label class="cutoff-control" title="A non-root node is marked trusted when its trust mass reaches this share of total mass.">
+          <span>Trust cutoff</span>
+          <span class="range-wrap">
+            <input id="trust-cutoff" type="range" min="0.5" max="5" step="0.1" value="1.5">
+            <output id="trust-cutoff-value" for="trust-cutoff">1.50%</output>
+          </span>
+        </label>
+        <label class="toggle" title="When enabled, clicking nodes toggles them in the root set. Shift-click also adds or removes roots without changing this setting.">
+          <span>Add roots</span>
+          <input id="trust-multi" type="checkbox">
+        </label>
+        <button id="trust-regenerate" type="button">New graph</button>
+      </form>
+    </header>
+
+    <div id="trust-status" class="status" role="status" aria-live="polite">Generating graph…</div>
+
+    <section class="stats" aria-label="Trust assessment summary">
+      <article class="stat">
+        <span class="stat-label">Roots</span>
+        <strong id="stat-roots">–</strong>
+      </article>
+      <article class="stat" title="Nodes at or above the trust cutoff, plus all roots">
+        <span class="stat-label">Trusted</span>
+        <strong id="stat-trusted">–</strong>
+      </article>
+      <article class="stat">
+        <span class="stat-label">Honest trusted</span>
+        <strong id="stat-honest">–</strong>
+      </article>
+      <article class="stat" title="Sybil identities at or above the trust cutoff">
+        <span class="stat-label">Sybils trusted</span>
+        <strong id="stat-sybils">–</strong>
+      </article>
+      <article class="stat" title="Total trust mass currently sitting on Sybil identities, whether or not they pass the cutoff">
+        <span class="stat-label">Sybil mass</span>
+        <strong id="stat-sybil-mass">–</strong>
+      </article>
+    </section>
+
+    <main class="workspace">
+      <section class="panel graph-panel">
+        <div class="panel-heading">
+          <div>
+            <h2>Root-dependent trust graph</h2>
+            <p class="hint">Click a node to make it the sole root. Shift-click, or enable <strong>Add roots</strong>, to toggle several roots.</p>
+          </div>
+          <div class="legend" aria-label="Legend">
+            <span><i class="legend-node honest"></i>honest</span>
+            <span><i class="legend-node sybil"></i>Sybil</span>
+            <span><i class="legend-node untrusted"></i>below cutoff</span>
+            <span><i class="legend-ring root"></i>root</span>
+            <span><i class="legend-line honest"></i>mutual endorsement</span>
+            <span><i class="legend-line attack"></i>attack endorsement</span>
+          </div>
+        </div>
+        <div id="trust-graph" class="trust-graph"></div>
+        <div class="graph-foot">
+          <span>Node fill shows role; solid nodes are trusted, faded dashed nodes are below cutoff. Gold ring marks the current root set.</span>
+        </div>
+      </section>
+
+      <aside id="trust-inspector" class="panel inspector" aria-label="Trust assessment details"></aside>
+    </main>
+
+    <section class="panel notes-panel" aria-label="How to read this simulation">
+      <article>
+        <span class="note-kicker">Flow</span>
+        <h3>Who receives root trust?</h3>
+        <p>Each root starts with equal restart weight. A walker follows a uniformly random outgoing endorsement with probability λ = 0.85, otherwise it jumps back to the roots. The stationary share at node <code>v</code> is its trust mass <code>t<sub>v</sub></code>.</p>
+      </article>
+      <article>
+        <span class="note-kicker">Graph</span>
+        <h3>Normal society with an attack edge</h3>
+        <p>Honest communities are mutual-endorsement clusters joined by sparse bridges. Sybils form a dense internal cluster. A dashed red link is a one-way endorsement from an honest node into that cluster, so Sybil trust can only come from those leaks.</p>
+      </article>
+      <article>
+        <span class="note-kicker">Scope</span>
+        <h3>Flow first, routing admission later</h3>
+        <p>“Trusted” here means trust mass at or above the cutoff, with roots always trusted. The routing model will add target-relative region support on top of this flow; support ranks candidates and never feeds back into trust mass.</p>
+      </article>
+    </section>
+  </div>
+
+  <script src="trust.js"></script>
+</body>
+</html>

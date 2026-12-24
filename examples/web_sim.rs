@@ -33,6 +33,9 @@ use serde::Serialize;
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const APP_JS: &str = include_str!("../web/app.js");
 const STYLE_CSS: &str = include_str!("../web/style.css");
+const TRUST_HTML: &str = include_str!("../web/trust.html");
+const TRUST_JS: &str = include_str!("../web/trust.js");
+const TRUST_CSS: &str = include_str!("../web/trust.css");
 
 const DEFAULT_PORT: u16 = 8080;
 const MIN_NODES: usize = 2;
@@ -318,6 +321,27 @@ fn handle_connection(
             "OK",
             "text/css; charset=utf-8",
             STYLE_CSS.as_bytes(),
+        ),
+        "/trust" | "/trust/" => respond(
+            &mut stream,
+            200,
+            "OK",
+            "text/html; charset=utf-8",
+            TRUST_HTML.as_bytes(),
+        ),
+        "/trust.js" => respond(
+            &mut stream,
+            200,
+            "OK",
+            "text/javascript; charset=utf-8",
+            TRUST_JS.as_bytes(),
+        ),
+        "/trust.css" => respond(
+            &mut stream,
+            200,
+            "OK",
+            "text/css; charset=utf-8",
+            TRUST_CSS.as_bytes(),
         ),
         "/api/simulate" => match simulation_from_query(query, store) {
             Ok(response) => respond_json(&mut stream, 200, "OK", &response),
