@@ -102,7 +102,7 @@ impl Bytes32 {
     }
 }
 
-/// A value in the 256-bit DHT keyspace: lookup targets, content hashes, and
+/// A value in the 256-bit DHT keyspace: query targets, content hashes, and
 /// the keyspace location of an [`EndpointId`] on the numeric ring.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]

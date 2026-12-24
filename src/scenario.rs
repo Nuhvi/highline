@@ -2,7 +2,7 @@
 //!
 //! A scenario schedules actor state changes and commands on the world's
 //! discrete-event queue. It never drains the world between joins, so
-//! independent joins, lookups, and deliveries can interleave naturally.
+//! independent joins, queries, and deliveries can interleave naturally.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
@@ -19,7 +19,7 @@ pub enum ScenarioKind {
     Bootstrap,
     WarmJoin,
     ChurnRejoin,
-    LookupSweep,
+    QuerySweep,
 }
 
 impl ScenarioKind {
@@ -27,7 +27,7 @@ impl ScenarioKind {
         Self::Bootstrap,
         Self::WarmJoin,
         Self::ChurnRejoin,
-        Self::LookupSweep,
+        Self::QuerySweep,
     ];
 
     pub fn name(self) -> &'static str {
@@ -35,7 +35,7 @@ impl ScenarioKind {
             Self::Bootstrap => "bootstrap",
             Self::WarmJoin => "warm-join",
             Self::ChurnRejoin => "churn-rejoin",
-            Self::LookupSweep => "lookup-sweep",
+            Self::QuerySweep => "query-sweep",
         }
     }
 
@@ -44,7 +44,7 @@ impl ScenarioKind {
             "bootstrap" => Some(Self::Bootstrap),
             "warm-join" => Some(Self::WarmJoin),
             "churn-rejoin" => Some(Self::ChurnRejoin),
-            "lookup-sweep" => Some(Self::LookupSweep),
+            "query-sweep" => Some(Self::QuerySweep),
             _ => None,
         }
     }
@@ -59,7 +59,7 @@ pub struct ScenarioConfig {
     pub reply_delay: Tick,
     pub jitter: Tick,
     pub schedule_seed: u64,
-    pub query_timeout: Tick,
+    pub request_timeout: Tick,
     pub loss_per_mille: u16,
     pub duplicate_per_mille: u16,
     /// Number of schedule seeds evaluated by the web convergence report.
@@ -80,7 +80,7 @@ impl ScenarioConfig {
             reply_delay: 0,
             jitter: 0,
             schedule_seed: 0,
-            query_timeout: 100,
+            request_timeout: 100,
             loss_per_mille: 0,
             duplicate_per_mille: 0,
             sweep_runs: 1,
@@ -104,7 +104,7 @@ impl ScenarioConfig {
             seed: self.schedule_seed,
             k: self.k,
             alpha: self.alpha,
-            query_timeout: self.query_timeout,
+            request_timeout: self.request_timeout,
             order: if self.jitter == 0
                 && self.schedule_seed == 0
                 && self.reply_delay == 0
@@ -121,7 +121,7 @@ impl ScenarioConfig {
     }
 
     fn settle_pad(&self) -> Tick {
-        self.query_timeout
+        self.request_timeout
             + self
                 .latency
                 .saturating_add(self.reply_delay)
@@ -182,7 +182,7 @@ impl Scenario {
             ScenarioKind::Bootstrap => scenario.build_bootstrap(),
             ScenarioKind::WarmJoin => scenario.build_warm_join(),
             ScenarioKind::ChurnRejoin => scenario.build_churn_rejoin(),
-            ScenarioKind::LookupSweep => scenario.build_lookup_sweep(),
+            ScenarioKind::QuerySweep => scenario.build_query_sweep(),
         }
         scenario.actions.sort_by_key(|action| action.at);
         scenario
@@ -344,7 +344,7 @@ impl Scenario {
 
         // Once the live membership has settled again, search from every live
         // actor. This makes post-churn convergence measurable separately from
-        // the bootstrap lookups that repaired the routes.
+        // the bootstrap queries that repaired the routes.
         let sweep_start = rejoin_at + 6 + self.config.settle_pad().max(120);
         for (offset, actor) in survivors.iter().chain(returning.iter()).enumerate() {
             self.schedule_command(
@@ -357,16 +357,16 @@ impl Scenario {
         }
     }
 
-    fn build_lookup_sweep(&mut self) {
+    fn build_query_sweep(&mut self) {
         let nodes = self.config.nodes;
         let seeds = self.config.seeds;
         self.schedule_bootstrap_network(seeds, 1);
-        let lookup_start =
+        let query_start =
             2 + (nodes - seeds) as Tick * self.config.join_interval + self.config.settle_pad();
         for actor in 0..nodes {
             let target = target_for(actor);
             self.schedule_command(
-                lookup_start + actor as Tick * 2,
+                query_start + actor as Tick * 2,
                 actor,
                 Command::FindNode { target },
             );
@@ -453,9 +453,9 @@ pub fn run(scenario: &Scenario) -> Result<ScenarioRun, WorldError> {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct LookupMeasurement {
+pub struct QueryMeasurement {
     pub actor: ActorId,
-    pub lookup: crate::core::LookupId,
+    pub query: crate::core::QueryId,
     pub target: Target,
     pub completed_at: Tick,
     pub returned: Vec<EndpointId>,
@@ -467,33 +467,33 @@ pub struct LookupMeasurement {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ConvergenceSummary {
-    pub lookups: Vec<LookupMeasurement>,
+    pub queries: Vec<QueryMeasurement>,
     pub mean_recall: f64,
     pub top_correct_fraction: f64,
 }
 
-/// Compare every recorded lookup completion with the true closest live nodes
+/// Compare every recorded query completion with the true closest live nodes
 /// at the end of the run. Use this for scenarios whose live membership is
-/// stable while lookups complete, such as lookup sweeps.
-pub fn measure_lookups(
+/// stable while queries complete, such as query sweeps.
+pub fn measure_queries(
     world: &World,
     identities: &BTreeMap<ActorId, EndpointId>,
     k: usize,
 ) -> ConvergenceSummary {
-    measure_lookups_inner(world, identities, k, false)
+    measure_queries_inner(world, identities, k, false)
 }
 
-/// Measure only explicit `FindNode`-style lookups, excluding bootstrap
-/// self-lookups (whose target is the source's own ID).
-pub fn measure_find_node_lookups(
+/// Measure only explicit `FindNode`-style queries, excluding bootstrap
+/// self-queries (whose target is the source's own ID).
+pub fn measure_find_node_queries(
     world: &World,
     identities: &BTreeMap<ActorId, EndpointId>,
     k: usize,
 ) -> ConvergenceSummary {
-    measure_lookups_inner(world, identities, k, true)
+    measure_queries_inner(world, identities, k, true)
 }
 
-fn measure_lookups_inner(
+fn measure_queries_inner(
     world: &World,
     identities: &BTreeMap<ActorId, EndpointId>,
     k: usize,
@@ -504,14 +504,14 @@ fn measure_lookups_inner(
         .filter(|(actor, _)| world.is_online(**actor).unwrap_or(false))
         .map(|(_, identity)| *identity)
         .collect();
-    let mut lookups = Vec::new();
+    let mut queries = Vec::new();
     for record in world.trace() {
         let Some(&actor_identity) = identities.get(&record.actor) else {
             continue;
         };
         for decision in &record.decisions {
-            let Decision::LookupCompleted {
-                lookup,
+            let Decision::QueryCompleted {
+                query,
                 target,
                 closest,
             } = decision
@@ -534,9 +534,9 @@ fn measure_lookups_inner(
                 hits as f64 / expected.len() as f64
             };
             let top_correct = returned.first() == expected.first();
-            lookups.push(LookupMeasurement {
+            queries.push(QueryMeasurement {
                 actor: record.actor,
-                lookup: *lookup,
+                query: *query,
                 target: *target,
                 completed_at: record.at,
                 returned,
@@ -548,22 +548,22 @@ fn measure_lookups_inner(
         }
     }
 
-    summarize(lookups)
+    summarize(queries)
 }
 
-fn summarize(lookups: Vec<LookupMeasurement>) -> ConvergenceSummary {
-    let mean_recall = if lookups.is_empty() {
+fn summarize(queries: Vec<QueryMeasurement>) -> ConvergenceSummary {
+    let mean_recall = if queries.is_empty() {
         1.0
     } else {
-        lookups.iter().map(|lookup| lookup.recall).sum::<f64>() / lookups.len() as f64
+        queries.iter().map(|query| query.recall).sum::<f64>() / queries.len() as f64
     };
-    let top_correct_fraction = if lookups.is_empty() {
+    let top_correct_fraction = if queries.is_empty() {
         1.0
     } else {
-        lookups.iter().filter(|lookup| lookup.top_correct).count() as f64 / lookups.len() as f64
+        queries.iter().filter(|query| query.top_correct).count() as f64 / queries.len() as f64
     };
     ConvergenceSummary {
-        lookups,
+        queries,
         mean_recall,
         top_correct_fraction,
     }
@@ -572,7 +572,7 @@ fn summarize(lookups: Vec<LookupMeasurement>) -> ConvergenceSummary {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SweepSeedResult {
     pub schedule_seed: u64,
-    pub lookups: usize,
+    pub queries: usize,
     pub mean_recall: f64,
     pub top_correct_fraction: f64,
     pub settled: bool,
@@ -584,7 +584,7 @@ pub struct SweepSeedResult {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SweepReport {
     pub runs: Vec<SweepSeedResult>,
-    pub lookups: usize,
+    pub queries: usize,
     pub mean_recall: f64,
     pub worst_run_recall: f64,
     pub top_correct_fraction: f64,
@@ -594,7 +594,7 @@ pub struct SweepReport {
 
 /// Run the same scenario once per schedule seed and aggregate convergence.
 ///
-/// The scenario's delivery, latency, churn, and lookup parameters stay fixed;
+/// The scenario's delivery, latency, churn, and query parameters stay fixed;
 /// only the seeded jitter, duplicate/loss draws, and delivery order vary.
 pub fn sweep_convergence(
     base: &ScenarioConfig,
@@ -606,17 +606,17 @@ pub fn sweep_convergence(
         scenario.config.schedule_seed = seed;
         let run = run(&scenario)?;
         let identities = run.actor_identity_map();
-        let summary = measure_find_node_lookups(&run.world, &identities, scenario.config.k);
-        let lookups = summary.lookups.len();
+        let summary = measure_find_node_queries(&run.world, &identities, scenario.config.k);
+        let queries = summary.queries.len();
         runs.push(SweepSeedResult {
             schedule_seed: seed,
-            lookups,
-            mean_recall: if lookups == 0 {
+            queries,
+            mean_recall: if queries == 0 {
                 0.0
             } else {
                 summary.mean_recall
             },
-            top_correct_fraction: if lookups == 0 {
+            top_correct_fraction: if queries == 0 {
                 0.0
             } else {
                 summary.top_correct_fraction
@@ -628,32 +628,32 @@ pub fn sweep_convergence(
         });
     }
 
-    let lookups: usize = runs.iter().map(|run| run.lookups).sum();
-    let mean_recall = if lookups == 0 {
+    let queries: usize = runs.iter().map(|run| run.queries).sum();
+    let mean_recall = if queries == 0 {
         0.0
     } else {
         runs.iter()
-            .map(|run| run.mean_recall * run.lookups as f64)
+            .map(|run| run.mean_recall * run.queries as f64)
             .sum::<f64>()
-            / lookups as f64
+            / queries as f64
     };
     let worst_run_recall = runs
         .iter()
         .map(|run| run.mean_recall)
         .fold(1.0_f64, f64::min);
-    let top_correct_fraction = if lookups == 0 {
+    let top_correct_fraction = if queries == 0 {
         0.0
     } else {
         runs.iter()
-            .map(|run| run.top_correct_fraction * run.lookups as f64)
+            .map(|run| run.top_correct_fraction * run.queries as f64)
             .sum::<f64>()
-            / lookups as f64
+            / queries as f64
     };
     Ok(SweepReport {
         all_settled: runs.iter().all(|run| run.settled),
         invariant_violations: runs.iter().map(|run| run.invariant_violations).sum(),
         runs,
-        lookups,
+        queries,
         mean_recall,
         worst_run_recall,
         top_correct_fraction,
@@ -679,7 +679,7 @@ mod tests {
         config.latency = 2;
         config.jitter = 1;
         config.schedule_seed = 11;
-        config.query_timeout = 40;
+        config.request_timeout = 40;
         config.k = 6;
         config.alpha = 3;
         config.join_interval = 2;
@@ -702,7 +702,7 @@ mod tests {
                     .core(*actor)
                     .unwrap()
                     .snapshot()
-                    .lookups
+                    .queries
                     .is_empty()
             );
         }
@@ -818,7 +818,7 @@ mod tests {
         );
 
         let identities = run.actor_identity_map();
-        let summary = measure_lookups(&run.world, &identities, scenario.config.k);
+        let summary = measure_queries(&run.world, &identities, scenario.config.k);
         let live_sweep_targets: BTreeSet<Target> = run
             .actor_ids
             .iter()
@@ -827,7 +827,7 @@ mod tests {
             .map(|(index, _)| target_for(index))
             .collect();
         let sweep: Vec<_> = summary
-            .lookups
+            .queries
             .iter()
             .filter(|measurement| live_sweep_targets.contains(&measurement.target))
             .collect();
@@ -844,18 +844,18 @@ mod tests {
     }
 
     #[test]
-    fn lookup_sweep_reaches_the_true_closest_nodes_under_jitter() {
+    fn query_sweep_reaches_the_true_closest_nodes_under_jitter() {
         let scenario = Scenario::build(
-            ScenarioKind::LookupSweep,
-            config(ScenarioKind::LookupSweep, 20),
+            ScenarioKind::QuerySweep,
+            config(ScenarioKind::QuerySweep, 20),
         );
         let run = run(&scenario).unwrap();
         assert_clean(&run);
         let identities = run.actor_identity_map();
-        let summary = measure_lookups(&run.world, &identities, scenario.config.k);
+        let summary = measure_queries(&run.world, &identities, scenario.config.k);
         let sweep_targets: BTreeSet<Target> = (0..scenario.config.nodes).map(target_for).collect();
         let sweep: Vec<_> = summary
-            .lookups
+            .queries
             .iter()
             .filter(|measurement| sweep_targets.contains(&measurement.target))
             .collect();
@@ -882,7 +882,7 @@ mod tests {
 
     #[test]
     fn schedule_seed_sweep_reports_convergence_and_reproducibility() {
-        let mut sweep_config = config(ScenarioKind::LookupSweep, 20);
+        let mut sweep_config = config(ScenarioKind::QuerySweep, 20);
         sweep_config.jitter = 4;
         sweep_config.schedule_seed = 0;
         let seeds = [0, 1, 2, 3, 4];
@@ -890,12 +890,12 @@ mod tests {
 
         assert!(report.all_settled, "{report:#?}");
         assert_eq!(report.invariant_violations, 0);
-        assert_eq!(report.lookups, seeds.len() * sweep_config.nodes);
+        assert_eq!(report.queries, seeds.len() * sweep_config.nodes);
         assert!(
             report
                 .runs
                 .iter()
-                .all(|run| run.lookups == sweep_config.nodes)
+                .all(|run| run.queries == sweep_config.nodes)
         );
         assert!(
             report.worst_run_recall >= 0.8,
@@ -916,7 +916,7 @@ mod tests {
 
     #[test]
     fn lossy_asymmetric_sweep_still_terminates_without_violations() {
-        let mut sweep_config = config(ScenarioKind::LookupSweep, 12);
+        let mut sweep_config = config(ScenarioKind::QuerySweep, 12);
         sweep_config.jitter = 2;
         sweep_config.reply_delay = 3;
         sweep_config.loss_per_mille = 100;
@@ -924,7 +924,7 @@ mod tests {
         let report = sweep_convergence(&sweep_config, &[7, 8, 9]).unwrap();
         assert!(report.all_settled, "{report:#?}");
         assert_eq!(report.invariant_violations, 0);
-        assert_eq!(report.lookups, 3 * sweep_config.nodes);
+        assert_eq!(report.queries, 3 * sweep_config.nodes);
     }
 
     #[test]

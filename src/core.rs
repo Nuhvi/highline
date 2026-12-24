@@ -16,16 +16,16 @@ use std::collections::BTreeMap;
 use iroh_base::{EndpointAddr, EndpointId};
 use serde::{Deserialize, Serialize};
 
-use crate::lookup::{ClosestNode, Lookup};
+use crate::query::{ClosestNode, Query};
 use crate::routing::{BUCKET_SIZE, RoutingChange, RoutingSnapshot, RoutingTable};
 use crate::{Target, Tick};
 
-pub use crate::lookup::{LookupId, QueryId};
+pub use crate::query::{QueryId, RequestId};
 
-/// Default number of lookup queries allowed in flight per node.
+/// Default number of requests a query may have in flight per node.
 pub const DEFAULT_ALPHA: usize = 3;
-/// Default deadline for a lookup query after it has been sent.
-pub const DEFAULT_QUERY_TIMEOUT: Tick = 100;
+/// Default deadline for an outbound request after it has been sent.
+pub const DEFAULT_REQUEST_TIMEOUT: Tick = 100;
 /// Confirmed failures before a routed peer is removed from the routing table.
 pub const FAILURE_THRESHOLD: u32 = 2;
 
@@ -88,16 +88,16 @@ pub enum Observation {
     /// endpoint ID comes from the authenticated transport, not from a claim in
     /// a message payload.
     InboundSessionConfirmed { peer: EndpointAddr },
-    /// A read-only query arrived on a confirmed session.
-    QueryReceived {
-        query: QueryId,
+    /// A read-only request arrived on a confirmed session.
+    RequestReceived {
+        request: RequestId,
         from: EndpointAddr,
         target: Target,
     },
-    /// The answer to an earlier [`Effect::SendQuery`], received on a confirmed
+    /// The answer to an earlier [`Effect::SendRequest`], received on a confirmed
     /// session with `from`.
-    QueryResponse {
-        query: QueryId,
+    ResponseReceived {
+        request: RequestId,
         from: EndpointAddr,
         contacts: Vec<EndpointAddr>,
     },
@@ -118,7 +118,7 @@ pub enum Input {
     Observation(Observation),
 }
 
-/// Requests emitted for the environment to execute.
+/// Effects emitted for the environment to execute.
 ///
 /// Effects do not happen inside the core. The environment reports their
 /// eventual result as an [`Observation`].
@@ -140,14 +140,14 @@ pub enum Effect {
     },
     /// Ask `to` for up to K nodes near `target`, where K is the
     /// simulation/protocol bucket width shared by all routing tables.
-    SendQuery {
-        query: QueryId,
+    SendRequest {
+        request: RequestId,
         to: EndpointAddr,
         target: Target,
     },
-    /// Answer an authenticated query. `contacts` are unverified hints.
-    SendQueryResponse {
-        query: QueryId,
+    /// Answer an authenticated request. `contacts` are unverified hints.
+    SendResponse {
+        request: RequestId,
         to: EndpointAddr,
         contacts: Vec<EndpointAddr>,
     },
@@ -182,39 +182,39 @@ pub enum Decision {
         origin: SessionOrigin,
     },
     Routing(RoutingChange),
-    LookupStarted {
-        lookup: LookupId,
+    QueryStarted {
+        query: QueryId,
         target: Target,
         seeds: usize,
     },
-    QueryStarted {
-        query: QueryId,
+    RequestStarted {
+        request: RequestId,
         peer: EndpointId,
         target: Target,
     },
-    QueryAnswered {
-        query: QueryId,
+    RequestAnswered {
+        request: RequestId,
         from: EndpointId,
         target: Target,
         contacts: usize,
+    },
+    RequestCompleted {
+        request: RequestId,
+        from: EndpointId,
+        contacts: usize,
+    },
+    RequestTimedOut {
+        query: QueryId,
+        request: RequestId,
+        peer: EndpointId,
+    },
+    RequestIgnored {
+        request: RequestId,
+        from: EndpointId,
+        reason: RequestIgnoreReason,
     },
     QueryCompleted {
         query: QueryId,
-        from: EndpointId,
-        contacts: usize,
-    },
-    QueryTimedOut {
-        lookup: LookupId,
-        query: QueryId,
-        peer: EndpointId,
-    },
-    QueryIgnored {
-        query: QueryId,
-        from: EndpointId,
-        reason: QueryIgnoreReason,
-    },
-    LookupCompleted {
-        lookup: LookupId,
         target: Target,
         closest: Vec<ClosestNode>,
     },
@@ -230,7 +230,7 @@ pub enum SessionOrigin {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum QueryIgnoreReason {
+pub enum RequestIgnoreReason {
     NotInFlight,
     PeerMismatch,
     NoConfirmedSession,
@@ -279,7 +279,7 @@ struct PendingDial {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum TimerPurpose {
     DialTimeout(DialId),
-    QueryTimeout { lookup: LookupId, query: QueryId },
+    RequestTimeout { query: QueryId, request: RequestId },
 }
 
 /// Serializable point-in-time view of a core for trace inspection.
@@ -291,7 +291,7 @@ pub struct CoreSnapshot {
     pub dials: Vec<DialSnapshot>,
     pub sessions: Vec<SessionSnapshot>,
     pub routing: RoutingSnapshot,
-    pub lookups: Vec<LookupSnapshot>,
+    pub queries: Vec<QuerySnapshot>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -309,12 +309,12 @@ pub struct SessionSnapshot {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LookupSnapshot {
-    pub lookup: LookupId,
+pub struct QuerySnapshot {
+    pub query: QueryId,
     pub target: Target,
     pub candidates: Vec<EndpointId>,
-    pub queried: Vec<EndpointId>,
-    pub in_flight: Vec<QueryId>,
+    pub requested: Vec<EndpointId>,
+    pub in_flight: Vec<RequestId>,
     pub in_flight_peers: Vec<EndpointId>,
     pub failed: Vec<EndpointId>,
     pub dialing: Vec<EndpointId>,
@@ -325,17 +325,17 @@ pub struct LookupSnapshot {
 pub struct Core {
     identity: EndpointId,
     connect_timeout: Tick,
-    query_timeout: Tick,
+    request_timeout: Tick,
     revision: u64,
     next_dial: u64,
     next_timer: u64,
     next_session: u64,
+    next_request: u64,
     next_query: u64,
-    next_lookup: u64,
     dials: BTreeMap<DialId, PendingDial>,
     timers: BTreeMap<TimerId, TimerPurpose>,
-    query_timers: BTreeMap<QueryId, TimerId>,
-    queries: BTreeMap<QueryId, (LookupId, EndpointId)>,
+    request_timers: BTreeMap<RequestId, TimerId>,
+    requests: BTreeMap<RequestId, (QueryId, EndpointId)>,
     sessions: BTreeMap<SessionId, Session>,
     sessions_by_peer: BTreeMap<EndpointId, SessionId>,
     /// Transport hints keyed by node ID. Membership here is not routing or
@@ -344,7 +344,7 @@ pub struct Core {
     routing: RoutingTable,
     failures: BTreeMap<EndpointId, u32>,
     alpha: usize,
-    lookups: BTreeMap<LookupId, Lookup>,
+    queries: BTreeMap<QueryId, Query>,
 }
 
 impl Core {
@@ -352,7 +352,7 @@ impl Core {
         Self::with_config(
             identity,
             connect_timeout,
-            DEFAULT_QUERY_TIMEOUT,
+            DEFAULT_REQUEST_TIMEOUT,
             BUCKET_SIZE,
             DEFAULT_ALPHA,
         )
@@ -365,13 +365,13 @@ impl Core {
         k: usize,
         alpha: usize,
     ) -> Self {
-        Self::with_config(identity, connect_timeout, DEFAULT_QUERY_TIMEOUT, k, alpha)
+        Self::with_config(identity, connect_timeout, DEFAULT_REQUEST_TIMEOUT, k, alpha)
     }
 
     pub(crate) fn with_config(
         identity: EndpointId,
         connect_timeout: Tick,
-        query_timeout: Tick,
+        request_timeout: Tick,
         k: usize,
         alpha: usize,
     ) -> Self {
@@ -379,24 +379,24 @@ impl Core {
         Self {
             identity,
             connect_timeout,
-            query_timeout,
+            request_timeout,
             revision: 0,
             next_dial: 1,
             next_timer: 1,
             next_session: 1,
+            next_request: 1,
             next_query: 1,
-            next_lookup: 1,
             dials: BTreeMap::new(),
             timers: BTreeMap::new(),
-            query_timers: BTreeMap::new(),
-            queries: BTreeMap::new(),
+            request_timers: BTreeMap::new(),
+            requests: BTreeMap::new(),
             sessions: BTreeMap::new(),
             sessions_by_peer: BTreeMap::new(),
             contacts: BTreeMap::new(),
             routing: RoutingTable::with_k(identity, k),
             failures: BTreeMap::new(),
             alpha,
-            lookups: BTreeMap::new(),
+            queries: BTreeMap::new(),
         }
     }
 
@@ -408,8 +408,8 @@ impl Core {
         self.revision
     }
 
-    pub fn has_active_lookups(&self) -> bool {
-        !self.lookups.is_empty()
+    pub fn has_active_queries(&self) -> bool {
+        !self.queries.is_empty()
     }
 
     pub fn routing(&self) -> &RoutingTable {
@@ -456,14 +456,14 @@ impl Core {
                 })
                 .collect(),
             routing: self.routing.snapshot(),
-            lookups: self
-                .lookups
+            queries: self
+                .queries
                 .iter()
-                .map(|(&lookup, value)| LookupSnapshot {
-                    lookup,
+                .map(|(&query, value)| QuerySnapshot {
+                    query,
                     target: value.target(),
                     candidates: value.candidates().iter().copied().collect(),
-                    queried: value.queried().iter().copied().collect(),
+                    requested: value.requested().iter().copied().collect(),
                     in_flight: value.in_flight().keys().copied().collect(),
                     in_flight_peers: value.in_flight().values().copied().collect(),
                     failed: value.failed().iter().copied().collect(),
@@ -489,7 +489,7 @@ impl Core {
                 self.handle_observation(at, observation, &mut outcome)
             }
         }
-        self.pump_lookups(at, &mut outcome);
+        self.pump_queries(at, &mut outcome);
 
         outcome
     }
@@ -499,7 +499,7 @@ impl Core {
             Command::Connect { peer } => self.begin_dial(peer, at, outcome),
             Command::FindNode { target } => {
                 let initial = self.routing.ids().collect();
-                self.start_lookup(target, initial, outcome);
+                self.start_query(target, initial, outcome);
             }
             Command::Bootstrap { seeds } => {
                 let target = Target::from(self.identity);
@@ -511,21 +511,21 @@ impl Core {
                     self.contacts.entry(seed.id).or_insert_with(|| seed.clone());
                     initial.push(seed.id);
                 }
-                self.start_lookup(target, initial, outcome);
+                self.start_query(target, initial, outcome);
             }
         }
     }
 
-    fn start_lookup(&mut self, target: Target, initial: Vec<EndpointId>, outcome: &mut Outcome) {
-        let lookup_id = self.allocate_lookup();
-        let mut lookup = Lookup::new(self.identity, target, self.routing.k(), self.alpha);
+    fn start_query(&mut self, target: Target, initial: Vec<EndpointId>, outcome: &mut Outcome) {
+        let query_id = self.allocate_query();
+        let mut query = Query::new(self.identity, target, self.routing.k(), self.alpha);
         for node in initial {
-            lookup.add_candidate(node);
+            query.add_candidate(node);
         }
-        let seeds = lookup.candidates().len().saturating_sub(1);
-        self.lookups.insert(lookup_id, lookup);
-        outcome.decisions.push(Decision::LookupStarted {
-            lookup: lookup_id,
+        let seeds = query.candidates().len().saturating_sub(1);
+        self.queries.insert(query_id, query);
+        outcome.decisions.push(Decision::QueryStarted {
+            query: query_id,
             target,
             seeds,
         });
@@ -546,7 +546,7 @@ impl Core {
                     outcome.effects.push(Effect::CancelTimer {
                         timer: pending.timeout_timer,
                     });
-                    self.dial_succeeded_lookups(pending.peer.id);
+                    self.dial_succeeded_queries(pending.peer.id);
                     self.establish_session(at, pending.peer, SessionOrigin::Outbound, outcome);
                 }
                 DialResult::Failed => {
@@ -561,7 +561,7 @@ impl Core {
                     outcome.effects.push(Effect::CancelTimer {
                         timer: pending.timeout_timer,
                     });
-                    self.dial_failed_lookups(pending.peer.id);
+                    self.dial_failed_queries(pending.peer.id);
                     self.note_peer_failure(pending.peer.id, outcome);
                     outcome.decisions.push(Decision::DialFailed {
                         dial,
@@ -572,29 +572,29 @@ impl Core {
             Observation::InboundSessionConfirmed { peer } => {
                 self.establish_session(at, peer, SessionOrigin::Inbound, outcome);
             }
-            Observation::QueryReceived {
-                query,
+            Observation::RequestReceived {
+                request,
                 from,
                 target,
             } => {
                 if !self.has_session(from.id) {
-                    outcome.decisions.push(Decision::QueryIgnored {
-                        query,
+                    outcome.decisions.push(Decision::RequestIgnored {
+                        request,
                         from: from.id,
-                        reason: QueryIgnoreReason::NoConfirmedSession,
+                        reason: RequestIgnoreReason::NoConfirmedSession,
                     });
                     return;
                 }
 
                 let contacts = self.answer_contacts(&target, from.id);
                 let count = contacts.len();
-                outcome.effects.push(Effect::SendQueryResponse {
-                    query,
+                outcome.effects.push(Effect::SendResponse {
+                    request,
                     to: from.clone(),
                     contacts,
                 });
-                outcome.decisions.push(Decision::QueryAnswered {
-                    query,
+                outcome.decisions.push(Decision::RequestAnswered {
+                    request,
                     from: from.id,
                     target,
                     contacts: count,
@@ -603,12 +603,12 @@ impl Core {
                 let change = self.routing.insert(from.id, at);
                 outcome.decisions.push(Decision::Routing(change));
             }
-            Observation::QueryResponse {
-                query,
+            Observation::ResponseReceived {
+                request,
                 from,
                 contacts,
             } => {
-                self.handle_query_response(at, query, from, contacts, outcome);
+                self.handle_response(at, request, from, contacts, outcome);
             }
             Observation::TimerFired { timer } => {
                 let Some(purpose) = self.timers.remove(&timer) else {
@@ -626,7 +626,7 @@ impl Core {
                             });
                             return;
                         };
-                        self.dial_failed_lookups(pending.peer.id);
+                        self.dial_failed_queries(pending.peer.id);
                         self.note_peer_failure(pending.peer.id, outcome);
                         outcome.effects.push(Effect::CancelDial { dial });
                         outcome.decisions.push(Decision::DialTimedOut {
@@ -634,18 +634,18 @@ impl Core {
                             peer: pending.peer,
                         });
                     }
-                    TimerPurpose::QueryTimeout { lookup, query } => {
-                        self.query_timers.remove(&query);
-                        self.queries.remove(&query);
+                    TimerPurpose::RequestTimeout { query, request } => {
+                        self.request_timers.remove(&request);
+                        self.requests.remove(&request);
                         let peer = self
-                            .lookups
-                            .get_mut(&lookup)
-                            .and_then(|state| state.timeout_query(query));
+                            .queries
+                            .get_mut(&query)
+                            .and_then(|state| state.timeout_request(request));
                         if let Some(peer) = peer {
                             self.note_peer_failure(peer, outcome);
-                            outcome.decisions.push(Decision::QueryTimedOut {
-                                lookup,
+                            outcome.decisions.push(Decision::RequestTimedOut {
                                 query,
+                                request,
                                 peer,
                             });
                         } else {
@@ -659,44 +659,44 @@ impl Core {
         }
     }
 
-    fn handle_query_response(
+    fn handle_response(
         &mut self,
         at: Tick,
-        query: QueryId,
+        request: RequestId,
         from: EndpointAddr,
         contacts: Vec<EndpointAddr>,
         outcome: &mut Outcome,
     ) {
         if !self.has_session(from.id) {
-            outcome.decisions.push(Decision::QueryIgnored {
-                query,
+            outcome.decisions.push(Decision::RequestIgnored {
+                request,
                 from: from.id,
-                reason: QueryIgnoreReason::NoConfirmedSession,
+                reason: RequestIgnoreReason::NoConfirmedSession,
             });
             return;
         }
-        let Some((lookup_id, expected)) = self.queries.get(&query).copied() else {
-            outcome.decisions.push(Decision::QueryIgnored {
-                query,
+        let Some((query_id, expected)) = self.requests.get(&request).copied() else {
+            outcome.decisions.push(Decision::RequestIgnored {
+                request,
                 from: from.id,
-                reason: QueryIgnoreReason::NotInFlight,
+                reason: RequestIgnoreReason::NotInFlight,
             });
             return;
         };
         if expected != from.id {
-            // Do not remove the real in-flight query. Otherwise an unrelated
-            // peer could guess a sequential ID and cancel a query to someone
+            // Do not remove the real in-flight request. Otherwise an unrelated
+            // peer could guess a sequential ID and cancel a request to someone
             // else simply by sending a mismatched response.
-            outcome.decisions.push(Decision::QueryIgnored {
-                query,
+            outcome.decisions.push(Decision::RequestIgnored {
+                request,
                 from: from.id,
-                reason: QueryIgnoreReason::PeerMismatch,
+                reason: RequestIgnoreReason::PeerMismatch,
             });
             return;
         }
-        self.queries.remove(&query);
+        self.requests.remove(&request);
 
-        self.cancel_query_timer(query, outcome);
+        self.cancel_request_timer(request, outcome);
         let count = contacts.len();
         let mut discovered = Vec::with_capacity(contacts.len());
         for peer in contacts {
@@ -707,13 +707,13 @@ impl Core {
             discovered.push(peer.id);
         }
         let completed = self
-            .lookups
-            .get_mut(&lookup_id)
-            .expect("lookup was found above")
-            .complete_query(query, expected, &discovered);
+            .queries
+            .get_mut(&query_id)
+            .expect("query was found above")
+            .complete_request(request, expected, &discovered);
         debug_assert_eq!(completed, Ok(expected));
-        outcome.decisions.push(Decision::QueryCompleted {
-            query,
+        outcome.decisions.push(Decision::RequestCompleted {
+            request,
             from: expected,
             contacts: count,
         });
@@ -794,92 +794,92 @@ impl Core {
         outcome.decisions.push(Decision::DialStarted { dial, peer });
     }
 
-    fn pump_lookups(&mut self, at: Tick, outcome: &mut Outcome) {
-        let ids: Vec<LookupId> = self.lookups.keys().copied().collect();
-        for lookup_id in ids {
-            self.pump_lookup(lookup_id, at, outcome);
-            let done = self.lookups.get(&lookup_id).is_some_and(Lookup::is_done);
+    fn pump_queries(&mut self, at: Tick, outcome: &mut Outcome) {
+        let ids: Vec<QueryId> = self.queries.keys().copied().collect();
+        for query_id in ids {
+            self.pump_query(query_id, at, outcome);
+            let done = self.queries.get(&query_id).is_some_and(Query::is_done);
             if done {
-                let lookup = self
-                    .lookups
-                    .remove(&lookup_id)
-                    .expect("lookup was observed just above");
-                outcome.decisions.push(Decision::LookupCompleted {
-                    lookup: lookup_id,
-                    target: lookup.target(),
-                    closest: lookup.closest(),
+                let query = self
+                    .queries
+                    .remove(&query_id)
+                    .expect("query was observed just above");
+                outcome.decisions.push(Decision::QueryCompleted {
+                    query: query_id,
+                    target: query.target(),
+                    closest: query.closest(),
                 });
             }
         }
     }
 
-    fn pump_lookup(&mut self, lookup_id: LookupId, at: Tick, outcome: &mut Outcome) {
+    fn pump_query(&mut self, query_id: QueryId, at: Tick, outcome: &mut Outcome) {
         loop {
-            let Some(lookup) = self.lookups.get(&lookup_id) else {
+            let Some(query) = self.queries.get(&query_id) else {
                 return;
             };
-            if lookup.available_slots() == 0 {
+            if query.available_slots() == 0 {
                 return;
             }
-            let Some(node) = lookup.next_candidate() else {
+            let Some(node) = query.next_candidate() else {
                 return;
             };
-            let target = lookup.target();
+            let target = query.target();
             let Some(peer) = self.contacts.get(&node).cloned() else {
-                self.lookups
-                    .get_mut(&lookup_id)
-                    .expect("lookup exists")
+                self.queries
+                    .get_mut(&query_id)
+                    .expect("query exists")
                     .mark_failed(node);
                 continue;
             };
 
             if self.has_session(node) {
-                let query = self.allocate_query();
-                self.lookups
-                    .get_mut(&lookup_id)
-                    .expect("lookup exists")
-                    .start_query(query, node);
-                self.queries.insert(query, (lookup_id, node));
-                outcome.effects.push(Effect::SendQuery {
-                    query,
+                let request = self.allocate_request();
+                self.queries
+                    .get_mut(&query_id)
+                    .expect("query exists")
+                    .start_request(request, node);
+                self.requests.insert(request, (query_id, node));
+                outcome.effects.push(Effect::SendRequest {
+                    request,
                     to: peer,
                     target,
                 });
-                self.schedule_query_timer(at, lookup_id, query, outcome);
-                outcome.decisions.push(Decision::QueryStarted {
-                    query,
+                self.schedule_request_timer(at, query_id, request, outcome);
+                outcome.decisions.push(Decision::RequestStarted {
+                    request,
                     peer: node,
                     target,
                 });
             } else {
-                self.lookups
-                    .get_mut(&lookup_id)
-                    .expect("lookup exists")
+                self.queries
+                    .get_mut(&query_id)
+                    .expect("query exists")
                     .begin_dial(node);
                 self.begin_dial(peer, at, outcome);
             }
         }
     }
 
-    fn schedule_query_timer(
+    fn schedule_request_timer(
         &mut self,
         at: Tick,
-        lookup: LookupId,
         query: QueryId,
+        request: RequestId,
         outcome: &mut Outcome,
     ) {
         let timer = self.allocate_timer();
         self.timers
-            .insert(timer, TimerPurpose::QueryTimeout { lookup, query });
-        self.query_timers.insert(query, timer);
+            .insert(timer, TimerPurpose::RequestTimeout { query, request });
+        self.request_timers.insert(request, timer);
         outcome.effects.push(Effect::ScheduleTimer {
             timer,
-            at: at.saturating_add(self.query_timeout),
+            at: at.saturating_add(self.request_timeout),
         });
     }
 
-    fn cancel_query_timer(&mut self, query: QueryId, outcome: &mut Outcome) {
-        let Some(timer) = self.query_timers.remove(&query) else {
+    fn cancel_request_timer(&mut self, request: RequestId, outcome: &mut Outcome) {
+        let Some(timer) = self.request_timers.remove(&request) else {
             return;
         };
         if self.timers.remove(&timer).is_some() {
@@ -896,15 +896,15 @@ impl Core {
             .collect()
     }
 
-    fn dial_succeeded_lookups(&mut self, id: EndpointId) {
-        for lookup in self.lookups.values_mut() {
-            lookup.dial_succeeded(id);
+    fn dial_succeeded_queries(&mut self, id: EndpointId) {
+        for query in self.queries.values_mut() {
+            query.dial_succeeded(id);
         }
     }
 
-    fn dial_failed_lookups(&mut self, id: EndpointId) {
-        for lookup in self.lookups.values_mut() {
-            lookup.dial_failed(id);
+    fn dial_failed_queries(&mut self, id: EndpointId) {
+        for query in self.queries.values_mut() {
+            query.dial_failed(id);
         }
     }
 
@@ -957,15 +957,15 @@ impl Core {
         id
     }
 
-    fn allocate_query(&mut self) -> QueryId {
-        let id = QueryId::new(self.next_query);
-        self.next_query += 1;
+    fn allocate_request(&mut self) -> RequestId {
+        let id = RequestId::new(self.next_request);
+        self.next_request += 1;
         id
     }
 
-    fn allocate_lookup(&mut self) -> LookupId {
-        let id = LookupId::new(self.next_lookup);
-        self.next_lookup += 1;
+    fn allocate_query(&mut self) -> QueryId {
+        let id = QueryId::new(self.next_query);
+        self.next_query += 1;
         id
     }
 }
@@ -1157,10 +1157,10 @@ mod tests {
             }),
         );
         let started_query = started.effects.iter().find_map(|effect| match effect {
-            Effect::SendQuery { query, to, .. } => Some((*query, to.id)),
+            Effect::SendRequest { request, to, .. } => Some((*request, to.id)),
             _ => None,
         });
-        assert_eq!(started_query, Some((QueryId::new(1), provider.id)));
+        assert_eq!(started_query, Some((RequestId::new(1), provider.id)));
         assert!(
             started
                 .effects
@@ -1170,8 +1170,8 @@ mod tests {
 
         let bootstrap_query = core.step(
             2,
-            Input::Observation(Observation::QueryResponse {
-                query: QueryId::new(1),
+            Input::Observation(Observation::ResponseReceived {
+                request: RequestId::new(1),
                 from: provider.clone(),
                 contacts: vec![candidate.clone()],
             }),
@@ -1186,8 +1186,8 @@ mod tests {
         assert!(
             bootstrap_query
                 .decisions
-                .contains(&Decision::QueryCompleted {
-                    query: QueryId::new(1),
+                .contains(&Decision::RequestCompleted {
+                    request: RequestId::new(1),
                     from: provider.id,
                     contacts: 1,
                 })
@@ -1195,7 +1195,7 @@ mod tests {
     }
 
     #[test]
-    fn mismatched_response_does_not_disturb_in_flight_query() {
+    fn mismatched_response_does_not_disturb_in_flight_request() {
         let mut core = Core::new(identity(0x01), 10);
         let provider = peer(0x02);
         let attacker = peer(0x03);
@@ -1213,40 +1213,43 @@ mod tests {
             }),
         );
         let started_query = started.effects.iter().find_map(|effect| match effect {
-            Effect::SendQuery { query, .. } => Some(*query),
+            Effect::SendRequest { request, .. } => Some(*request),
             _ => None,
         });
-        assert_eq!(started_query, Some(QueryId::new(1)));
+        assert_eq!(started_query, Some(RequestId::new(1)));
 
         let forged = core.step(
             3,
-            Input::Observation(Observation::QueryResponse {
-                query: QueryId::new(1),
+            Input::Observation(Observation::ResponseReceived {
+                request: RequestId::new(1),
                 from: attacker,
                 contacts: vec![],
             }),
         );
-        assert!(forged.decisions.contains(&Decision::QueryIgnored {
-            query: QueryId::new(1),
+        assert!(forged.decisions.contains(&Decision::RequestIgnored {
+            request: RequestId::new(1),
             from: identity(0x03),
-            reason: QueryIgnoreReason::PeerMismatch,
+            reason: RequestIgnoreReason::PeerMismatch,
         }));
-        assert_eq!(core.snapshot().lookups[0].in_flight, vec![QueryId::new(1)]);
+        assert_eq!(
+            core.snapshot().queries[0].in_flight,
+            vec![RequestId::new(1)]
+        );
 
         let real = core.step(
             4,
-            Input::Observation(Observation::QueryResponse {
-                query: QueryId::new(1),
+            Input::Observation(Observation::ResponseReceived {
+                request: RequestId::new(1),
                 from: provider.clone(),
                 contacts: vec![],
             }),
         );
-        assert!(real.decisions.contains(&Decision::QueryCompleted {
-            query: QueryId::new(1),
+        assert!(real.decisions.contains(&Decision::RequestCompleted {
+            request: RequestId::new(1),
             from: provider.id,
             contacts: 0,
         }));
-        assert!(core.snapshot().lookups.is_empty());
+        assert!(core.snapshot().queries.is_empty());
     }
 
     #[test]
@@ -1266,22 +1269,22 @@ mod tests {
                 seeds: peers.clone(),
             }),
         );
-        let sent: Vec<(QueryId, EndpointId)> = started
+        let sent: Vec<(RequestId, EndpointId)> = started
             .effects
             .iter()
             .filter_map(|effect| match effect {
-                Effect::SendQuery { query, to, .. } => Some((*query, to.id)),
+                Effect::SendRequest { request, to, .. } => Some((*request, to.id)),
                 _ => None,
             })
             .collect();
         assert_eq!(sent.len(), 2);
-        assert_eq!(core.snapshot().lookups[0].in_flight.len(), 2);
+        assert_eq!(core.snapshot().queries[0].in_flight.len(), 2);
 
-        let (query, from) = sent[0];
+        let (request, from) = sent[0];
         let responded = core.step(
             2,
-            Input::Observation(Observation::QueryResponse {
-                query,
+            Input::Observation(Observation::ResponseReceived {
+                request,
                 from: EndpointAddr::new(from),
                 contacts: vec![],
             }),
@@ -1290,17 +1293,17 @@ mod tests {
             .effects
             .iter()
             .filter_map(|effect| match effect {
-                Effect::SendQuery { query, to, .. } => Some((*query, to.id)),
+                Effect::SendRequest { request, to, .. } => Some((*request, to.id)),
                 _ => None,
             })
             .collect();
         assert_eq!(next.len(), 1);
-        assert_ne!(next[0].0, query);
-        assert_eq!(core.snapshot().lookups[0].in_flight.len(), 2);
+        assert_ne!(next[0].0, request);
+        assert_eq!(core.snapshot().queries[0].in_flight.len(), 2);
     }
 
     #[test]
-    fn find_node_completes_with_closest_k_and_includes_unqueried_source() {
+    fn find_node_completes_with_closest_k_and_includes_unrequested_source() {
         let source = identity(0x01);
         let target_peer = identity(0x02);
         let mut core = Core::with_params(source, 10, 3, 1);
@@ -1317,22 +1320,22 @@ mod tests {
         );
         assert!(started.decisions.iter().any(|decision| matches!(
             decision,
-            Decision::LookupStarted { target, seeds: 1, .. }
+            Decision::QueryStarted { target, seeds: 1, .. }
                 if *target == Target::from(target_peer)
         )));
-        let query = started
+        let request = started
             .effects
             .iter()
             .find_map(|effect| match effect {
-                Effect::SendQuery { query, to, .. } if to.id == target_peer => Some(*query),
+                Effect::SendRequest { request, to, .. } if to.id == target_peer => Some(*request),
                 _ => None,
             })
-            .expect("target peer should be queried");
+            .expect("target peer should be requested");
 
         let response = core.step(
             2,
-            Input::Observation(Observation::QueryResponse {
-                query,
+            Input::Observation(Observation::ResponseReceived {
+                request,
                 from: peer(0x02),
                 contacts: vec![],
             }),
@@ -1341,19 +1344,19 @@ mod tests {
             .decisions
             .iter()
             .find_map(|decision| match decision {
-                Decision::LookupCompleted {
-                    lookup, closest, ..
-                } if *lookup == LookupId::new(1) => Some(closest.clone()),
+                Decision::QueryCompleted { query, closest, .. } if *query == QueryId::new(1) => {
+                    Some(closest.clone())
+                }
                 _ => None,
             });
-        let closest = completed.expect("lookup should complete");
+        let closest = completed.expect("query should complete");
         assert_eq!(closest[0].id, target_peer);
         assert!(closest.iter().any(|entry| entry.id == source));
         assert_eq!(closest.len(), 2);
     }
 
     #[test]
-    fn concurrent_find_node_lookups_do_not_replace_each_other() {
+    fn concurrent_find_node_queries_do_not_replace_each_other() {
         let source = identity(0x01);
         let provider = peer(0x02);
         let mut core = Core::with_params(source, 10, 3, 1);
@@ -1380,7 +1383,7 @@ mod tests {
             .effects
             .iter()
             .find_map(|effect| match effect {
-                Effect::SendQuery { query, .. } => Some(*query),
+                Effect::SendRequest { request, .. } => Some(*request),
                 _ => None,
             })
             .unwrap();
@@ -1388,35 +1391,35 @@ mod tests {
             .effects
             .iter()
             .find_map(|effect| match effect {
-                Effect::SendQuery { query, .. } => Some(*query),
+                Effect::SendRequest { request, .. } => Some(*request),
                 _ => None,
             })
             .unwrap();
         assert_ne!(first_query, second_query);
-        assert_eq!(core.snapshot().lookups.len(), 2);
+        assert_eq!(core.snapshot().queries.len(), 2);
         assert!(
             core.snapshot()
-                .lookups
+                .queries
                 .iter()
-                .all(|lookup| lookup.in_flight.len() == 1)
+                .all(|query| query.in_flight.len() == 1)
         );
 
         let completed = core.step(
             3,
-            Input::Observation(Observation::QueryResponse {
-                query: first_query,
+            Input::Observation(Observation::ResponseReceived {
+                request: first_query,
                 from: provider.clone(),
                 contacts: vec![],
             }),
         );
         assert!(completed.decisions.iter().any(|decision| matches!(
             decision,
-            Decision::LookupCompleted { lookup, .. } if *lookup == LookupId::new(1)
+            Decision::QueryCompleted { query, .. } if *query == QueryId::new(1)
         )));
         let snapshot = core.snapshot();
-        assert_eq!(snapshot.lookups.len(), 1);
-        assert_eq!(snapshot.lookups[0].lookup, LookupId::new(2));
-        assert_eq!(snapshot.lookups[0].in_flight, vec![second_query]);
+        assert_eq!(snapshot.queries.len(), 1);
+        assert_eq!(snapshot.queries[0].query, QueryId::new(2));
+        assert_eq!(snapshot.queries[0].in_flight, vec![second_query]);
     }
 
     #[test]
@@ -1442,7 +1445,7 @@ mod tests {
             .effects
             .iter()
             .find_map(|effect| match effect {
-                Effect::SendQuery { query, to, .. } if to.id == near.id => Some(*query),
+                Effect::SendRequest { request, to, .. } if to.id == near.id => Some(*request),
                 _ => None,
             })
             .unwrap();
@@ -1453,24 +1456,24 @@ mod tests {
         );
         assert!(timed_out.decisions.iter().any(|decision| matches!(
             decision,
-            Decision::QueryTimedOut { lookup, query, peer }
-                if *lookup == LookupId::new(1)
-                    && *query == first_query
+            Decision::RequestTimedOut { query, request, peer }
+                if *query == QueryId::new(1)
+                    && *request == first_query
                     && *peer == near.id
         )));
         let second_query = timed_out
             .effects
             .iter()
             .find_map(|effect| match effect {
-                Effect::SendQuery { query, to, .. } if to.id == next.id => Some(*query),
+                Effect::SendRequest { request, to, .. } if to.id == next.id => Some(*request),
                 _ => None,
             })
-            .expect("lookup should try the next closest node after timeout");
+            .expect("query should try the next closest node after timeout");
 
         let completed = core.step(
             7,
-            Input::Observation(Observation::QueryResponse {
-                query: second_query,
+            Input::Observation(Observation::ResponseReceived {
+                request: second_query,
                 from: next.clone(),
                 contacts: vec![],
             }),
@@ -1479,7 +1482,7 @@ mod tests {
             .decisions
             .iter()
             .find_map(|decision| match decision {
-                Decision::LookupCompleted { closest, .. } => Some(closest.clone()),
+                Decision::QueryCompleted { closest, .. } => Some(closest.clone()),
                 _ => None,
             })
             .unwrap();
@@ -1489,7 +1492,7 @@ mod tests {
     }
 
     #[test]
-    fn repeated_query_timeouts_evict_a_stale_route() {
+    fn repeated_request_timeouts_evict_a_stale_route() {
         let source = identity(0x01);
         let peer = peer(0x02);
         let mut core = Core::with_config(source, 10, 5, 3, 1);
@@ -1514,7 +1517,7 @@ mod tests {
                 outcome
                     .decisions
                     .iter()
-                    .any(|decision| matches!(decision, Decision::QueryTimedOut { .. }))
+                    .any(|decision| matches!(decision, Decision::RequestTimedOut { .. }))
             );
             if start == 1 {
                 assert!(core.routing().get(peer.id).is_some());
@@ -1536,7 +1539,7 @@ mod tests {
         assert!(outcome.effects.is_empty());
         assert!(outcome.decisions.iter().any(|decision| matches!(
             decision,
-            Decision::LookupCompleted { closest, .. } if closest.len() == 1
+            Decision::QueryCompleted { closest, .. } if closest.len() == 1
         )));
     }
 
@@ -1555,7 +1558,7 @@ mod tests {
             .decisions
             .iter()
             .find_map(|decision| match decision {
-                Decision::LookupCompleted { closest, .. } => Some(closest.clone()),
+                Decision::QueryCompleted { closest, .. } => Some(closest.clone()),
                 _ => None,
             })
             .unwrap();

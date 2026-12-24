@@ -1,9 +1,9 @@
-//! Pure iterative-lookup policy shared by the protocol core and previews.
+//! Pure iterative-query policy shared by the protocol core and previews.
 //!
-//! A lookup tracks which nodes are known, which are eligible to be queried,
+//! A query tracks which nodes are known, which are eligible to be requested,
 //! which attempts are waiting for a transport session or a response, and the
 //! closest `K` reachable candidates seen so far. It performs no I/O and has no
-//! clock: callers allocate query identifiers and report dial outcomes,
+//! clock: callers allocate request identifiers and report dial outcomes,
 //! responses, and timeouts.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,26 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Distance, Target};
 
-/// A local identifier for a lookup owned by one core.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct LookupId(u64);
-
-impl LookupId {
-    pub const fn get(self) -> u64 {
-        self.0
-    }
-
-    pub(crate) const fn new(value: u64) -> Self {
-        Self(value)
-    }
-}
-
-/// A local identifier correlating an outbound query with its response.
-///
-/// This is a deterministic trace handle, not a security token. A response is
-/// accepted only on a confirmed session and only from the peer the query was
-/// sent to; guessing another query's identifier cannot cancel or satisfy it.
+/// A local identifier for a query owned by one core.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct QueryId(u64);
@@ -47,7 +28,26 @@ impl QueryId {
     }
 }
 
-/// One of the closest reachable nodes a lookup discovered.
+/// A local identifier correlating an outbound request with its response.
+///
+/// This is a deterministic trace handle, not a security token. A response is
+/// accepted only on a confirmed session and only from the peer the request was
+/// sent to; guessing another request's identifier cannot cancel or satisfy it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RequestId(u64);
+
+impl RequestId {
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+
+    pub(crate) const fn new(value: u64) -> Self {
+        Self(value)
+    }
+}
+
+/// One of the closest reachable nodes a query discovered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClosestNode {
     pub id: EndpointId,
@@ -55,32 +55,32 @@ pub struct ClosestNode {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum LookupQueryError {
+pub enum QueryRequestError {
     NotInFlight,
     PeerMismatch,
 }
 
-/// State of one iterative lookup.
+/// State of one iterative query.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Lookup {
+pub struct Query {
     source: EndpointId,
     target: Target,
     k: usize,
     alpha: usize,
     candidates: BTreeSet<EndpointId>,
-    queried: BTreeSet<EndpointId>,
+    requested: BTreeSet<EndpointId>,
     failed: BTreeSet<EndpointId>,
-    in_flight: BTreeMap<QueryId, EndpointId>,
+    in_flight: BTreeMap<RequestId, EndpointId>,
     dialing: BTreeSet<EndpointId>,
 }
 
-impl Lookup {
+impl Query {
     pub fn new(source: EndpointId, target: Target, k: usize, alpha: usize) -> Self {
         assert!(k > 0, "K must be positive");
         assert!(alpha > 0, "alpha must be positive");
         let mut candidates = BTreeSet::new();
         // The source is part of the ranked result when it belongs in the
-        // closest K, but it is never queried.
+        // closest K, but it is never requested.
         candidates.insert(source);
         Self {
             source,
@@ -88,7 +88,7 @@ impl Lookup {
             k,
             alpha,
             candidates,
-            queried: BTreeSet::new(),
+            requested: BTreeSet::new(),
             failed: BTreeSet::new(),
             in_flight: BTreeMap::new(),
             dialing: BTreeSet::new(),
@@ -115,15 +115,15 @@ impl Lookup {
         &self.candidates
     }
 
-    pub fn queried(&self) -> &BTreeSet<EndpointId> {
-        &self.queried
+    pub fn requested(&self) -> &BTreeSet<EndpointId> {
+        &self.requested
     }
 
     pub fn failed(&self) -> &BTreeSet<EndpointId> {
         &self.failed
     }
 
-    pub fn in_flight(&self) -> &BTreeMap<QueryId, EndpointId> {
+    pub fn in_flight(&self) -> &BTreeMap<RequestId, EndpointId> {
         &self.in_flight
     }
 
@@ -167,14 +167,14 @@ impl Lookup {
         sort_ranked(&mut ranked);
         ranked.into_iter().take(self.k).find_map(|(_, node)| {
             (node != self.source
-                && !self.queried.contains(&node)
+                && !self.requested.contains(&node)
                 && !self.dialing.contains(&node)
                 && !self.in_flight.values().any(|peer| *peer == node))
             .then_some(node)
         })
     }
 
-    /// Free query/dial slots in this lookup.
+    /// Free request/dial slots in this query.
     pub fn available_slots(&self) -> usize {
         self.alpha
             .saturating_sub(self.in_flight.len() + self.dialing.len())
@@ -183,7 +183,7 @@ impl Lookup {
     pub fn begin_dial(&mut self, node: EndpointId) {
         if self.candidates.contains(&node)
             && node != self.source
-            && !self.queried.contains(&node)
+            && !self.requested.contains(&node)
             && !self.failed.contains(&node)
         {
             self.dialing.insert(node);
@@ -200,52 +200,52 @@ impl Lookup {
         }
     }
 
-    /// Mark a known candidate unusable for this lookup.
+    /// Mark a known candidate unusable for this query.
     pub fn mark_failed(&mut self, node: EndpointId) {
-        if node == self.source || self.queried.contains(&node) {
+        if node == self.source || self.requested.contains(&node) {
             return;
         }
         self.dialing.remove(&node);
         self.failed.insert(node);
     }
 
-    pub fn start_query(&mut self, query: QueryId, node: EndpointId) {
+    pub fn start_request(&mut self, request: RequestId, node: EndpointId) {
         debug_assert!(node != self.source);
         debug_assert!(self.candidates.contains(&node));
-        debug_assert!(!self.queried.contains(&node));
+        debug_assert!(!self.requested.contains(&node));
         debug_assert!(!self.failed.contains(&node));
         self.dialing.remove(&node);
-        self.in_flight.insert(query, node);
+        self.in_flight.insert(request, node);
     }
 
-    pub fn in_flight_peer(&self, query: QueryId) -> Option<EndpointId> {
-        self.in_flight.get(&query).copied()
+    pub fn in_flight_peer(&self, request: RequestId) -> Option<EndpointId> {
+        self.in_flight.get(&request).copied()
     }
 
-    /// Complete an in-flight query and admit its returned contacts as hints.
-    pub fn complete_query(
+    /// Complete an in-flight request and admit its returned contacts as hints.
+    pub fn complete_request(
         &mut self,
-        query: QueryId,
+        request: RequestId,
         from: EndpointId,
         contacts: &[EndpointId],
-    ) -> Result<EndpointId, LookupQueryError> {
-        let Some(expected) = self.in_flight.get(&query).copied() else {
-            return Err(LookupQueryError::NotInFlight);
+    ) -> Result<EndpointId, QueryRequestError> {
+        let Some(expected) = self.in_flight.get(&request).copied() else {
+            return Err(QueryRequestError::NotInFlight);
         };
         if expected != from {
-            return Err(LookupQueryError::PeerMismatch);
+            return Err(QueryRequestError::PeerMismatch);
         }
-        self.in_flight.remove(&query);
-        self.queried.insert(expected);
+        self.in_flight.remove(&request);
+        self.requested.insert(expected);
         for contact in contacts {
             self.candidates.insert(*contact);
         }
         Ok(expected)
     }
 
-    /// Fail an in-flight query after its deadline and return the peer.
-    pub fn timeout_query(&mut self, query: QueryId) -> Option<EndpointId> {
-        let peer = self.in_flight.remove(&query)?;
+    /// Fail an in-flight request after its deadline and return the peer.
+    pub fn timeout_request(&mut self, request: RequestId) -> Option<EndpointId> {
+        let peer = self.in_flight.remove(&request)?;
         self.mark_failed(peer);
         Some(peer)
     }
@@ -272,28 +272,28 @@ mod tests {
         SecretKey::from_bytes(&[seed; 32]).public()
     }
 
-    fn lookup(source: EndpointId, target: EndpointId) -> Lookup {
-        Lookup::new(source, Target::from(target), 3, 2)
+    fn query(source: EndpointId, target: EndpointId) -> Query {
+        Query::new(source, Target::from(target), 3, 2)
     }
 
     #[test]
-    fn source_is_never_an_eligible_query() {
+    fn source_is_never_an_eligible_request() {
         let source = identity(1);
-        let lookup = lookup(source, identity(2));
-        assert_eq!(lookup.candidates(), &BTreeSet::from([source]));
-        assert_eq!(lookup.next_candidate(), None);
-        assert!(lookup.is_done());
-        assert_eq!(lookup.closest().len(), 1);
+        let query = query(source, identity(2));
+        assert_eq!(query.candidates(), &BTreeSet::from([source]));
+        assert_eq!(query.next_candidate(), None);
+        assert!(query.is_done());
+        assert_eq!(query.closest().len(), 1);
     }
 
     #[test]
     fn closest_k_includes_source_and_ranks_by_distance() {
         let nodes: Vec<_> = (1..=6).map(identity).collect();
-        let mut lookup = Lookup::new(nodes[0], Target::from(nodes[5]), 3, 2);
+        let mut query = Query::new(nodes[0], Target::from(nodes[5]), 3, 2);
         for node in &nodes[1..] {
-            lookup.add_candidate(*node);
+            query.add_candidate(*node);
         }
-        let closest = lookup.closest();
+        let closest = query.closest();
         assert_eq!(closest.len(), 3);
         assert_eq!(closest[0].id, nodes[5]);
         assert_eq!(closest[1].id, nodes[0]);
@@ -305,29 +305,29 @@ mod tests {
     }
 
     #[test]
-    fn query_completion_admits_contacts_and_rejects_mismatches() {
+    fn request_completion_admits_contacts_and_rejects_mismatches() {
         let source = identity(1);
         let provider = identity(2);
         let other = identity(3);
         let contact = identity(4);
-        let mut lookup = lookup(source, other);
-        lookup.add_candidate(provider);
-        lookup.start_query(QueryId::new(1), provider);
+        let mut query = query(source, other);
+        query.add_candidate(provider);
+        query.start_request(RequestId::new(1), provider);
 
         assert_eq!(
-            lookup.complete_query(QueryId::new(1), other, &[]),
-            Err(LookupQueryError::PeerMismatch)
+            query.complete_request(RequestId::new(1), other, &[]),
+            Err(QueryRequestError::PeerMismatch)
         );
-        assert_eq!(lookup.in_flight_peer(QueryId::new(1)), Some(provider));
+        assert_eq!(query.in_flight_peer(RequestId::new(1)), Some(provider));
         assert_eq!(
-            lookup.complete_query(QueryId::new(1), provider, &[contact]),
+            query.complete_request(RequestId::new(1), provider, &[contact]),
             Ok(provider)
         );
-        assert!(lookup.candidates().contains(&contact));
-        assert!(lookup.queried().contains(&provider));
+        assert!(query.candidates().contains(&contact));
+        assert!(query.requested().contains(&provider));
         assert_eq!(
-            lookup.complete_query(QueryId::new(1), provider, &[]),
-            Err(LookupQueryError::NotInFlight)
+            query.complete_request(RequestId::new(1), provider, &[]),
+            Err(QueryRequestError::NotInFlight)
         );
     }
 
@@ -337,61 +337,61 @@ mod tests {
         let target = identity(10);
         let near = identity(2);
         let next = identity(3);
-        let mut lookup = Lookup::new(source, Target::from(target), 2, 1);
-        lookup.add_candidate(near);
-        lookup.add_candidate(next);
-        assert_eq!(lookup.next_candidate(), Some(near));
+        let mut query = Query::new(source, Target::from(target), 2, 1);
+        query.add_candidate(near);
+        query.add_candidate(next);
+        assert_eq!(query.next_candidate(), Some(near));
 
-        lookup.begin_dial(near);
-        assert_eq!(lookup.available_slots(), 0);
-        lookup.dial_failed(near);
-        assert!(!lookup.closest().iter().any(|entry| entry.id == near));
-        assert_eq!(lookup.next_candidate(), Some(next));
+        query.begin_dial(near);
+        assert_eq!(query.available_slots(), 0);
+        query.dial_failed(near);
+        assert!(!query.closest().iter().any(|entry| entry.id == near));
+        assert_eq!(query.next_candidate(), Some(next));
     }
 
     #[test]
-    fn lookup_never_queries_beyond_the_closest_k_frontier() {
+    fn query_never_requests_beyond_the_closest_k_frontier() {
         let nodes: Vec<_> = (1..=12).map(identity).collect();
         let source = nodes[0];
         let target = Target::from(nodes[1]);
-        let mut lookup = Lookup::new(source, target, 2, 4);
+        let mut query = Query::new(source, target, 2, 4);
         for node in &nodes[1..] {
-            lookup.add_candidate(*node);
+            query.add_candidate(*node);
         }
 
-        let mut query = 0;
-        let mut queried = 0;
-        while let Some(node) = lookup.next_candidate() {
-            query += 1;
-            queried += 1;
-            lookup.start_query(QueryId::new(query), node);
+        let mut request = 0;
+        let mut requested = 0;
+        while let Some(node) = query.next_candidate() {
+            request += 1;
+            requested += 1;
+            query.start_request(RequestId::new(request), node);
             assert_eq!(
-                lookup.complete_query(QueryId::new(query), node, &[]),
+                query.complete_request(RequestId::new(request), node, &[]),
                 Ok(node)
             );
-            assert!(queried <= 2, "lookup exceeded its K frontier");
+            assert!(requested <= 2, "query exceeded its K frontier");
         }
-        assert!(queried <= 2);
+        assert!(requested <= 2);
         assert!(
-            lookup
+            query
                 .candidates()
                 .iter()
-                .any(|node| *node != source && !lookup.queried().contains(node)),
-            "test needs unqueried nodes outside the frontier"
+                .any(|node| *node != source && !query.requested().contains(node)),
+            "test needs unrequested nodes outside the frontier"
         );
-        assert!(lookup.is_done());
+        assert!(query.is_done());
     }
 
     #[test]
     fn timeout_fails_the_peer_and_frees_the_slot() {
         let source = identity(1);
         let peer = identity(2);
-        let mut lookup = Lookup::new(source, Target::from(identity(3)), 1, 1);
-        lookup.add_candidate(peer);
-        lookup.start_query(QueryId::new(1), peer);
-        assert_eq!(lookup.timeout_query(QueryId::new(1)), Some(peer));
-        assert!(lookup.failed().contains(&peer));
-        assert_eq!(lookup.available_slots(), 1);
-        assert!(lookup.is_done());
+        let mut query = Query::new(source, Target::from(identity(3)), 1, 1);
+        query.add_candidate(peer);
+        query.start_request(RequestId::new(1), peer);
+        assert_eq!(query.timeout_request(RequestId::new(1)), Some(peer));
+        assert!(query.failed().contains(&peer));
+        assert_eq!(query.available_slots(), 1);
+        assert!(query.is_done());
     }
 }

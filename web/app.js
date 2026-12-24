@@ -293,12 +293,12 @@ function applyQueryFocusClasses() {
     const nodesHtml = roundSteps
       .map((step) => nodeRefHtmlForLabel(actorLabel(step.actor)))
       .join(" ");
-    detail.innerHTML = `<strong>Round ${focusRound}</strong> queried ${nodesHtml} · showing two nearest-contact levels below`;
+    detail.innerHTML = `<strong>Round ${focusRound}</strong> requested ${nodesHtml} · showing two nearest-contact levels below`;
     return;
   }
   if (!nodeMode) {
     detail.textContent =
-      "Hover a round to highlight its alpha batch, or a query node to show its discovery parent and returned contacts.";
+      "Hover a round to highlight its alpha batch of requests, or a requested node to show its discovery parent and returned contacts.";
     return;
   }
   const label = actorLabel(focusActor);
@@ -710,16 +710,16 @@ function messageForRecord(record) {
   let from = null;
   let kind = null;
   let description = "";
-  if (observation.QueryReceived) {
-    const message = observation.QueryReceived;
+  if (observation.RequestReceived) {
+    const message = observation.RequestReceived;
     from = actorIdFromEndpoint(message.from);
-    kind = "query";
-    description = `query #${message.query}`;
-  } else if (observation.QueryResponse) {
-    const message = observation.QueryResponse;
+    kind = "request";
+    description = `request #${message.request}`;
+  } else if (observation.ResponseReceived) {
+    const message = observation.ResponseReceived;
     from = actorIdFromEndpoint(message.from);
     kind = "response";
-    description = `response #${message.query}`;
+    description = `response #${message.request}`;
   } else if (observation.InboundSessionConfirmed) {
     const message = observation.InboundSessionConfirmed;
     from = actorIdFromEndpoint(message.peer);
@@ -768,7 +768,7 @@ function renderGraph() {
     );
   }
 
-  const candidates = selectedNode?.lookup?.candidates ?? [];
+  const candidates = selectedNode?.query?.candidates ?? [];
   for (const label of new Set(candidates)) {
     const candidateActor = state.labelToActor.get(label);
     if (
@@ -782,7 +782,7 @@ function renderGraph() {
     const from = positions.get(selected);
     const to = positions.get(candidateActor);
     lines.push(
-      `<path class="connection candidate" d="${inwardPath(from, to, { bend: 0.22 })}"><title>Lookup candidate ${escapeHtml(label)}</title></path>`,
+      `<path class="connection candidate" d="${inwardPath(from, to, { bend: 0.22 })}"><title>Query candidate ${escapeHtml(label)}</title></path>`,
     );
   }
 
@@ -981,7 +981,7 @@ function queryPreviewHtml(actor) {
   if (state.queryTarget == null) {
     return `
       <div class="section-title">Query preview</div>
-      <div class="empty">Click the outer target ring to place a query target. The preview runs an iterative lookup from ${nodeRefHtmlForLabel(actor.label)}'s current routing view toward that target.</div>`;
+      <div class="empty">Click the outer target ring to place a query target. The preview runs an iterative query from ${nodeRefHtmlForLabel(actor.label)}'s current routing view toward that target.</div>`;
   }
   const preview = state.queryPreview;
   if (!preview) {
@@ -989,7 +989,7 @@ function queryPreviewHtml(actor) {
       ? `Rust preview failed: ${escapeHtml(state.previewError)}`
       : state.playing
         ? "Preview paused during playback."
-        : "Computing lookup in Rust…";
+        : "Computing query in Rust…";
     return `
       <div class="section-title">Query preview</div>
       <div class="empty">${message}</div>`;
@@ -1042,7 +1042,7 @@ function queryPreviewHtml(actor) {
         .join("");
       return `
         <div class="query-round" data-query-round="${round}">
-          <div class="query-round-label">Round ${round} · ${steps.length} queried</div>
+          <div class="query-round-label">Round ${round} · ${steps.length} request${steps.length === 1 ? "" : "s"}</div>
           <div class="query-path-list">${items}</div>
         </div>`;
     })
@@ -1058,23 +1058,23 @@ function queryPreviewHtml(actor) {
           <button type="button" class="query-clear" data-clear-target>Clear target</button>
         </div>
       </div>
-      <div class="lookup-meta">
+      <div class="query-meta">
         <span>${preview.final.length} closest</span>
         <span>K = ${preview.bucketSize}</span>
         <span>α = ${preview.alpha}</span>
         <span>${preview.rounds} round${preview.rounds === 1 ? "" : "s"}</span>
-        <span>${preview.path.length} queried</span>
+        <span>${preview.path.length} requested</span>
       </div>
       <div class="query-subhead" title="Ring position is numeric ID order; closest means smallest ring distance to the target.">Closest from ${nodeRefHtmlForLabel(actor.label)}’s view · by ring distance</div>
-      ${finalChips ? `<div class="chips">${finalChips}</div>` : '<div class="empty">No known peers to start a lookup from this node at this frame.</div>'}
+      ${finalChips ? `<div class="chips">${finalChips}</div>` : '<div class="empty">No known peers to start a query from this node at this frame.</div>'}
       ${seenChips ? `<details class="query-seen"><summary>Seen outside final K · ${seenCount}</summary><div class="chips">${seenChips}</div></details>` : ""}
       <div class="query-subhead">Iterative path by query round</div>
       <details class="query-help">
-        <summary>How lookup rounds work</summary>
-        <div class="query-note">Each round queries the α closest unqueried candidates from the whole shortlist. Rounds are query order, not distance layers: a Round 1 node can be closer than a Round 3 node if it was already known and queried early. Contacts returned earlier can be queried later.</div>
+        <summary>How query rounds work</summary>
+        <div class="query-note">Each round sends requests to the α closest candidates that have not been requested from the whole shortlist. Rounds are request order, not distance layers: a Round 1 node can be closer than a Round 3 node if it was already known and requested early. Contacts returned by earlier requests can be requested later.</div>
       </details>
-      ${pathRounds || '<div class="empty">No nodes queried.</div>'}
-      <div class="query-discovery" data-query-discovery>Hover a round to highlight its alpha batch, or a query node to show its discovery parent and returned contacts.</div>
+      ${pathRounds || '<div class="empty">No nodes requested.</div>'}
+      <div class="query-discovery" data-query-discovery>Hover a round to highlight its alpha batch of requests, or a requested node to show its discovery parent and returned contacts.</div>
     </div>`;
 }
 
@@ -1088,11 +1088,11 @@ function renderInspector() {
 
   const routes = routesOf(node);
   const bucketSize = state.sim.config.k;
-  const lookupChips = (node.lookup?.candidates ?? [])
+  const activeQueryChips = (node.query?.candidates ?? [])
     .map((label) => {
-      const isQueried = node.lookup.queried.includes(label);
-      const isFailed = node.lookup.failed.includes(label);
-      const className = isFailed ? " failed" : isQueried ? " queried" : "";
+      const isRequested = node.query.requested.includes(label);
+      const isFailed = node.query.failed.includes(label);
+      const className = isFailed ? " failed" : isRequested ? " requested" : "";
       return `<span class="chip${className}" data-node-ref="${escapeHtml(label)}">${escapeHtml(label)}</span>`;
     })
     .join("");
@@ -1120,19 +1120,19 @@ function renderInspector() {
     })
     .join("");
 
-  const lookup = node.lookup
+  const activeQuery = node.query
     ? `
-      <div class="section-title">Bootstrap lookup</div>
-      <div class="lookup-box">
-        <div class="lookup-meta">
-          <span>target <code title="${escapeHtml(node.lookup.target)}">${escapeHtml(shortHex(node.lookup.target, 10))}</code></span>
-          <span>${node.lookup.queried.length} queried</span>
-          <span>${node.lookup.in_flight} in flight</span>
-          ${node.lookup.failed.length ? `<span>${node.lookup.failed.length} failed</span>` : ""}
+      <div class="section-title">Active query</div>
+      <div class="active-query-box">
+        <div class="query-meta">
+          <span>target <code title="${escapeHtml(node.query.target)}">${escapeHtml(shortHex(node.query.target, 10))}</code></span>
+          <span>${node.query.requested.length} requested</span>
+          <span>${node.query.in_flight} in flight</span>
+          ${node.query.failed.length ? `<span>${node.query.failed.length} failed</span>` : ""}
         </div>
-        <div class="chips">${lookupChips || '<span class="hint">No candidates yet</span>'}</div>
+        <div class="chips">${activeQueryChips || '<span class="hint">No candidates yet</span>'}</div>
       </div>`
-    : `<div class="section-title">Bootstrap lookup</div><div class="empty">No active lookup for this node.</div>`;
+    : `<div class="section-title">Active query</div><div class="empty">No active query for this node.</div>`;
 
   state.hoveredBucket = null;
   ui.inspector.innerHTML = `
@@ -1147,7 +1147,7 @@ function renderInspector() {
       <div class="metric"><span>Sessions</span><strong>${node.sessions}</strong></div>
       <div class="metric"><span>Active dials</span><strong>${node.dials}</strong></div>
     </div>
-    ${lookup}
+    ${activeQuery}
     ${queryPreviewHtml(actor)}
     <div class="section-title">Routing buckets · width ${bucketSize}</div>
     <div class="bucket-list">
@@ -1423,7 +1423,7 @@ async function runSimulation(event) {
     const delivery = `${cfg.latency}${cfg.jitter ? `+${cfg.jitter} jitter` : ""}${cfg.reply_delay ? `+${cfg.reply_delay} reply` : ""}${cfg.loss_per_mille ? ` · loss ${cfg.loss_per_mille / 10}%` : ""}${cfg.duplicate_per_mille ? ` · dup ${cfg.duplicate_per_mille / 10}%` : ""}`;
     const metrics = payload.metrics;
     const convergence =
-      metrics?.find_node_lookups > 0
+      metrics?.find_node_queries > 0
         ? ` · recall ${(metrics.mean_recall * 100).toFixed(1)}% · top ${(metrics.top_correct_fraction * 100).toFixed(1)}%${metrics.sweep_runs > 1 ? ` over ${metrics.sweep_runs} seeds (worst ${(metrics.worst_run_recall * 100).toFixed(1)}%)` : ""}`
         : "";
     setStatus(

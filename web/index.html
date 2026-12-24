@@ -18,13 +18,13 @@
       </div>
 
       <form id="controls" class="controls">
-        <label title="Scenario shape: bootstrap, joining a warm DHT, majority churn and rejoin, or arbitrary-target lookups">
+        <label title="Scenario shape: bootstrap, joining a warm DHT, majority churn and rejoin, or arbitrary-target queries">
           <span>Scenario</span>
           <select id="scenario">
             <option value="bootstrap">Bootstrap</option>
             <option value="warm-join">Warm join</option>
             <option value="churn-rejoin">Churn &amp; rejoin</option>
-            <option value="lookup-sweep">Lookup sweep</option>
+            <option value="query-sweep">Query sweep</option>
           </select>
         </label>
         <label>
@@ -35,7 +35,7 @@
           <span>K / bucket</span>
           <input id="k" type="number" min="1" max="64" step="1" value="8">
         </label>
-        <label title="How many closest unqueried nodes the lookup queries in parallel per round">
+        <label title="How many requests a query may have in flight at once (α closest candidates per round)">
           <span>Alpha <span class="keep-case">α</span></span>
           <input id="alpha" type="number" min="1" max="64" step="1" value="3">
         </label>
@@ -107,12 +107,12 @@
         <div class="panel-heading">
           <div>
             <h2>Routing graph</h2>
-            <p class="hint">Nodes sit on the 256-bit ID ring. Select a node, then click the outer target ring to preview a lookup.</p>
+            <p class="hint">Nodes sit on the 256-bit ID ring. Select a node, then click the outer target ring to preview a query.</p>
           </div>
           <div class="legend" aria-label="Legend">
             <span><i class="legend-line route"></i>routed peer</span>
-            <span><i class="legend-line candidate"></i>lookup candidate</span>
-            <span><i class="legend-line query"></i>lookup route</span>
+            <span><i class="legend-line candidate"></i>query candidate</span>
+            <span><i class="legend-line query"></i>query path</span>
             <span><i class="legend-line message"></i>current-step message</span>
             <span><i class="legend-ring final"></i>closest result</span>
             <span><i class="legend-diamond target"></i>query target</span>

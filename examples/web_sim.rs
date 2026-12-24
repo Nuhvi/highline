@@ -20,9 +20,9 @@ use std::thread;
 use std::time::Duration;
 
 use highline::core::{CoreSnapshot, DEFAULT_ALPHA};
-use highline::preview::{closest_neighbors_for, lookup_preview};
+use highline::preview::{closest_neighbors_for, query_preview};
 use highline::scenario::{
-    self, Scenario, ScenarioConfig, ScenarioKind, measure_find_node_lookups, sweep_convergence,
+    self, Scenario, ScenarioConfig, ScenarioKind, measure_find_node_queries, sweep_convergence,
 };
 use highline::sim::{ActorId, TraceRecord};
 use highline::{EndpointId, Target};
@@ -54,7 +54,7 @@ struct SimulationResponse {
 
 #[derive(Serialize)]
 struct SimMetrics {
-    find_node_lookups: usize,
+    find_node_queries: usize,
     mean_recall: f64,
     worst_run_recall: f64,
     top_correct_fraction: f64,
@@ -105,7 +105,7 @@ struct WebNode {
     actor: u64,
     revision: u64,
     buckets: Vec<WebBucket>,
-    lookup: Option<WebLookup>,
+    query: Option<WebQuery>,
     sessions: usize,
     dials: usize,
 }
@@ -123,10 +123,10 @@ struct WebRoute {
 }
 
 #[derive(Serialize)]
-struct WebLookup {
+struct WebQuery {
     target: String,
     candidates: Vec<String>,
-    queried: Vec<String>,
+    requested: Vec<String>,
     failed: Vec<String>,
     in_flight: usize,
 }
@@ -457,7 +457,7 @@ fn simulation_from_query(
     config.loss_per_mille = loss_per_mille;
     config.duplicate_per_mille = duplicate_per_mille;
     config.sweep_runs = sweep_runs;
-    config.query_timeout = 100;
+    config.request_timeout = 100;
     config.k = k;
     config.alpha = alpha;
     let (mut response, stored) = run_simulation(config).map_err(|error| error.to_string())?;
@@ -578,46 +578,46 @@ fn run_simulation(
         })
         .collect();
 
-    let current_summary = measure_find_node_lookups(&run.world, &actor_identity, scenario.config.k);
+    let current_summary = measure_find_node_queries(&run.world, &actor_identity, scenario.config.k);
     let sweep_supported = matches!(
         scenario.kind,
-        ScenarioKind::LookupSweep | ScenarioKind::ChurnRejoin
+        ScenarioKind::QuerySweep | ScenarioKind::ChurnRejoin
     );
     let metrics = if sweep_supported && scenario.config.sweep_runs > 1 {
         let extra_seeds: Vec<u64> = (1..scenario.config.sweep_runs)
             .map(|offset| scenario.config.schedule_seed.wrapping_add(offset as u64))
             .collect();
         let report = sweep_convergence(&scenario.config, &extra_seeds)?;
-        let current_lookups = current_summary.lookups.len();
-        let current_mean = if current_lookups == 0 {
+        let current_queries = current_summary.queries.len();
+        let current_mean = if current_queries == 0 {
             0.0
         } else {
             current_summary.mean_recall
         };
-        let current_top = if current_lookups == 0 {
+        let current_top = if current_queries == 0 {
             0.0
         } else {
             current_summary.top_correct_fraction
         };
-        let total_lookups = current_lookups + report.lookups;
-        let mean_recall = if total_lookups == 0 {
+        let total_queries = current_queries + report.queries;
+        let mean_recall = if total_queries == 0 {
             0.0
         } else {
-            (current_mean * current_lookups as f64 + report.mean_recall * report.lookups as f64)
-                / total_lookups as f64
+            (current_mean * current_queries as f64 + report.mean_recall * report.queries as f64)
+                / total_queries as f64
         };
-        let top_correct_fraction = if total_lookups == 0 {
+        let top_correct_fraction = if total_queries == 0 {
             0.0
         } else {
-            (current_top * current_lookups as f64
-                + report.top_correct_fraction * report.lookups as f64)
-                / total_lookups as f64
+            (current_top * current_queries as f64
+                + report.top_correct_fraction * report.queries as f64)
+                / total_queries as f64
         };
         let sweep_seeds: Vec<u64> = std::iter::once(scenario.config.schedule_seed)
             .chain(extra_seeds)
             .collect();
         SimMetrics {
-            find_node_lookups: total_lookups,
+            find_node_queries: total_queries,
             mean_recall,
             worst_run_recall: current_mean.min(report.worst_run_recall),
             top_correct_fraction,
@@ -628,7 +628,7 @@ fn run_simulation(
         }
     } else {
         SimMetrics {
-            find_node_lookups: current_summary.lookups.len(),
+            find_node_queries: current_summary.queries.len(),
             mean_recall: current_summary.mean_recall,
             worst_run_recall: current_summary.mean_recall,
             top_correct_fraction: current_summary.top_correct_fraction,
@@ -740,7 +740,7 @@ fn preview_from_query(query: &str, store: &Mutex<RunStore>) -> Result<PreviewRes
         )
     };
 
-    let preview = lookup_preview(source_identity, target, &routes, k, alpha);
+    let preview = query_preview(source_identity, target, &routes, k, alpha);
     let actor_id = |identity: EndpointId| -> Result<u64, String> {
         by_identity
             .get(&identity)
@@ -886,31 +886,31 @@ fn convert_node(
         })
         .collect();
 
-    let lookup = snapshot.lookups.first().map(|lookup| WebLookup {
-        target: lookup.target.to_string(),
-        candidates: lookup
+    let query = snapshot.queries.first().map(|query| WebQuery {
+        target: query.target.to_string(),
+        candidates: query
             .candidates
             .iter()
             .map(|id| label_for(*id, labels))
             .collect(),
-        queried: lookup
-            .queried
+        requested: query
+            .requested
             .iter()
             .map(|id| label_for(*id, labels))
             .collect(),
-        failed: lookup
+        failed: query
             .failed
             .iter()
             .map(|id| label_for(*id, labels))
             .collect(),
-        in_flight: lookup.in_flight.len(),
+        in_flight: query.in_flight.len(),
     });
 
     WebNode {
         actor: actor.get(),
         revision: snapshot.revision,
         buckets,
-        lookup,
+        query,
         sessions: snapshot.sessions.len(),
         dials: snapshot.dials.len(),
     }

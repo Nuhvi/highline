@@ -204,27 +204,27 @@ fn check_core(actor: ActorId, core: &CoreSnapshot, violations: &mut Vec<Invarian
 
     if core.alpha == 0 {
         violations.push(InvariantViolation::new(
-            "lookup-alpha",
+            "query-alpha",
             Some(actor),
             None,
             "alpha must be positive",
         ));
     }
 
-    let mut lookup_ids = std::collections::BTreeSet::new();
-    for lookup in &core.lookups {
-        if !lookup_ids.insert(lookup.lookup) {
+    let mut query_ids = std::collections::BTreeSet::new();
+    for query in &core.queries {
+        if !query_ids.insert(query.query) {
             violations.push(InvariantViolation::new(
-                "lookup-id-unique",
+                "query-id-unique",
                 Some(actor),
                 None,
-                format!("duplicate lookup id {}", lookup.lookup.get()),
+                format!("duplicate query id {}", query.query.get()),
             ));
         }
-        let candidates: std::collections::BTreeSet<_> = lookup.candidates.iter().copied().collect();
-        if candidates.len() != lookup.candidates.len() {
+        let candidates: std::collections::BTreeSet<_> = query.candidates.iter().copied().collect();
+        if candidates.len() != query.candidates.len() {
             violations.push(InvariantViolation::new(
-                "lookup-candidates-unique",
+                "query-candidates-unique",
                 Some(actor),
                 None,
                 "candidate list contains duplicates",
@@ -232,111 +232,111 @@ fn check_core(actor: ActorId, core: &CoreSnapshot, violations: &mut Vec<Invarian
         }
         if !candidates.contains(&core.identity) {
             violations.push(InvariantViolation::new(
-                "lookup-includes-source",
+                "query-includes-source",
                 Some(actor),
                 None,
-                "lookup does not rank its own source",
+                "query does not rank its own source",
             ));
         }
-        let queried: std::collections::BTreeSet<_> = lookup.queried.iter().copied().collect();
-        let failed: std::collections::BTreeSet<_> = lookup.failed.iter().copied().collect();
-        let dialing: std::collections::BTreeSet<_> = lookup.dialing.iter().copied().collect();
-        if queried.contains(&core.identity) {
+        let requested: std::collections::BTreeSet<_> = query.requested.iter().copied().collect();
+        let failed: std::collections::BTreeSet<_> = query.failed.iter().copied().collect();
+        let dialing: std::collections::BTreeSet<_> = query.dialing.iter().copied().collect();
+        if requested.contains(&core.identity) {
             violations.push(InvariantViolation::new(
-                "lookup-never-queries-source",
+                "query-never-requests-source",
                 Some(actor),
                 None,
-                "lookup source appears in queried set",
+                "query source appears in requested set",
             ));
         }
-        if queried.iter().any(|id| failed.contains(id)) {
+        if requested.iter().any(|id| failed.contains(id)) {
             violations.push(InvariantViolation::new(
-                "lookup-states-disjoint",
+                "query-states-disjoint",
                 Some(actor),
                 None,
-                "a node is both queried and failed",
+                "a node is both requested and failed",
             ));
         }
         if dialing
             .iter()
-            .any(|id| queried.contains(id) || failed.contains(id))
+            .any(|id| requested.contains(id) || failed.contains(id))
         {
             violations.push(InvariantViolation::new(
-                "lookup-states-disjoint",
+                "query-states-disjoint",
                 Some(actor),
                 None,
-                "a dialing node is also queried or failed",
+                "a dialing node is also requested or failed",
             ));
         }
         if dialing.contains(&core.identity) {
             violations.push(InvariantViolation::new(
-                "lookup-never-dials-source",
+                "query-never-dials-source",
                 Some(actor),
                 None,
-                "lookup source is being dialed",
+                "query source is being dialed",
             ));
         }
-        if !queried.is_subset(&candidates)
+        if !requested.is_subset(&candidates)
             || !failed.is_subset(&candidates)
             || !dialing.is_subset(&candidates)
         {
             violations.push(InvariantViolation::new(
-                "lookup-membership",
+                "query-membership",
                 Some(actor),
                 None,
-                "lookup state contains a node that is not a candidate",
+                "query state contains a node that is not a candidate",
             ));
         }
-        for query in &lookup.in_flight {
-            if query.get() == 0 {
+        for request in &query.in_flight {
+            if request.get() == 0 {
                 violations.push(InvariantViolation::new(
-                    "query-id-nonzero",
+                    "request-id-nonzero",
                     Some(actor),
                     None,
-                    "query id zero is not allocated",
+                    "request id zero is not allocated",
                 ));
             }
         }
         let in_flight_peers: std::collections::BTreeSet<_> =
-            lookup.in_flight_peers.iter().copied().collect();
-        if in_flight_peers.len() != lookup.in_flight_peers.len() {
+            query.in_flight_peers.iter().copied().collect();
+        if in_flight_peers.len() != query.in_flight_peers.len() {
             violations.push(InvariantViolation::new(
-                "lookup-in-flight-unique",
+                "query-in-flight-unique",
                 Some(actor),
                 None,
-                "the same peer has more than one in-flight query in a lookup",
+                "the same peer has more than one in-flight request in a query",
             ));
         }
         if !in_flight_peers.is_subset(&candidates)
             || in_flight_peers.contains(&core.identity)
             || in_flight_peers
                 .iter()
-                .any(|id| queried.contains(id) || failed.contains(id) || dialing.contains(id))
+                .any(|id| requested.contains(id) || failed.contains(id) || dialing.contains(id))
         {
             violations.push(InvariantViolation::new(
-                "lookup-in-flight-state",
+                "query-in-flight-state",
                 Some(actor),
                 None,
-                "in-flight query peer is not an eligible candidate",
+                "in-flight request peer is not an eligible candidate",
             ));
         }
         if failed.contains(&core.identity) {
             violations.push(InvariantViolation::new(
-                "lookup-failed-source",
+                "query-failed-source",
                 Some(actor),
                 None,
-                "lookup source appears in failed set",
+                "query source appears in failed set",
             ));
         }
-        if lookup.in_flight.len() + lookup.dialing.len() > core.alpha {
+        if query.in_flight.len() + query.dialing.len() > core.alpha {
             violations.push(InvariantViolation::new(
-                "lookup-alpha",
+                "query-alpha",
                 Some(actor),
                 None,
                 format!(
-                    "{} queries and {} dials exceed alpha {}",
-                    lookup.in_flight.len(),
-                    lookup.dialing.len(),
+                    "{} requests and {} dials exceed alpha {}",
+                    query.in_flight.len(),
+                    query.dialing.len(),
                     core.alpha
                 ),
             ));
@@ -372,15 +372,21 @@ fn check_record_effects_and_offline(
     if let Ok(core) = world.core(record.actor) {
         for effect in &record.effects {
             match effect {
-                Effect::SendQuery { to, .. } | Effect::SendQueryResponse { to, .. } => {
-                    if to.id == core.identity() {
-                        violations.push(InvariantViolation::new(
-                            "effect-no-self-query",
-                            Some(record.actor),
-                            Some(record.id),
-                            "query effect addresses the local node",
-                        ));
-                    }
+                Effect::SendRequest { to, .. } if to.id == core.identity() => {
+                    violations.push(InvariantViolation::new(
+                        "effect-no-self-request",
+                        Some(record.actor),
+                        Some(record.id),
+                        "request effect addresses the local node",
+                    ));
+                }
+                Effect::SendResponse { to, .. } if to.id == core.identity() => {
+                    violations.push(InvariantViolation::new(
+                        "effect-no-self-response",
+                        Some(record.actor),
+                        Some(record.id),
+                        "response effect addresses the local node",
+                    ));
                 }
                 Effect::Dial { peer, .. } if peer.id == core.identity() => {
                     violations.push(InvariantViolation::new(

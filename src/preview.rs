@@ -1,21 +1,21 @@
-//! Pure lookup preview over a snapshot of routing tables.
+//! Pure query preview over a snapshot of routing tables.
 //!
 //! This is a deterministic, I/O-free calculation used to explain an iterative
-//! lookup from one node's point of view. It explores reachable contacts in
-//! rounds of `alpha` and returns the closest `k` nodes together with the query
-//! path and each query's newly discovered contacts.
+//! query from one node's point of view. It explores reachable contacts in
+//! rounds of `alpha` and returns the closest `k` nodes together with the request
+//! path and each request's newly discovered contacts.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use iroh_base::EndpointId;
 use serde::{Deserialize, Serialize};
 
-use crate::lookup::{Lookup, QueryId};
+use crate::query::{Query, RequestId};
 use crate::{Distance, Target};
 
-/// One queried node and the contacts first discovered through its response.
+/// One requested node and the contacts first discovered through its response.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LookupStep {
+pub struct QueryStep {
     pub node: EndpointId,
     pub distance: Distance,
     pub discovered_by: Option<EndpointId>,
@@ -25,41 +25,41 @@ pub struct LookupStep {
 
 /// One of the final closest nodes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LookupResult {
+pub struct QueryResult {
     pub node: EndpointId,
     pub distance: Distance,
-    /// Node whose query first returned this contact, or `None` if it was
+    /// Node whose request first returned this contact, or `None` if it was
     /// already present in the source's local routing table.
     pub discovered_by: Option<EndpointId>,
 }
 
-/// Deterministic result of a preview lookup.
+/// Deterministic result of a preview query.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LookupPreview {
+pub struct QueryPreview {
     pub target: Target,
     pub k: usize,
     pub alpha: usize,
     pub rounds: usize,
     /// The closest K nodes.
-    pub final_nodes: Vec<LookupResult>,
+    pub final_nodes: Vec<QueryResult>,
     /// Every reachable node seen during the search, ranked by ring distance.
-    pub seen: Vec<LookupResult>,
-    pub path: Vec<LookupStep>,
+    pub seen: Vec<QueryResult>,
+    pub path: Vec<QueryStep>,
 }
 
-/// Run an iterative lookup preview over immutable routing-table snapshots.
+/// Run an iterative query preview over immutable routing-table snapshots.
 ///
-/// `routes` maps each node ID to the IDs in its routing table. The lookup
+/// `routes` maps each node ID to the IDs in its routing table. The query
 /// explores the reachable contact graph in best-first rounds of at most
 /// `alpha`, then returns the closest `k` reachable nodes and the shortest
-/// prefix of rounds needed to query them.
-pub fn lookup_preview(
+/// prefix of rounds needed to request them.
+pub fn query_preview(
     source: EndpointId,
     target: Target,
     routes: &BTreeMap<EndpointId, Vec<EndpointId>>,
     k: usize,
     alpha: usize,
-) -> LookupPreview {
+) -> QueryPreview {
     assert!(k > 0, "K must be positive");
     assert!(alpha > 0, "alpha must be positive");
 
@@ -75,7 +75,7 @@ pub fn lookup_preview(
         ranked
     };
 
-    let mut state = Lookup::new(source, target, k, alpha);
+    let mut state = Query::new(source, target, k, alpha);
     let mut known: BTreeMap<EndpointId, Option<EndpointId>> = BTreeMap::new();
     known.insert(source, None);
     for node in routes.get(&source).into_iter().flatten().copied() {
@@ -85,10 +85,10 @@ pub fn lookup_preview(
         }
     }
 
-    let mut steps: Vec<LookupStep> = Vec::new();
+    let mut steps: Vec<QueryStep> = Vec::new();
     let mut step_index: BTreeMap<EndpointId, usize> = BTreeMap::new();
     let mut round = 0;
-    let mut next_query = 0;
+    let mut next_request = 0;
 
     while !state.is_done() {
         let mut batch = Vec::new();
@@ -96,10 +96,10 @@ pub fn lookup_preview(
             let Some(node) = state.next_candidate() else {
                 break;
             };
-            next_query += 1;
-            let query = QueryId::new(next_query);
-            state.start_query(query, node);
-            batch.push((query, node));
+            next_request += 1;
+            let request = RequestId::new(next_request);
+            state.start_request(request, node);
+            batch.push((request, node));
         }
         if batch.is_empty() {
             break;
@@ -108,7 +108,7 @@ pub fn lookup_preview(
 
         let start = steps.len();
         for (index, (_, node)) in batch.iter().copied().enumerate() {
-            let step = LookupStep {
+            let step = QueryStep {
                 node,
                 distance: distance(node),
                 discovered_by: known.get(&node).copied().flatten(),
@@ -119,7 +119,7 @@ pub fn lookup_preview(
             step_index.insert(node, start + index);
         }
 
-        for (query, node) in batch {
+        for (request, node) in batch {
             let mut contacts: Vec<(Distance, EndpointId)> = routes
                 .get(&node)
                 .into_iter()
@@ -138,8 +138,8 @@ pub fn lookup_preview(
                 .map(|(_, contact)| contact)
                 .collect();
             state
-                .complete_query(query, node, &contacts)
-                .expect("preview query is in flight");
+                .complete_request(request, node, &contacts)
+                .expect("preview request is in flight");
             let step = step_index[&node];
             for contact in contacts {
                 if let std::collections::btree_map::Entry::Vacant(entry) = known.entry(contact) {
@@ -150,18 +150,18 @@ pub fn lookup_preview(
         }
     }
 
-    let final_nodes: Vec<LookupResult> = state
+    let final_nodes: Vec<QueryResult> = state
         .closest()
         .into_iter()
-        .map(|entry| LookupResult {
+        .map(|entry| QueryResult {
             node: entry.id,
             distance: entry.distance,
             discovered_by: known.get(&entry.id).copied().flatten(),
         })
         .collect();
-    let seen: Vec<LookupResult> = rank(known.keys().copied().collect())
+    let seen: Vec<QueryResult> = rank(known.keys().copied().collect())
         .into_iter()
-        .map(|(distance, node)| LookupResult {
+        .map(|(distance, node)| QueryResult {
             node,
             distance,
             discovered_by: known.get(&node).copied().flatten(),
@@ -175,12 +175,12 @@ pub fn lookup_preview(
         .map(|step| step.round)
         .max()
         .unwrap_or(0);
-    let path: Vec<LookupStep> = steps
+    let path: Vec<QueryStep> = steps
         .into_iter()
         .filter(|step| step.round <= last_round)
         .collect();
 
-    LookupPreview {
+    QueryPreview {
         target,
         k,
         alpha,
@@ -256,7 +256,7 @@ mod tests {
         let source = identity(1);
         let target = Target::from(identity(2));
         let routes = BTreeMap::new();
-        let preview = lookup_preview(source, target, &routes, 3, 2);
+        let preview = query_preview(source, target, &routes, 3, 2);
 
         assert_eq!(preview.rounds, 0);
         assert_eq!(preview.final_nodes.len(), 1);
@@ -277,7 +277,7 @@ mod tests {
         let mut routes = BTreeMap::new();
         routes.insert(source, nodes[1..].to_vec());
         let target = Target::from(source);
-        let preview = lookup_preview(source, target, &routes, 4, 2);
+        let preview = query_preview(source, target, &routes, 4, 2);
 
         assert_eq!(preview.final_nodes[0].node, source);
         assert_eq!(preview.final_nodes[0].distance.leading_zeros(), 256);
@@ -300,7 +300,7 @@ mod tests {
             routes.insert(*node, contacts);
         }
         let target = Target::from(nodes[7]);
-        let preview = lookup_preview(source, target, &routes, 3, 2);
+        let preview = query_preview(source, target, &routes, 3, 2);
 
         let mut expected: Vec<(Distance, EndpointId)> = nodes
             .iter()

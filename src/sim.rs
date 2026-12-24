@@ -19,8 +19,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::Tick;
 use crate::core::{
-    self, Command, Core, CoreSnapshot, DEFAULT_ALPHA, DEFAULT_QUERY_TIMEOUT, DialId, Effect, Input,
-    Observation, TimerId,
+    self, Command, Core, CoreSnapshot, DEFAULT_ALPHA, DEFAULT_REQUEST_TIMEOUT, DialId, Effect,
+    Input, Observation, TimerId,
 };
 use crate::invariants::{self, InvariantViolation};
 use crate::routing::BUCKET_SIZE;
@@ -72,7 +72,7 @@ pub struct WorldConfig {
     pub seed: u64,
     pub k: usize,
     pub alpha: usize,
-    pub query_timeout: Tick,
+    pub request_timeout: Tick,
     pub order: EventOrder,
     /// Deterministic probability that a logical delivery is dropped, in
     /// parts per thousand.
@@ -91,7 +91,7 @@ impl WorldConfig {
             seed: 0,
             k: BUCKET_SIZE,
             alpha: DEFAULT_ALPHA,
-            query_timeout: DEFAULT_QUERY_TIMEOUT,
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
             order: EventOrder::Fifo,
             loss_per_mille: 0,
             duplicate_per_mille: 0,
@@ -281,11 +281,12 @@ impl World {
         Self::with_params(latency, k, DEFAULT_ALPHA)
     }
 
-    /// Create an empty world with one simulation-wide K and lookup alpha.
+    /// Create an empty world with one simulation-wide K and alpha.
     ///
     /// Both values are applied uniformly to every core. K controls bucket
-    /// capacity and the final closest set; alpha controls how many lookups may
-    /// be active at once. Nodes do not configure them independently.
+    /// capacity and the final closest set; alpha controls how many requests
+    /// each query may have in flight at once. Nodes do not configure them
+    /// independently.
     pub fn with_params(latency: Tick, k: usize, alpha: usize) -> Self {
         let mut config = WorldConfig::new(latency);
         config.k = k;
@@ -296,7 +297,10 @@ impl World {
     pub fn with_config(config: WorldConfig) -> Self {
         assert!(config.k > 0, "K must be positive");
         assert!(config.alpha > 0, "alpha must be positive");
-        assert!(config.query_timeout > 0, "query timeout must be positive");
+        assert!(
+            config.request_timeout > 0,
+            "request timeout must be positive"
+        );
         assert!(
             config.loss_per_mille <= 1000,
             "loss must be at most 1000 per mille"
@@ -336,13 +340,13 @@ impl World {
         &self.violations
     }
 
-    /// True when no deliveries remain and no core has an active lookup.
+    /// True when no deliveries remain and no core has an active query.
     pub fn is_quiescent(&self) -> bool {
         self.events.is_empty()
             && self
                 .actors
                 .values()
-                .all(|actor| !actor.core.has_active_lookups())
+                .all(|actor| !actor.core.has_active_queries())
     }
 
     pub fn checkpoint(&self) -> WorldCheckpoint {
@@ -430,7 +434,7 @@ impl World {
                 core: Core::with_config(
                     identity,
                     connect_timeout,
-                    self.config.query_timeout,
+                    self.config.request_timeout,
                     self.config.k,
                     self.config.alpha,
                 ),
@@ -510,7 +514,7 @@ impl World {
     /// Schedule an actor going offline or coming back online.
     ///
     /// An offline actor receives no network inputs. Its local timers continue
-    /// to run so pending dials and queries reach their deadlines rather than
+    /// to run so pending dials and requests reach their deadlines rather than
     /// leaving dangling protocol state when it returns.
     pub fn set_online(&mut self, actor: ActorId, at: Tick, online: bool) -> Result<(), WorldError> {
         if !self.actors.contains_key(&actor) {
@@ -798,7 +802,11 @@ impl World {
                     self.cancelled.insert(key);
                 }
             }
-            Effect::SendQuery { query, to, target } => {
+            Effect::SendRequest {
+                request,
+                to,
+                target,
+            } => {
                 let Some(target_actor) = self.resolve_peer(to) else {
                     return;
                 };
@@ -817,8 +825,8 @@ impl World {
                 self.schedule_core(
                     received_at,
                     target_actor,
-                    Input::Observation(Observation::QueryReceived {
-                        query: *query,
+                    Input::Observation(Observation::RequestReceived {
+                        request: *request,
                         from: source_peer.clone(),
                         target: *target,
                     }),
@@ -830,8 +838,8 @@ impl World {
                     self.schedule_core(
                         duplicate_at,
                         target_actor,
-                        Input::Observation(Observation::QueryReceived {
-                            query: *query,
+                        Input::Observation(Observation::RequestReceived {
+                            request: *request,
                             from: source_peer,
                             target: *target,
                         }),
@@ -840,8 +848,8 @@ impl World {
                     );
                 }
             }
-            Effect::SendQueryResponse {
-                query,
+            Effect::SendResponse {
+                request,
                 to,
                 contacts,
             } => {
@@ -865,8 +873,8 @@ impl World {
                 self.schedule_core(
                     received_at,
                     target_actor,
-                    Input::Observation(Observation::QueryResponse {
-                        query: *query,
+                    Input::Observation(Observation::ResponseReceived {
+                        request: *request,
                         from: source_peer.clone(),
                         contacts: contacts.clone(),
                     }),
@@ -878,8 +886,8 @@ impl World {
                     self.schedule_core(
                         duplicate_at,
                         target_actor,
-                        Input::Observation(Observation::QueryResponse {
-                            query: *query,
+                        Input::Observation(Observation::ResponseReceived {
+                            request: *request,
                             from: source_peer,
                             contacts: contacts.clone(),
                         }),
@@ -902,8 +910,8 @@ fn drops_while_offline(input: &Input) -> bool {
         Input::Observation(
             Observation::DialFinished { .. }
             | Observation::InboundSessionConfirmed { .. }
-            | Observation::QueryReceived { .. }
-            | Observation::QueryResponse { .. },
+            | Observation::RequestReceived { .. }
+            | Observation::ResponseReceived { .. },
         ) => true,
         Input::Observation(Observation::TimerFired { .. }) => false,
     }
@@ -1108,7 +1116,7 @@ mod tests {
                 routed.len(),
                 expected
             );
-            assert!(world.core(actor).unwrap().snapshot().lookups.is_empty());
+            assert!(world.core(actor).unwrap().snapshot().queries.is_empty());
         }
     }
 
@@ -1158,7 +1166,7 @@ mod tests {
         jitter: Tick,
         seed: u64,
         order: EventOrder,
-        query_timeout: Tick,
+        request_timeout: Tick,
     ) -> WorldConfig {
         WorldConfig {
             latency,
@@ -1167,7 +1175,7 @@ mod tests {
             seed,
             k: 8,
             alpha: 3,
-            query_timeout,
+            request_timeout,
             order,
             loss_per_mille: 0,
             duplicate_per_mille: 0,
@@ -1287,7 +1295,7 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_delivery_replays_queries_and_is_ignored_when_already_answered() {
+    fn duplicate_delivery_replays_requests_and_is_ignored_when_already_answered() {
         let mut config = config(5, 0, 1, EventOrder::Seeded, 100);
         config.duplicate_per_mille = 1000;
         let mut world = World::with_config(config);
@@ -1316,7 +1324,7 @@ mod tests {
             .filter(|record| {
                 matches!(
                     &record.input,
-                    Input::Observation(Observation::QueryReceived { .. })
+                    Input::Observation(Observation::RequestReceived { .. })
                 )
             })
             .count();
@@ -1327,7 +1335,7 @@ mod tests {
                 record
                     .decisions
                     .iter()
-                    .any(|decision| matches!(decision, Decision::QueryAnswered { .. }))
+                    .any(|decision| matches!(decision, Decision::RequestAnswered { .. }))
             })
             .count();
         let ignored = world
@@ -1337,15 +1345,15 @@ mod tests {
                 record.decisions.iter().any(|decision| {
                     matches!(
                         decision,
-                        Decision::QueryIgnored {
-                            reason: crate::core::QueryIgnoreReason::NotInFlight,
+                        Decision::RequestIgnored {
+                            reason: crate::core::RequestIgnoreReason::NotInFlight,
                             ..
                         }
                     )
                 })
             })
             .count();
-        assert!(received >= 2, "expected duplicate query deliveries");
+        assert!(received >= 2, "expected duplicate request deliveries");
         assert_eq!(answered, received);
         assert!(ignored >= 1, "duplicate response should be ignored");
         assert_eq!(world.core(alice).unwrap().sessions().count(), 1);
@@ -1404,13 +1412,13 @@ mod tests {
             )
             .unwrap();
         while world.step().is_some() {}
-        let query_received = world
+        let request_received = world
             .trace()
             .iter()
             .find(|record| {
                 matches!(
                     &record.input,
-                    Input::Observation(Observation::QueryReceived { .. })
+                    Input::Observation(Observation::RequestReceived { .. })
                 )
             })
             .unwrap();
@@ -1420,12 +1428,12 @@ mod tests {
             .find(|record| {
                 matches!(
                     &record.input,
-                    Input::Observation(Observation::QueryResponse { .. })
+                    Input::Observation(Observation::ResponseReceived { .. })
                 )
             })
             .unwrap();
-        assert_eq!(query_received.at, request_at + 5);
-        assert_eq!(response_received.at, query_received.at + 14);
+        assert_eq!(request_received.at, request_at + 5);
+        assert_eq!(response_received.at, request_received.at + 14);
         assert!(world.violations().is_empty(), "{:?}", world.violations());
     }
 
@@ -1477,7 +1485,7 @@ mod tests {
     }
 
     #[test]
-    fn query_to_offline_peer_times_out_and_works_after_rejoin() {
+    fn query_request_to_offline_peer_times_out_and_succeeds_after_rejoin() {
         let mut world = World::with_config(config(2, 0, 0, EventOrder::Fifo, 10));
         world.enable_invariant_checks();
         let alice = world.add_node(identity(0x01), ip(1), 20);
@@ -1489,11 +1497,11 @@ mod tests {
 
         let online_until = world.now() + 1;
         world.set_online(bob, online_until, false).unwrap();
-        let lookup_at = online_until + 1;
+        let start_at = online_until + 1;
         world
             .command(
                 alice,
-                lookup_at,
+                start_at,
                 Command::Bootstrap {
                     seeds: vec![bob_peer.clone()],
                 },
@@ -1506,7 +1514,7 @@ mod tests {
             .iter()
             .filter_map(|record| {
                 record.decisions.iter().find_map(|decision| match decision {
-                    Decision::LookupCompleted { closest, .. } => Some(closest.clone()),
+                    Decision::QueryCompleted { closest, .. } => Some(closest.clone()),
                     _ => None,
                 })
             })
@@ -1533,7 +1541,7 @@ mod tests {
             .rev()
             .find_map(|record| {
                 record.decisions.iter().find_map(|decision| match decision {
-                    Decision::LookupCompleted { closest, .. } => Some(closest.clone()),
+                    Decision::QueryCompleted { closest, .. } => Some(closest.clone()),
                     _ => None,
                 })
             })
@@ -1543,7 +1551,7 @@ mod tests {
             record
                 .decisions
                 .iter()
-                .any(|decision| matches!(decision, Decision::QueryTimedOut { .. }))
+                .any(|decision| matches!(decision, Decision::RequestTimedOut { .. }))
         }));
         assert!(world.violations().is_empty(), "{:?}", world.violations());
     }

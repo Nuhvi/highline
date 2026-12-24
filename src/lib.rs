@@ -1,8 +1,8 @@
 pub mod core;
 pub mod id;
 pub mod invariants;
-pub mod lookup;
 pub mod preview;
+pub mod query;
 pub mod routing;
 pub mod scenario;
 pub mod sim;
@@ -13,5 +13,5 @@ pub use iroh_base::EndpointId;
 pub type Tick = u64;
 
 pub use id::{Distance, Target};
-pub use preview::{LookupPreview, LookupResult, LookupStep, lookup_preview};
+pub use preview::{QueryPreview, QueryResult, QueryStep, query_preview};
 pub use routing::{RoutingChange, RoutingEntry, RoutingSnapshot, RoutingTable};

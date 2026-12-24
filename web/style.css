@@ -592,7 +592,7 @@ kbd {
   filter: drop-shadow(0 0 2px var(--surface));
 }
 
-.graph .connection.message-edge.query {
+.graph .connection.message-edge.request {
   stroke: var(--accent);
 }
 
@@ -615,7 +615,7 @@ kbd {
   filter: drop-shadow(0 1px 2px rgba(23, 23, 19, 0.28));
 }
 
-.graph .message-packet.query {
+.graph .message-packet.request {
   fill: var(--accent);
 }
 
@@ -996,13 +996,13 @@ kbd {
   text-transform: uppercase;
 }
 
-.lookup-box,
+.active-query-box,
 .query-box {
   padding: 10px;
   border-radius: 3px;
 }
 
-.lookup-box {
+.active-query-box {
   border: 1px solid var(--line);
   border-left: 3px solid var(--yellow);
   background: var(--surface);
@@ -1090,7 +1090,7 @@ kbd {
   background: var(--green-soft);
 }
 
-.chip.queried {
+.chip.requested {
   border-color: rgba(47, 125, 79, 0.4);
   color: var(--green);
   background: var(--green-soft);
@@ -1253,7 +1253,7 @@ kbd {
   opacity: 0.32;
 }
 
-.lookup-meta {
+.query-meta {
   display: flex;
   gap: 10px;
   flex-wrap: wrap;
@@ -1459,7 +1459,7 @@ button.pill {
   background: var(--pink-soft);
 }
 
-.pill.message.query {
+.pill.message.request {
   border-color: rgba(217, 74, 43, 0.45);
   color: var(--accent);
   background: var(--accent-soft);
