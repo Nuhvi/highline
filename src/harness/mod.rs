@@ -4,6 +4,7 @@
 //! visualization example, scenario sweeps, and trace validation. Production
 //! builds only compile the protocol [`crate::core`] module.
 
+pub mod attack;
 pub mod invariants;
 pub mod preview;
 pub mod scenario;

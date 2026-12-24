@@ -27,3 +27,8 @@ harness = []
 name = "web_sim"
 path = "examples/web_sim.rs"
 required-features = ["harness"]
+
+[[example]]
+name = "sybil_attack"
+path = "examples/sybil_attack.rs"
+required-features = ["harness"]
