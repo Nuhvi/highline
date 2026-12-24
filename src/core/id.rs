@@ -225,7 +225,7 @@ fn parse_hex(bytes: &str) -> Result<[u8; ID_LEN], ParseIdError> {
     if chars.len() != ID_LEN * 2 {
         return Err(ParseIdError::InvalidLength {
             expected: ID_LEN * 2,
-            got: chars.len(),
+            got: bytes.chars().count(),
         });
     }
 

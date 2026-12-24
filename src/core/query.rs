@@ -185,6 +185,8 @@ impl Query {
             && node != self.source
             && !self.requested.contains(&node)
             && !self.failed.contains(&node)
+            && !self.dialing.contains(&node)
+            && !self.in_flight.values().any(|peer| *peer == node)
         {
             self.dialing.insert(node);
         }
@@ -210,10 +212,24 @@ impl Query {
     }
 
     pub fn start_request(&mut self, request: RequestId, node: EndpointId) {
-        debug_assert!(node != self.source);
-        debug_assert!(self.candidates.contains(&node));
-        debug_assert!(!self.requested.contains(&node));
-        debug_assert!(!self.failed.contains(&node));
+        assert!(node != self.source, "query source is never requested");
+        assert!(
+            self.candidates.contains(&node),
+            "request node is not a candidate"
+        );
+        assert!(
+            !self.requested.contains(&node),
+            "node was already requested"
+        );
+        assert!(!self.failed.contains(&node), "node already failed");
+        assert!(
+            !self.in_flight.values().any(|peer| *peer == node),
+            "node already has an in-flight request"
+        );
+        assert!(
+            !self.in_flight.contains_key(&request),
+            "request id is already in flight"
+        );
         self.dialing.remove(&node);
         self.in_flight.insert(request, node);
     }

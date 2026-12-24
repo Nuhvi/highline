@@ -809,8 +809,15 @@ impl Core {
                     outcome.effects.push(Effect::CancelTimer {
                         timer: pending.timeout_timer,
                     });
-                    self.dial_failed_queries(pending.peer.id);
-                    self.note_peer_failure(pending.peer.id, outcome);
+                    // Another dial, an inbound session, or a query retry may
+                    // already have connected this peer. A later failure of this
+                    // particular dial must not fail queries or evict the peer.
+                    if self.has_session(pending.peer.id) {
+                        self.dial_succeeded_queries(pending.peer.id);
+                    } else if !self.has_pending_dial(pending.peer.id) {
+                        self.dial_failed_queries(pending.peer.id);
+                        self.note_peer_failure(pending.peer.id, outcome);
+                    }
                     outcome.decisions.push(Decision::DialFailed {
                         dial,
                         peer: pending.peer,
@@ -833,6 +840,7 @@ impl Core {
                     });
                     return;
                 }
+                self.update_confirmed_peer(&from);
 
                 let (response, contacts) = match &kind {
                     RequestKind::Ping => (ResponseKind::Ping, 0),
@@ -882,8 +890,12 @@ impl Core {
                             });
                             return;
                         };
-                        self.dial_failed_queries(pending.peer.id);
-                        self.note_peer_failure(pending.peer.id, outcome);
+                        if self.has_session(pending.peer.id) {
+                            self.dial_succeeded_queries(pending.peer.id);
+                        } else if !self.has_pending_dial(pending.peer.id) {
+                            self.dial_failed_queries(pending.peer.id);
+                            self.note_peer_failure(pending.peer.id, outcome);
+                        }
                         outcome.effects.push(Effect::CancelDial { dial });
                         outcome.decisions.push(Decision::DialTimedOut {
                             dial,
@@ -943,6 +955,7 @@ impl Core {
             });
             return;
         }
+        self.update_confirmed_peer(&from);
         let Some(pending) = self.requests.get(&request) else {
             outcome.decisions.push(Decision::RequestIgnored {
                 request,
@@ -1189,12 +1202,35 @@ impl Core {
     }
 
     fn answer_contacts(&self, target: &Target, requester: EndpointId) -> Vec<EndpointAddr> {
+        // Exclude the requester before applying K, otherwise a requester that
+        // ranks in the responder's closest K silently receives only K - 1
+        // contacts even when more routed peers are available.
         self.routing
-            .closest(target, self.routing.k())
+            .closest(target, self.routing.len())
             .into_iter()
             .filter(|entry| entry.id() != requester)
+            .take(self.routing.k())
             .filter_map(|entry| self.contacts.get(&entry.id()).cloned())
             .collect()
+    }
+
+    fn has_pending_dial(&self, id: EndpointId) -> bool {
+        self.dials.values().any(|pending| pending.peer.id == id)
+    }
+
+    /// Refresh the transport endpoint from a confirmed peer interaction.
+    ///
+    /// Hints for a peer are unauthenticated, but a request or response on a
+    /// confirmed session comes from that peer's current endpoint. Keep the
+    /// stored contact and session address in sync so later sends do not target
+    /// an old address after transport migration.
+    fn update_confirmed_peer(&mut self, peer: &EndpointAddr) {
+        self.contacts.insert(peer.id, peer.clone());
+        if let Some(&session_id) = self.sessions_by_peer.get(&peer.id)
+            && let Some(session) = self.sessions.get_mut(&session_id)
+        {
+            session.peer = peer.clone();
+        }
     }
 
     fn dial_succeeded_queries(&mut self, id: EndpointId) {
@@ -2245,6 +2281,97 @@ mod tests {
             } if *completed_request == request
         )));
         assert!(core.snapshot().queries.is_empty());
+    }
+
+    #[test]
+    fn duplicate_dial_failure_after_connect_does_not_evict_peer() {
+        let mut core = Core::new(identity(0x01), ms(10));
+        let remote = peer(0x02);
+
+        core.step(
+            ms(0),
+            Input::Command(Command::Connect {
+                peer: remote.clone(),
+            }),
+        );
+        core.step(
+            ms(0),
+            Input::Command(Command::Connect {
+                peer: remote.clone(),
+            }),
+        );
+        let connected = core.step(
+            ms(4),
+            Input::Observation(Observation::DialFinished {
+                dial: DialId(1),
+                result: DialResult::Connected,
+            }),
+        );
+        assert!(connected.decisions.iter().any(|decision| matches!(
+            decision,
+            Decision::SessionEstablished { peer, .. } if peer.id == remote.id
+        )));
+        assert!(core.routing().get(remote.id).is_some());
+
+        let late_failure = core.step(
+            ms(5),
+            Input::Observation(Observation::DialFinished {
+                dial: DialId(2),
+                result: DialResult::Failed,
+            }),
+        );
+        assert!(late_failure.decisions.iter().any(|decision| matches!(
+            decision,
+            Decision::DialFailed { dial, .. } if *dial == DialId(2)
+        )));
+        assert!(
+            !late_failure.decisions.iter().any(|decision| matches!(
+                decision,
+                Decision::Routing(RoutingChange::Removed { .. })
+            )),
+            "a stale duplicate dial failure must not remove the live peer"
+        );
+        assert!(core.routing().get(remote.id).is_some());
+        assert_eq!(core.sessions().count(), 1);
+    }
+
+    #[test]
+    fn find_node_excludes_requester_before_applying_k() {
+        let mut core = params_core(identity(0x01), 10, 2, 1);
+        let requester = peer(0x02);
+        let second = peer(0x03);
+        let third = peer(0x04);
+        for p in [&requester, &second, &third] {
+            core.step(
+                ms(0),
+                Input::Observation(Observation::InboundSessionConfirmed { peer: p.clone() }),
+            );
+        }
+        assert_eq!(core.routing().len(), 3);
+
+        let outcome = core.step(
+            ms(1),
+            Input::Observation(Observation::RequestReceived {
+                request: RequestId::new(1),
+                from: requester.clone(),
+                kind: RequestKind::FindNode {
+                    target: Target::from(requester.id),
+                },
+            }),
+        );
+        let contacts = outcome
+            .effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::SendResponse {
+                    kind: ResponseKind::FindNode { contacts },
+                    ..
+                } => Some(contacts),
+                _ => None,
+            })
+            .expect("find_node is answered");
+        assert_eq!(contacts.len(), 2);
+        assert!(contacts.iter().all(|contact| contact.id != requester.id));
     }
 
     #[test]

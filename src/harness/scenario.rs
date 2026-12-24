@@ -580,12 +580,12 @@ fn measure_queries_inner(
 
 fn summarize(queries: Vec<QueryMeasurement>) -> ConvergenceSummary {
     let mean_recall = if queries.is_empty() {
-        1.0
+        0.0
     } else {
         queries.iter().map(|query| query.recall).sum::<f64>() / queries.len() as f64
     };
     let top_correct_fraction = if queries.is_empty() {
-        1.0
+        0.0
     } else {
         queries.iter().filter(|query| query.top_correct).count() as f64 / queries.len() as f64
     };

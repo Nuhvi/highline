@@ -149,6 +149,8 @@ struct StoredRun {
     initial_routes: BTreeMap<EndpointId, Vec<EndpointId>>,
     /// Sparse per-actor history: `(frame index, complete routing neighbors)`.
     route_history: BTreeMap<EndpointId, Vec<(usize, Vec<EndpointId>)>>,
+    /// Actors offline after each frame; not-yet-added actors are offline too.
+    offline_by_frame: Vec<BTreeSet<EndpointId>>,
 }
 
 #[derive(Default)]
@@ -528,10 +530,12 @@ fn run_simulation(
 
     let mut added_at: Vec<Option<usize>> = vec![None; actor_ids.len()];
     let mut frames = Vec::new();
+    let mut offline_by_frame = Vec::new();
 
     while let Some(record) = run.world.step() {
         let frame_index = frames.len();
         let mut offline = Vec::new();
+        let mut offline_identities = BTreeSet::new();
         for (index, actor) in actor_ids.iter().enumerate() {
             let is_online = run.world.is_online(*actor).unwrap_or(false);
             if is_online {
@@ -540,8 +544,10 @@ fn run_simulation(
                 }
             } else {
                 offline.push(actor.get());
+                offline_identities.insert(scenario.actors[index].identity);
             }
         }
+        offline_by_frame.push(offline_identities);
 
         let snapshot = run.world.core(record.actor)?.snapshot();
         let identity = actor_identity[&record.actor];
@@ -674,6 +680,7 @@ fn run_simulation(
             by_identity,
             initial_routes,
             route_history,
+            offline_by_frame,
         },
     ))
 }
@@ -731,6 +738,10 @@ fn preview_from_query(query: &str, store: &Mutex<RunStore>) -> Result<PreviewRes
             .by_actor
             .get(&source)
             .ok_or_else(|| format!("unknown source actor {source}"))?;
+        let offline = &run.offline_by_frame[frame];
+        if offline.contains(&source_actor.identity) {
+            return Err("source actor is offline at this frame".to_string());
+        }
         let mut routes = run.initial_routes.clone();
         for (identity, history) in &run.route_history {
             let index = history.partition_point(|(at, _)| *at <= frame);
@@ -738,6 +749,12 @@ fn preview_from_query(query: &str, store: &Mutex<RunStore>) -> Result<PreviewRes
                 routes.insert(*identity, history[index - 1].1.clone());
             }
         }
+        // A real query cannot traverse an offline peer. Remove offline actors
+        // and stale references to them from the preview's routing graph.
+        for neighbors in routes.values_mut() {
+            neighbors.retain(|identity| !offline.contains(identity));
+        }
+        routes.retain(|identity, _| !offline.contains(identity));
         (
             run.k,
             run.alpha,

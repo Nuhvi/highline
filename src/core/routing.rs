@@ -1,7 +1,8 @@
 //! Routing table over 256-bit node IDs on the numeric ID ring.
 //!
-//! Routing placement depends only on endpoint IDs. Addresses, tickets, liveness,
-//! and trust remain in separate local state.
+//! Routing placement depends only on endpoint IDs. Addresses and trust remain
+//! in separate local state. Liveness timestamps are stored here only for
+//! bucket recency and stale-entry replacement.
 
 use iroh_base::EndpointId;
 use serde::{Deserialize, Serialize};
@@ -206,8 +207,8 @@ impl RoutingTable {
 
     /// Return up to `limit` routed nodes closest to `target`.
     ///
-    /// Ties are impossible for distinct IDs, but node ID is used as a stable
-    /// final ordering key anyway.
+    /// Distinct IDs can be equidistant on the ring, so node ID is used as a
+    /// stable final ordering key.
     pub fn closest(&self, target: &Target, limit: usize) -> Vec<&RoutingEntry> {
         let mut entries: Vec<(Distance, &RoutingEntry)> = self
             .buckets

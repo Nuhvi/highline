@@ -39,7 +39,7 @@
           <span>Alpha <span class="keep-case">α</span></span>
           <input id="alpha" type="number" min="1" max="64" step="1" value="3">
         </label>
-        <label title="Initial seed nodes brought online at time zero; every later node bootstraps from this set">
+        <label title="Initial seed nodes brought online at time zero; later nodes bootstrap from the seed set or from remembered members depending on the scenario">
           <span>Seed nodes</span>
           <input id="seeds" type="number" min="1" max="10" step="1" value="3">
         </label>
@@ -59,7 +59,7 @@
           <span>Dup %</span>
           <input id="duplicate" type="number" min="0" max="100" step="1" value="0">
         </label>
-        <label title="Seed for jitter, loss/duplication draws, delivery order, and scenario schedule">
+        <label title="Seed for jitter, loss/duplication draws, and delivery order">
           <span>Schedule seed</span>
           <input id="schedule-seed" type="number" min="0" step="1" value="0">
         </label>

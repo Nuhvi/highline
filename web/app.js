@@ -778,7 +778,7 @@ function renderGraph() {
     const to = positions.get(targetActor);
     if (!from || !to) continue;
     lines.push(
-      `<path class="connection bucket-route" data-bucket="${entry.bucket}" d="${inwardPath(from, to, { bend: 0.18 })}" stroke="${bucketColor(entry.bucket)}"><title>Bucket ${entry.bucket} · last seen at ${entry.last_seen}</title></path>`,
+      `<path class="connection bucket-route" data-bucket="${entry.bucket}" d="${inwardPath(from, to, { bend: 0.18 })}" stroke="${bucketColor(entry.bucket)}"><title>Bucket ${entry.bucket} · last seen at ${formatTime(entry.last_seen)}</title></path>`,
     );
   }
 
@@ -1224,6 +1224,7 @@ function objectEntry(value) {
 
 function describeInput(input) {
   const [kind, payload] = objectEntry(input);
+  if (typeof payload === "string") return { kind, name: payload };
   const [name] = objectEntry(payload);
   return { kind, name };
 }
