@@ -1544,7 +1544,7 @@ pre {
 
 .event-row {
   display: grid;
-  grid-template-columns: 44px 38px minmax(0, 1fr);
+  grid-template-columns: 64px 44px 38px minmax(0, 1fr);
   align-items: center;
   gap: 8px;
   width: 100%;
@@ -1565,6 +1565,14 @@ pre {
   color: var(--text);
   background: var(--surface-2);
   border-color: var(--line);
+}
+
+.event-row .event-time {
+  color: var(--faint);
+  font-family: var(--mono);
+  font-size: 0.62rem;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
 }
 
 .event-row .event-index {

@@ -16,7 +16,7 @@ const ui = {
   latency: $("latency"),
   run: $("run"),
   status: $("status"),
-  statTick: $("stat-tick"),
+  statTime: $("stat-time"),
   statNodes: $("stat-nodes"),
   statFull: $("stat-full"),
   statAverage: $("stat-average"),
@@ -75,6 +75,20 @@ function escapeHtml(value) {
 function shortHex(value, length = 12) {
   const text = String(value);
   return text.length > length ? `${text.slice(0, length)}…` : text;
+}
+
+function formatTime(value) {
+  if (typeof value === "number") return `${value} ms`;
+  if (value && typeof value === "object" && "secs" in value && "nanos" in value) {
+    const secs = Number(value.secs) || 0;
+    const nanos = Number(value.nanos) || 0;
+    const totalMs = secs * 1000 + nanos / 1e6;
+    if (totalMs === 0) return "0 ms";
+    if (totalMs >= 1000) return `${Number((totalMs / 1000).toFixed(3))} s`;
+    if (totalMs >= 1) return `${Number(totalMs.toFixed(3))} ms`;
+    return `${Number((totalMs * 1000).toFixed(3))} µs`;
+  }
+  return String(value ?? "–");
 }
 
 function actorLabel(actor) {
@@ -540,7 +554,7 @@ function renderStats() {
     }
   }
 
-  ui.statTick.textContent = frame.record.at;
+  ui.statTime.textContent = formatTime(frame.record.at);
   ui.statNodes.textContent = `${active.length} / ${state.sim.config.nodes}`;
   ui.statFull.textContent = fullBuckets;
   ui.statAverage.textContent = active.length
@@ -1105,7 +1119,7 @@ function renderInspector() {
       const entries = bucket.entries
         .map(
           (entry) =>
-            `<span class="chip" data-node-ref="${escapeHtml(entry.label)}" title="last seen at tick ${entry.last_seen}">${escapeHtml(entry.label)}</span>`,
+            `<span class="chip" data-node-ref="${escapeHtml(entry.label)}" title="last seen at ${formatTime(entry.last_seen)}">${escapeHtml(entry.label)}</span>`,
         )
         .join("");
       return `
@@ -1224,7 +1238,18 @@ function changeName(value) {
 }
 
 function humanize(value) {
-  let text = JSON.stringify(value);
+  let text = JSON.stringify(value, (_key, child) => {
+    if (
+      child &&
+      typeof child === "object" &&
+      Object.keys(child).length === 2 &&
+      "secs" in child &&
+      "nanos" in child
+    ) {
+      return formatTime(child);
+    }
+    return child;
+  });
   text = text.replace(/[0-9a-f]{64}/g, (match) => {
     return state.idToLabel.get(match) ?? `${match.slice(0, 10)}…`;
   });
@@ -1269,7 +1294,7 @@ function renderEventDetail() {
     <div class="event-meta">
       ${messagePill}
       <span class="pill ${kindClass}">${escapeHtml(input.kind)} · ${escapeHtml(input.name)}</span>
-      <span>tick ${record.at}</span>
+      <span>time ${formatTime(record.at)}</span>
       <span>revision ${record.revision}</span>
       ${cause}
     </div>
@@ -1303,7 +1328,8 @@ function renderEventList() {
     const input = describeInput(record.input);
     const active = index === state.frame ? " active" : "";
     rows.push(`
-      <button type="button" class="event-row${active}" data-event="${index}">
+      <button type="button" class="event-row${active}" data-event="${index}" title="Event at ${escapeHtml(formatTime(record.at))}">
+        <span class="event-time">${escapeHtml(formatTime(record.at))}</span>
         <span class="event-index">#${record.id}</span>
         <span class="event-actor">${nodeRefHtml(record.actor)}</span>
         <span class="event-name">${escapeHtml(input.kind)} · ${escapeHtml(input.name)}</span>
@@ -1420,7 +1446,7 @@ async function runSimulation(event) {
     }
 
     const cfg = payload.config;
-    const delivery = `${cfg.latency}${cfg.jitter ? `+${cfg.jitter} jitter` : ""}${cfg.reply_delay ? `+${cfg.reply_delay} reply` : ""}${cfg.loss_per_mille ? ` · loss ${cfg.loss_per_mille / 10}%` : ""}${cfg.duplicate_per_mille ? ` · dup ${cfg.duplicate_per_mille / 10}%` : ""}`;
+    const delivery = `${cfg.latency} ms${cfg.jitter ? `+${cfg.jitter} ms jitter` : ""}${cfg.reply_delay ? `+${cfg.reply_delay} ms reply` : ""}${cfg.loss_per_mille ? ` · loss ${cfg.loss_per_mille / 10}%` : ""}${cfg.duplicate_per_mille ? ` · dup ${cfg.duplicate_per_mille / 10}%` : ""}`;
     const metrics = payload.metrics;
     const convergence =
       metrics?.find_node_queries > 0

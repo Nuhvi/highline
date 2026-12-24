@@ -16,23 +16,94 @@ pub mod query;
 pub mod routing;
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use iroh_base::{EndpointAddr, EndpointId};
 use serde::{Deserialize, Serialize};
 
 use self::id::Target;
 use self::query::{ClosestNode, Query};
-use self::routing::{BUCKET_SIZE, RoutingChange, RoutingSnapshot, RoutingTable};
-use crate::Tick;
+use self::routing::{BUCKET_SIZE, RoutingChange, RoutingEntry, RoutingSnapshot, RoutingTable};
 
 pub use self::query::{QueryId, RequestId};
+pub use self::routing::DEFAULT_STALE_TIMEOUT;
 
 /// Default number of requests a query may have in flight per node.
 pub const DEFAULT_ALPHA: usize = 3;
 /// Default deadline for an outbound request after it has been sent.
-pub const DEFAULT_REQUEST_TIMEOUT: Tick = 100;
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Confirmed failures before a routed peer is removed from the routing table.
 pub const FAILURE_THRESHOLD: u32 = 2;
+
+/// Default interval between automatic routing-table refresh queries.
+pub const DEFAULT_REFRESH_INTERVAL: Duration = Duration::from_secs(15 * 60);
+/// Default interval between liveness sweeps of the routing table.
+pub const DEFAULT_PING_INTERVAL: Duration = Duration::from_secs(5 * 60);
+/// Default minimum age before a routed node is probed during maintenance.
+pub const DEFAULT_PING_BACKOFF: Duration = Duration::from_secs(10);
+
+/// Time thresholds for periodic routing-table maintenance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaintenanceConfig {
+    pub refresh_interval: Duration,
+    pub ping_interval: Duration,
+    pub stale_timeout: Duration,
+    pub ping_backoff: Duration,
+}
+
+impl Default for MaintenanceConfig {
+    fn default() -> Self {
+        Self {
+            refresh_interval: DEFAULT_REFRESH_INTERVAL,
+            ping_interval: DEFAULT_PING_INTERVAL,
+            stale_timeout: DEFAULT_STALE_TIMEOUT,
+            ping_backoff: DEFAULT_PING_BACKOFF,
+        }
+    }
+}
+
+impl MaintenanceConfig {
+    fn validate(&self) {
+        assert!(
+            !self.refresh_interval.is_zero(),
+            "refresh interval must be positive"
+        );
+        assert!(
+            !self.ping_interval.is_zero(),
+            "ping interval must be positive"
+        );
+        assert!(
+            !self.stale_timeout.is_zero(),
+            "stale timeout must be positive"
+        );
+    }
+}
+
+/// Payload of one authenticated request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RequestKind {
+    /// Ask a peer to confirm it is alive.
+    Ping,
+    /// Ask `peer` for up to K nodes near `target`.
+    FindNode { target: Target },
+}
+
+/// Payload of one response.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ResponseKind {
+    /// Confirm liveness.
+    Ping,
+    /// Return unverified contact hints for a [`RequestKind::FindNode`].
+    FindNode { contacts: Vec<EndpointAddr> },
+}
+
+fn response_matches(request: &RequestKind, response: &ResponseKind) -> bool {
+    matches!(
+        (request, response),
+        (RequestKind::Ping, ResponseKind::Ping)
+            | (RequestKind::FindNode { .. }, ResponseKind::FindNode { .. })
+    )
+}
 
 /// A local identifier for an outbound connection attempt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -78,8 +149,16 @@ pub enum Command {
     /// Join the network through the supplied seed contacts.
     ///
     /// The node searches toward its own ID, confirming each returned contact
-    /// through a real session before admitting it to routing.
+    /// through a real session before admitting it to routing. The seeds are
+    /// retained for automatic re-bootstrap when the routing table becomes
+    /// empty.
     Bootstrap { seeds: Vec<EndpointAddr> },
+    /// Run any routing maintenance due at the current time.
+    ///
+    /// An actor calls this periodically. Core decides whether a refresh query
+    /// or liveness sweep is due, and schedules the resulting query, dials,
+    /// requests, and timers through ordinary effects.
+    Maintain,
 }
 
 /// Authenticated facts and completions delivered by the environment.
@@ -97,16 +176,16 @@ pub enum Observation {
     RequestReceived {
         request: RequestId,
         from: EndpointAddr,
-        target: Target,
+        kind: RequestKind,
     },
     /// The answer to an earlier [`Effect::SendRequest`], received on a confirmed
     /// session with `from`.
     ResponseReceived {
         request: RequestId,
         from: EndpointAddr,
-        contacts: Vec<EndpointAddr>,
+        kind: ResponseKind,
     },
-    /// A core-owned timer reached its scheduled tick.
+    /// A core-owned timer reached its scheduled time.
     TimerFired { timer: TimerId },
 }
 
@@ -138,23 +217,22 @@ pub enum Effect {
     },
     ScheduleTimer {
         timer: TimerId,
-        at: Tick,
+        at: Duration,
     },
     CancelTimer {
         timer: TimerId,
     },
-    /// Ask `to` for up to K nodes near `target`, where K is the
-    /// simulation/protocol bucket width shared by all routing tables.
+    /// Send a request to `to`.
     SendRequest {
         request: RequestId,
         to: EndpointAddr,
-        target: Target,
+        kind: RequestKind,
     },
-    /// Answer an authenticated request. `contacts` are unverified hints.
+    /// Answer an authenticated request.
     SendResponse {
         request: RequestId,
         to: EndpointAddr,
-        contacts: Vec<EndpointAddr>,
+        kind: ResponseKind,
     },
 }
 
@@ -195,21 +273,22 @@ pub enum Decision {
     RequestStarted {
         request: RequestId,
         peer: EndpointId,
-        target: Target,
+        kind: RequestKind,
     },
     RequestAnswered {
         request: RequestId,
         from: EndpointId,
-        target: Target,
+        kind: RequestKind,
         contacts: usize,
     },
     RequestCompleted {
         request: RequestId,
         from: EndpointId,
+        kind: RequestKind,
         contacts: usize,
     },
     RequestTimedOut {
-        query: QueryId,
+        query: Option<QueryId>,
         request: RequestId,
         peer: EndpointId,
     },
@@ -238,6 +317,7 @@ pub enum SessionOrigin {
 pub enum RequestIgnoreReason {
     NotInFlight,
     PeerMismatch,
+    KindMismatch,
     NoConfirmedSession,
 }
 
@@ -257,7 +337,7 @@ pub struct Outcome {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Session {
     peer: EndpointAddr,
-    established_at: Tick,
+    established_at: Duration,
     origin: SessionOrigin,
 }
 
@@ -266,7 +346,7 @@ impl Session {
         &self.peer
     }
 
-    pub fn established_at(&self) -> Tick {
+    pub fn established_at(&self) -> Duration {
         self.established_at
     }
 
@@ -282,9 +362,22 @@ struct PendingDial {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum RequestOwner {
+    Query(QueryId),
+    Probe,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct PendingRequest {
+    peer: EndpointId,
+    kind: RequestKind,
+    owner: RequestOwner,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum TimerPurpose {
     DialTimeout(DialId),
-    RequestTimeout { query: QueryId, request: RequestId },
+    RequestTimeout { request: RequestId },
 }
 
 /// Serializable point-in-time view of a core for trace inspection.
@@ -309,7 +402,7 @@ pub struct DialSnapshot {
 pub struct SessionSnapshot {
     pub session: SessionId,
     pub peer: EndpointAddr,
-    pub established_at: Tick,
+    pub established_at: Duration,
     pub origin: SessionOrigin,
 }
 
@@ -329,8 +422,9 @@ pub struct QuerySnapshot {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Core {
     identity: EndpointId,
-    connect_timeout: Tick,
-    request_timeout: Tick,
+    connect_timeout: Duration,
+    request_timeout: Duration,
+    maintenance: MaintenanceConfig,
     revision: u64,
     next_dial: u64,
     next_timer: u64,
@@ -340,12 +434,16 @@ pub struct Core {
     dials: BTreeMap<DialId, PendingDial>,
     timers: BTreeMap<TimerId, TimerPurpose>,
     request_timers: BTreeMap<RequestId, TimerId>,
-    requests: BTreeMap<RequestId, (QueryId, EndpointId)>,
+    requests: BTreeMap<RequestId, PendingRequest>,
     sessions: BTreeMap<SessionId, Session>,
     sessions_by_peer: BTreeMap<EndpointId, SessionId>,
     /// Transport hints keyed by node ID. Membership here is not routing or
     /// trust admission.
     contacts: BTreeMap<EndpointId, EndpointAddr>,
+    /// Seed identities retained for automatic re-bootstrap.
+    bootstrap: Vec<EndpointId>,
+    last_refresh: Duration,
+    last_ping: Duration,
     routing: RoutingTable,
     failures: BTreeMap<EndpointId, u32>,
     alpha: usize,
@@ -353,7 +451,7 @@ pub struct Core {
 }
 
 impl Core {
-    pub fn new(identity: EndpointId, connect_timeout: Tick) -> Self {
+    pub fn new(identity: EndpointId, connect_timeout: Duration) -> Self {
         Self::with_config(
             identity,
             connect_timeout,
@@ -363,28 +461,28 @@ impl Core {
         )
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_params(
+    /// Create a core with explicit query limits, timeouts, and maintenance
+    /// intervals.
+    pub fn with_maintenance(
         identity: EndpointId,
-        connect_timeout: Tick,
+        connect_timeout: Duration,
+        request_timeout: Duration,
         k: usize,
         alpha: usize,
-    ) -> Self {
-        Self::with_config(identity, connect_timeout, DEFAULT_REQUEST_TIMEOUT, k, alpha)
-    }
-
-    pub(crate) fn with_config(
-        identity: EndpointId,
-        connect_timeout: Tick,
-        request_timeout: Tick,
-        k: usize,
-        alpha: usize,
+        maintenance: MaintenanceConfig,
     ) -> Self {
         assert!(alpha > 0, "alpha must be positive");
+        assert!(k > 0, "K must be positive");
+        assert!(
+            !request_timeout.is_zero(),
+            "request timeout must be positive"
+        );
+        maintenance.validate();
         Self {
             identity,
             connect_timeout,
             request_timeout,
+            maintenance,
             revision: 0,
             next_dial: 1,
             next_timer: 1,
@@ -398,11 +496,41 @@ impl Core {
             sessions: BTreeMap::new(),
             sessions_by_peer: BTreeMap::new(),
             contacts: BTreeMap::new(),
+            bootstrap: Vec::new(),
+            last_refresh: Duration::ZERO,
+            last_ping: Duration::ZERO,
             routing: RoutingTable::with_k(identity, k),
             failures: BTreeMap::new(),
             alpha,
             queries: BTreeMap::new(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_params(
+        identity: EndpointId,
+        connect_timeout: Duration,
+        k: usize,
+        alpha: usize,
+    ) -> Self {
+        Self::with_config(identity, connect_timeout, DEFAULT_REQUEST_TIMEOUT, k, alpha)
+    }
+
+    pub(crate) fn with_config(
+        identity: EndpointId,
+        connect_timeout: Duration,
+        request_timeout: Duration,
+        k: usize,
+        alpha: usize,
+    ) -> Self {
+        Self::with_maintenance(
+            identity,
+            connect_timeout,
+            request_timeout,
+            k,
+            alpha,
+            MaintenanceConfig::default(),
+        )
     }
 
     pub fn identity(&self) -> EndpointId {
@@ -481,7 +609,7 @@ impl Core {
     /// Advance the state machine by one event.
     ///
     /// The result depends only on the current state, `at`, and `input`.
-    pub fn step(&mut self, at: Tick, input: Input) -> Outcome {
+    pub fn step(&mut self, at: Duration, input: Input) -> Outcome {
         self.revision += 1;
         let mut outcome = Outcome {
             effects: Vec::new(),
@@ -499,7 +627,7 @@ impl Core {
         outcome
     }
 
-    fn handle_command(&mut self, at: Tick, command: Command, outcome: &mut Outcome) {
+    fn handle_command(&mut self, at: Duration, command: Command, outcome: &mut Outcome) {
         match command {
             Command::Connect { peer } => self.begin_dial(peer, at, outcome),
             Command::FindNode { target } => {
@@ -509,16 +637,126 @@ impl Core {
             Command::Bootstrap { seeds } => {
                 let target = Target::from(self.identity);
                 let mut initial = Vec::new();
+                let mut bootstrap = Vec::new();
                 for seed in seeds {
                     if seed.id == self.identity {
                         continue;
                     }
                     self.contacts.entry(seed.id).or_insert_with(|| seed.clone());
-                    initial.push(seed.id);
+                    if !bootstrap.contains(&seed.id) {
+                        bootstrap.push(seed.id);
+                    }
+                    if !initial.contains(&seed.id) {
+                        initial.push(seed.id);
+                    }
                 }
+                self.bootstrap = bootstrap;
+                self.last_refresh = at;
                 self.start_query(target, initial, outcome);
             }
+            Command::Maintain => self.maintain(at, outcome),
         }
+    }
+
+    fn maintain(&mut self, at: Duration, outcome: &mut Outcome) {
+        if at.saturating_sub(self.last_ping) >= self.maintenance.ping_interval {
+            self.last_ping = at;
+            self.ping_and_purge(at, outcome);
+        }
+
+        if self.routing.is_empty()
+            || at.saturating_sub(self.last_refresh) >= self.maintenance.refresh_interval
+        {
+            self.last_refresh = at;
+            self.populate(outcome);
+        }
+    }
+
+    fn ping_and_purge(&mut self, at: Duration, outcome: &mut Outcome) {
+        let entries: Vec<RoutingEntry> = self.routing.entries().cloned().collect();
+        let mut probes = Vec::new();
+        for entry in entries {
+            let age = at.saturating_sub(entry.last_seen());
+            if age > self.maintenance.stale_timeout {
+                let id = entry.id();
+                let Some(bucket) = self.routing.bucket_index(id) else {
+                    continue;
+                };
+                if self.routing.remove(id).is_some() {
+                    self.record_routing(
+                        RoutingChange::Removed {
+                            id,
+                            bucket: u8::try_from(bucket).expect("bucket index is below 256"),
+                        },
+                        outcome,
+                    );
+                }
+            } else if age > self.maintenance.ping_backoff {
+                probes.push(entry.id());
+            }
+        }
+
+        for id in probes {
+            if self
+                .requests
+                .values()
+                .any(|request| request.owner == RequestOwner::Probe && request.peer == id)
+            {
+                continue;
+            }
+            self.start_probe(id, at, outcome);
+        }
+    }
+
+    fn start_probe(&mut self, node: EndpointId, at: Duration, outcome: &mut Outcome) {
+        if !self.has_session(node) {
+            return;
+        }
+        let Some(peer) = self.contacts.get(&node).cloned() else {
+            return;
+        };
+        let request = self.allocate_request();
+        let kind = RequestKind::Ping;
+        self.requests.insert(
+            request,
+            PendingRequest {
+                peer: node,
+                kind: kind.clone(),
+                owner: RequestOwner::Probe,
+            },
+        );
+        outcome.effects.push(Effect::SendRequest {
+            request,
+            to: peer,
+            kind: kind.clone(),
+        });
+        self.schedule_request_timer(at, request, outcome);
+        outcome.decisions.push(Decision::RequestStarted {
+            request,
+            peer: node,
+            kind,
+        });
+    }
+
+    fn populate(&mut self, outcome: &mut Outcome) {
+        let target = Target::from(self.identity);
+        if self.queries.values().any(|query| query.target() == target) {
+            return;
+        }
+
+        let mut initial: Vec<EndpointId> = self.routing.ids().collect();
+        if initial.is_empty() || initial.len() < self.bootstrap.len() {
+            for &seed in &self.bootstrap {
+                if !initial.contains(&seed) {
+                    initial.push(seed);
+                }
+            }
+        }
+        if initial.is_empty() {
+            return;
+        }
+
+        self.start_query(target, initial, outcome);
     }
 
     fn start_query(&mut self, target: Target, initial: Vec<EndpointId>, outcome: &mut Outcome) {
@@ -536,7 +774,12 @@ impl Core {
         });
     }
 
-    fn handle_observation(&mut self, at: Tick, observation: Observation, outcome: &mut Outcome) {
+    fn handle_observation(
+        &mut self,
+        at: Duration,
+        observation: Observation,
+        outcome: &mut Outcome,
+    ) {
         match observation {
             Observation::DialFinished { dial, result } => match result {
                 DialResult::Connected => {
@@ -580,7 +823,7 @@ impl Core {
             Observation::RequestReceived {
                 request,
                 from,
-                target,
+                kind,
             } => {
                 if !self.has_session(from.id) {
                     outcome.decisions.push(Decision::RequestIgnored {
@@ -591,29 +834,37 @@ impl Core {
                     return;
                 }
 
-                let contacts = self.answer_contacts(&target, from.id);
-                let count = contacts.len();
+                let (response, contacts) = match &kind {
+                    RequestKind::Ping => (ResponseKind::Ping, 0),
+                    RequestKind::FindNode { target } => {
+                        let contacts = self.answer_contacts(target, from.id);
+                        let count = contacts.len();
+                        (ResponseKind::FindNode { contacts }, count)
+                    }
+                };
                 outcome.effects.push(Effect::SendResponse {
                     request,
                     to: from.clone(),
-                    contacts,
+                    kind: response,
                 });
                 outcome.decisions.push(Decision::RequestAnswered {
                     request,
                     from: from.id,
-                    target,
-                    contacts: count,
+                    kind,
+                    contacts,
                 });
                 self.note_peer_success(from.id);
-                let change = self.routing.insert(from.id, at);
-                outcome.decisions.push(Decision::Routing(change));
+                let change =
+                    self.routing
+                        .insert_with_stale(from.id, at, self.maintenance.stale_timeout);
+                self.record_routing(change, outcome);
             }
             Observation::ResponseReceived {
                 request,
                 from,
-                contacts,
+                kind,
             } => {
-                self.handle_response(at, request, from, contacts, outcome);
+                self.handle_response(at, request, from, kind, outcome);
             }
             Observation::TimerFired { timer } => {
                 let Some(purpose) = self.timers.remove(&timer) else {
@@ -639,17 +890,29 @@ impl Core {
                             peer: pending.peer,
                         });
                     }
-                    TimerPurpose::RequestTimeout { query, request } => {
+                    TimerPurpose::RequestTimeout { request } => {
                         self.request_timers.remove(&request);
-                        self.requests.remove(&request);
-                        let peer = self
-                            .queries
-                            .get_mut(&query)
-                            .and_then(|state| state.timeout_request(request));
+                        let Some(pending) = self.requests.remove(&request) else {
+                            outcome.decisions.push(Decision::StaleObservationIgnored {
+                                observation: StaleObservation::Timer(timer),
+                            });
+                            return;
+                        };
+                        let owner = pending.owner;
+                        let peer = match owner {
+                            RequestOwner::Query(query) => self
+                                .queries
+                                .get_mut(&query)
+                                .and_then(|state| state.timeout_request(request)),
+                            RequestOwner::Probe => Some(pending.peer),
+                        };
                         if let Some(peer) = peer {
                             self.note_peer_failure(peer, outcome);
                             outcome.decisions.push(Decision::RequestTimedOut {
-                                query,
+                                query: match owner {
+                                    RequestOwner::Query(query) => Some(query),
+                                    RequestOwner::Probe => None,
+                                },
                                 request,
                                 peer,
                             });
@@ -666,10 +929,10 @@ impl Core {
 
     fn handle_response(
         &mut self,
-        at: Tick,
+        at: Duration,
         request: RequestId,
         from: EndpointAddr,
-        contacts: Vec<EndpointAddr>,
+        response: ResponseKind,
         outcome: &mut Outcome,
     ) {
         if !self.has_session(from.id) {
@@ -680,7 +943,7 @@ impl Core {
             });
             return;
         }
-        let Some((query_id, expected)) = self.requests.get(&request).copied() else {
+        let Some(pending) = self.requests.get(&request) else {
             outcome.decisions.push(Decision::RequestIgnored {
                 request,
                 from: from.id,
@@ -688,7 +951,7 @@ impl Core {
             });
             return;
         };
-        if expected != from.id {
+        if pending.peer != from.id {
             // Do not remove the real in-flight request. Otherwise an unrelated
             // peer could guess a sequential ID and cancel a request to someone
             // else simply by sending a mismatched response.
@@ -699,37 +962,64 @@ impl Core {
             });
             return;
         }
-        self.requests.remove(&request);
+        if !response_matches(&pending.kind, &response) {
+            outcome.decisions.push(Decision::RequestIgnored {
+                request,
+                from: from.id,
+                reason: RequestIgnoreReason::KindMismatch,
+            });
+            return;
+        }
+        let pending = self
+            .requests
+            .remove(&request)
+            .expect("request was observed just above");
 
         self.cancel_request_timer(request, outcome);
-        let count = contacts.len();
-        let mut discovered = Vec::with_capacity(contacts.len());
-        for peer in contacts {
-            if peer.id == self.identity {
-                continue;
+        let (contacts, request_kind) = match response {
+            ResponseKind::Ping => {
+                debug_assert!(matches!(pending.owner, RequestOwner::Probe));
+                (0, pending.kind)
             }
-            self.contacts.entry(peer.id).or_insert_with(|| peer.clone());
-            discovered.push(peer.id);
-        }
-        let completed = self
-            .queries
-            .get_mut(&query_id)
-            .expect("query was found above")
-            .complete_request(request, expected, &discovered);
-        debug_assert_eq!(completed, Ok(expected));
+            ResponseKind::FindNode { contacts } => {
+                let count = contacts.len();
+                let mut discovered = Vec::with_capacity(count);
+                for peer in contacts {
+                    if peer.id == self.identity {
+                        continue;
+                    }
+                    self.contacts.entry(peer.id).or_insert_with(|| peer.clone());
+                    discovered.push(peer.id);
+                }
+                let RequestOwner::Query(query_id) = pending.owner else {
+                    debug_assert!(false, "only queries receive FindNode responses");
+                    return;
+                };
+                let completed = self
+                    .queries
+                    .get_mut(&query_id)
+                    .expect("query was found above")
+                    .complete_request(request, pending.peer, &discovered);
+                debug_assert_eq!(completed, Ok(pending.peer));
+                (count, pending.kind)
+            }
+        };
         outcome.decisions.push(Decision::RequestCompleted {
             request,
-            from: expected,
-            contacts: count,
+            from: pending.peer,
+            kind: request_kind,
+            contacts,
         });
-        self.note_peer_success(expected);
-        let change = self.routing.insert(expected, at);
-        outcome.decisions.push(Decision::Routing(change));
+        self.note_peer_success(pending.peer);
+        let change =
+            self.routing
+                .insert_with_stale(pending.peer, at, self.maintenance.stale_timeout);
+        self.record_routing(change, outcome);
     }
 
     fn establish_session(
         &mut self,
-        at: Tick,
+        at: Duration,
         peer: EndpointAddr,
         origin: SessionOrigin,
         outcome: &mut Outcome,
@@ -749,8 +1039,10 @@ impl Core {
                 origin,
             });
             self.note_peer_success(peer.id);
-            let change = self.routing.insert(peer.id, at);
-            outcome.decisions.push(Decision::Routing(change));
+            let change =
+                self.routing
+                    .insert_with_stale(peer.id, at, self.maintenance.stale_timeout);
+            self.record_routing(change, outcome);
             return;
         }
 
@@ -771,11 +1063,13 @@ impl Core {
         });
 
         self.note_peer_success(peer.id);
-        let change = self.routing.insert(peer.id, at);
-        outcome.decisions.push(Decision::Routing(change));
+        let change = self
+            .routing
+            .insert_with_stale(peer.id, at, self.maintenance.stale_timeout);
+        self.record_routing(change, outcome);
     }
 
-    fn begin_dial(&mut self, peer: EndpointAddr, at: Tick, outcome: &mut Outcome) {
+    fn begin_dial(&mut self, peer: EndpointAddr, at: Duration, outcome: &mut Outcome) {
         let dial = self.allocate_dial();
         let timer = self.allocate_timer();
         let fire_at = at.saturating_add(self.connect_timeout);
@@ -799,7 +1093,7 @@ impl Core {
         outcome.decisions.push(Decision::DialStarted { dial, peer });
     }
 
-    fn pump_queries(&mut self, at: Tick, outcome: &mut Outcome) {
+    fn pump_queries(&mut self, at: Duration, outcome: &mut Outcome) {
         let ids: Vec<QueryId> = self.queries.keys().copied().collect();
         for query_id in ids {
             self.pump_query(query_id, at, outcome);
@@ -818,7 +1112,7 @@ impl Core {
         }
     }
 
-    fn pump_query(&mut self, query_id: QueryId, at: Tick, outcome: &mut Outcome) {
+    fn pump_query(&mut self, query_id: QueryId, at: Duration, outcome: &mut Outcome) {
         loop {
             let Some(query) = self.queries.get(&query_id) else {
                 return;
@@ -840,21 +1134,29 @@ impl Core {
 
             if self.has_session(node) {
                 let request = self.allocate_request();
+                let kind = RequestKind::FindNode { target };
                 self.queries
                     .get_mut(&query_id)
                     .expect("query exists")
                     .start_request(request, node);
-                self.requests.insert(request, (query_id, node));
+                self.requests.insert(
+                    request,
+                    PendingRequest {
+                        peer: node,
+                        kind: kind.clone(),
+                        owner: RequestOwner::Query(query_id),
+                    },
+                );
                 outcome.effects.push(Effect::SendRequest {
                     request,
                     to: peer,
-                    target,
+                    kind: kind.clone(),
                 });
-                self.schedule_request_timer(at, query_id, request, outcome);
+                self.schedule_request_timer(at, request, outcome);
                 outcome.decisions.push(Decision::RequestStarted {
                     request,
                     peer: node,
-                    target,
+                    kind,
                 });
             } else {
                 self.queries
@@ -866,16 +1168,10 @@ impl Core {
         }
     }
 
-    fn schedule_request_timer(
-        &mut self,
-        at: Tick,
-        query: QueryId,
-        request: RequestId,
-        outcome: &mut Outcome,
-    ) {
+    fn schedule_request_timer(&mut self, at: Duration, request: RequestId, outcome: &mut Outcome) {
         let timer = self.allocate_timer();
         self.timers
-            .insert(timer, TimerPurpose::RequestTimeout { query, request });
+            .insert(timer, TimerPurpose::RequestTimeout { request });
         self.request_timers.insert(request, timer);
         outcome.effects.push(Effect::ScheduleTimer {
             timer,
@@ -926,18 +1222,27 @@ impl Core {
         if *failures < FAILURE_THRESHOLD {
             return;
         }
-        self.failures.remove(&id);
         let Some(bucket) = self.routing.bucket_index(id) else {
             return;
         };
         if self.routing.remove(id).is_some() {
-            outcome
-                .decisions
-                .push(Decision::Routing(RoutingChange::Removed {
+            self.record_routing(
+                RoutingChange::Removed {
                     id,
                     bucket: u8::try_from(bucket).expect("bucket index is below 256"),
-                }));
+                },
+                outcome,
+            );
         }
+    }
+
+    fn record_routing(&mut self, change: RoutingChange, outcome: &mut Outcome) {
+        if let RoutingChange::Removed { id, .. } | RoutingChange::Replaced { evicted: id, .. } =
+            change
+        {
+            self.failures.remove(&id);
+        }
+        outcome.decisions.push(Decision::Routing(change));
     }
 
     fn has_session(&self, id: EndpointId) -> bool {
@@ -980,8 +1285,44 @@ mod tests {
     use super::*;
     use iroh_base::SecretKey;
 
+    fn ms(value: u64) -> Duration {
+        Duration::from_millis(value)
+    }
+
     fn identity(byte: u8) -> EndpointId {
         SecretKey::from_bytes(&[byte; 32]).public()
+    }
+
+    fn config_core(
+        identity: EndpointId,
+        connect_timeout: u64,
+        request_timeout: u64,
+        k: usize,
+        alpha: usize,
+    ) -> Core {
+        Core::with_config(identity, ms(connect_timeout), ms(request_timeout), k, alpha)
+    }
+
+    fn params_core(identity: EndpointId, connect_timeout: u64, k: usize, alpha: usize) -> Core {
+        Core::with_params(identity, ms(connect_timeout), k, alpha)
+    }
+
+    fn maintenance_core(
+        identity: EndpointId,
+        connect_timeout: u64,
+        request_timeout: u64,
+        k: usize,
+        alpha: usize,
+        maintenance: MaintenanceConfig,
+    ) -> Core {
+        Core::with_maintenance(
+            identity,
+            ms(connect_timeout),
+            ms(request_timeout),
+            k,
+            alpha,
+            maintenance,
+        )
     }
 
     fn peer(byte: u8) -> EndpointAddr {
@@ -990,10 +1331,13 @@ mod tests {
 
     #[test]
     fn connect_schedules_dial_and_timeout_then_establishes_session() {
-        let mut core = Core::new(identity(0x01), 30);
+        let mut core = Core::new(identity(0x01), ms(30));
         let peer = peer(0x02);
 
-        let outcome = core.step(100, Input::Command(Command::Connect { peer: peer.clone() }));
+        let outcome = core.step(
+            ms(100),
+            Input::Command(Command::Connect { peer: peer.clone() }),
+        );
         assert_eq!(
             outcome.effects,
             vec![
@@ -1003,14 +1347,14 @@ mod tests {
                 },
                 Effect::ScheduleTimer {
                     timer: TimerId(1),
-                    at: 130
+                    at: ms(130)
                 },
             ]
         );
         assert!(core.dial(DialId(1)).is_some());
 
         let outcome = core.step(
-            120,
+            ms(120),
             Input::Observation(Observation::DialFinished {
                 dial: DialId(1),
                 result: DialResult::Connected,
@@ -1032,12 +1376,12 @@ mod tests {
         let (session_id, session) = core.sessions().next().unwrap();
         assert_eq!(session_id, SessionId(1));
         assert_eq!(session.peer(), &peer);
-        assert_eq!(session.established_at(), 120);
+        assert_eq!(session.established_at(), ms(120));
         assert_eq!(session.origin(), SessionOrigin::Outbound);
         assert!(core.routing().get(peer.id).is_some());
 
         let outcome = core.step(
-            130,
+            ms(130),
             Input::Observation(Observation::TimerFired { timer: TimerId(1) }),
         );
         assert!(outcome.effects.is_empty());
@@ -1052,12 +1396,15 @@ mod tests {
 
     #[test]
     fn timeout_cancels_dial_and_ignores_late_result() {
-        let mut core = Core::new(identity(0x01), 10);
+        let mut core = Core::new(identity(0x01), ms(10));
         let peer = peer(0x02);
 
-        core.step(5, Input::Command(Command::Connect { peer: peer.clone() }));
+        core.step(
+            ms(5),
+            Input::Command(Command::Connect { peer: peer.clone() }),
+        );
         let outcome = core.step(
-            15,
+            ms(15),
             Input::Observation(Observation::TimerFired { timer: TimerId(1) }),
         );
 
@@ -1075,7 +1422,7 @@ mod tests {
         assert!(core.dial(DialId(1)).is_none());
 
         let outcome = core.step(
-            16,
+            ms(16),
             Input::Observation(Observation::DialFinished {
                 dial: DialId(1),
                 result: DialResult::Connected,
@@ -1094,10 +1441,10 @@ mod tests {
 
     #[test]
     fn failed_dial_cancels_timeout() {
-        let mut core = Core::new(identity(0x01), 10);
-        core.step(0, Input::Command(Command::Connect { peer: peer(0x02) }));
+        let mut core = Core::new(identity(0x01), ms(10));
+        core.step(ms(0), Input::Command(Command::Connect { peer: peer(0x02) }));
         let outcome = core.step(
-            3,
+            ms(3),
             Input::Observation(Observation::DialFinished {
                 dial: DialId(1),
                 result: DialResult::Failed,
@@ -1115,11 +1462,11 @@ mod tests {
 
     #[test]
     fn confirmed_inbound_session_is_routed_and_has_a_contact() {
-        let mut core = Core::new(identity(0x01), 10);
+        let mut core = Core::new(identity(0x01), ms(10));
         let peer = peer(0x03);
 
         let outcome = core.step(
-            40,
+            ms(40),
             Input::Observation(Observation::InboundSessionConfirmed { peer: peer.clone() }),
         );
         assert!(outcome.effects.is_empty());
@@ -1145,18 +1492,18 @@ mod tests {
 
     #[test]
     fn returned_contacts_are_dialed_but_not_routed_until_confirmed() {
-        let mut core = Core::new(identity(0x01), 10);
+        let mut core = Core::new(identity(0x01), ms(10));
         let provider = peer(0x02);
         let candidate = peer(0x03);
 
         core.step(
-            0,
+            ms(0),
             Input::Observation(Observation::InboundSessionConfirmed {
                 peer: provider.clone(),
             }),
         );
         let started = core.step(
-            1,
+            ms(1),
             Input::Command(Command::Bootstrap {
                 seeds: vec![provider.clone()],
             }),
@@ -1174,11 +1521,13 @@ mod tests {
         );
 
         let bootstrap_query = core.step(
-            2,
+            ms(2),
             Input::Observation(Observation::ResponseReceived {
                 request: RequestId::new(1),
                 from: provider.clone(),
-                contacts: vec![candidate.clone()],
+                kind: ResponseKind::FindNode {
+                    contacts: vec![candidate.clone()],
+                },
             }),
         );
 
@@ -1194,6 +1543,9 @@ mod tests {
                 .contains(&Decision::RequestCompleted {
                     request: RequestId::new(1),
                     from: provider.id,
+                    kind: RequestKind::FindNode {
+                        target: Target::from(identity(0x01)),
+                    },
                     contacts: 1,
                 })
         );
@@ -1201,18 +1553,18 @@ mod tests {
 
     #[test]
     fn mismatched_response_does_not_disturb_in_flight_request() {
-        let mut core = Core::new(identity(0x01), 10);
+        let mut core = Core::new(identity(0x01), ms(10));
         let provider = peer(0x02);
         let attacker = peer(0x03);
 
-        for (at, peer) in [(0, provider.clone()), (1, attacker.clone())] {
+        for (at, peer) in [(ms(0), provider.clone()), (ms(1), attacker.clone())] {
             core.step(
                 at,
                 Input::Observation(Observation::InboundSessionConfirmed { peer }),
             );
         }
         let started = core.step(
-            2,
+            ms(2),
             Input::Command(Command::Bootstrap {
                 seeds: vec![provider.clone()],
             }),
@@ -1224,11 +1576,11 @@ mod tests {
         assert_eq!(started_query, Some(RequestId::new(1)));
 
         let forged = core.step(
-            3,
+            ms(3),
             Input::Observation(Observation::ResponseReceived {
                 request: RequestId::new(1),
                 from: attacker,
-                contacts: vec![],
+                kind: ResponseKind::FindNode { contacts: vec![] },
             }),
         );
         assert!(forged.decisions.contains(&Decision::RequestIgnored {
@@ -1242,16 +1594,19 @@ mod tests {
         );
 
         let real = core.step(
-            4,
+            ms(4),
             Input::Observation(Observation::ResponseReceived {
                 request: RequestId::new(1),
                 from: provider.clone(),
-                contacts: vec![],
+                kind: ResponseKind::FindNode { contacts: vec![] },
             }),
         );
         assert!(real.decisions.contains(&Decision::RequestCompleted {
             request: RequestId::new(1),
             from: provider.id,
+            kind: RequestKind::FindNode {
+                target: Target::from(identity(0x01)),
+            },
             contacts: 0,
         }));
         assert!(core.snapshot().queries.is_empty());
@@ -1259,17 +1614,17 @@ mod tests {
 
     #[test]
     fn alpha_limits_concurrent_queries_independently_of_k() {
-        let mut core = Core::with_params(identity(0x01), 10, 5, 2);
+        let mut core = params_core(identity(0x01), 10, 5, 2);
         let peers: Vec<_> = (0..4).map(|index| peer(0x10 + index)).collect();
 
         for peer in &peers {
             core.step(
-                0,
+                ms(0),
                 Input::Observation(Observation::InboundSessionConfirmed { peer: peer.clone() }),
             );
         }
         let started = core.step(
-            1,
+            ms(1),
             Input::Command(Command::Bootstrap {
                 seeds: peers.clone(),
             }),
@@ -1287,11 +1642,11 @@ mod tests {
 
         let (request, from) = sent[0];
         let responded = core.step(
-            2,
+            ms(2),
             Input::Observation(Observation::ResponseReceived {
                 request,
                 from: EndpointAddr::new(from),
-                contacts: vec![],
+                kind: ResponseKind::FindNode { contacts: vec![] },
             }),
         );
         let next: Vec<_> = responded
@@ -1311,14 +1666,14 @@ mod tests {
     fn find_node_completes_with_closest_k_and_includes_unrequested_source() {
         let source = identity(0x01);
         let target_peer = identity(0x02);
-        let mut core = Core::with_params(source, 10, 3, 1);
+        let mut core = params_core(source, 10, 3, 1);
         core.step(
-            0,
+            ms(0),
             Input::Observation(Observation::InboundSessionConfirmed { peer: peer(0x02) }),
         );
 
         let started = core.step(
-            1,
+            ms(1),
             Input::Command(Command::FindNode {
                 target: Target::from(target_peer),
             }),
@@ -1338,11 +1693,11 @@ mod tests {
             .expect("target peer should be requested");
 
         let response = core.step(
-            2,
+            ms(2),
             Input::Observation(Observation::ResponseReceived {
                 request,
                 from: peer(0x02),
-                contacts: vec![],
+                kind: ResponseKind::FindNode { contacts: vec![] },
             }),
         );
         let completed = response
@@ -1364,22 +1719,22 @@ mod tests {
     fn concurrent_find_node_queries_do_not_replace_each_other() {
         let source = identity(0x01);
         let provider = peer(0x02);
-        let mut core = Core::with_params(source, 10, 3, 1);
+        let mut core = params_core(source, 10, 3, 1);
         core.step(
-            0,
+            ms(0),
             Input::Observation(Observation::InboundSessionConfirmed {
                 peer: provider.clone(),
             }),
         );
 
         let first = core.step(
-            1,
+            ms(1),
             Input::Command(Command::FindNode {
                 target: Target::from(provider.id),
             }),
         );
         let second = core.step(
-            2,
+            ms(2),
             Input::Command(Command::FindNode {
                 target: Target::from(provider.id),
             }),
@@ -1410,11 +1765,11 @@ mod tests {
         );
 
         let completed = core.step(
-            3,
+            ms(3),
             Input::Observation(Observation::ResponseReceived {
                 request: first_query,
                 from: provider.clone(),
-                contacts: vec![],
+                kind: ResponseKind::FindNode { contacts: vec![] },
             }),
         );
         assert!(completed.decisions.iter().any(|decision| matches!(
@@ -1432,16 +1787,16 @@ mod tests {
         let source = identity(0x01);
         let near = peer(0x02);
         let next = peer(0x03);
-        let mut core = Core::with_config(source, 10, 5, 2, 1);
+        let mut core = config_core(source, 10, 5, 2, 1);
         for provider in [near.clone(), next.clone()] {
             core.step(
-                0,
+                ms(0),
                 Input::Observation(Observation::InboundSessionConfirmed { peer: provider }),
             );
         }
 
         let started = core.step(
-            1,
+            ms(1),
             Input::Command(Command::FindNode {
                 target: Target::from(near.id),
             }),
@@ -1456,13 +1811,13 @@ mod tests {
             .unwrap();
 
         let timed_out = core.step(
-            6,
+            ms(6),
             Input::Observation(Observation::TimerFired { timer: TimerId(1) }),
         );
         assert!(timed_out.decisions.iter().any(|decision| matches!(
             decision,
             Decision::RequestTimedOut { query, request, peer }
-                if *query == QueryId::new(1)
+                if *query == Some(QueryId::new(1))
                     && *request == first_query
                     && *peer == near.id
         )));
@@ -1476,11 +1831,11 @@ mod tests {
             .expect("query should try the next closest node after timeout");
 
         let completed = core.step(
-            7,
+            ms(7),
             Input::Observation(Observation::ResponseReceived {
                 request: second_query,
                 from: next.clone(),
-                contacts: vec![],
+                kind: ResponseKind::FindNode { contacts: vec![] },
             }),
         );
         let closest = completed
@@ -1500,14 +1855,14 @@ mod tests {
     fn repeated_request_timeouts_evict_a_stale_route() {
         let source = identity(0x01);
         let peer = peer(0x02);
-        let mut core = Core::with_config(source, 10, 5, 3, 1);
+        let mut core = config_core(source, 10, 5, 3, 1);
         core.step(
-            0,
+            ms(0),
             Input::Observation(Observation::InboundSessionConfirmed { peer: peer.clone() }),
         );
         assert!(core.routing().get(peer.id).is_some());
 
-        for (start, timer) in [(1, TimerId(1)), (7, TimerId(2))] {
+        for (start, timer) in [(ms(1), TimerId(1)), (ms(7), TimerId(2))] {
             core.step(
                 start,
                 Input::Command(Command::FindNode {
@@ -1515,7 +1870,7 @@ mod tests {
                 }),
             );
             let outcome = core.step(
-                start + 5,
+                start.saturating_add(ms(5)),
                 Input::Observation(Observation::TimerFired { timer }),
             );
             assert!(
@@ -1524,7 +1879,7 @@ mod tests {
                     .iter()
                     .any(|decision| matches!(decision, Decision::RequestTimedOut { .. }))
             );
-            if start == 1 {
+            if start == ms(1) {
                 assert!(core.routing().get(peer.id).is_some());
             } else {
                 assert!(core.routing().get(peer.id).is_none());
@@ -1536,7 +1891,7 @@ mod tests {
         }
 
         let outcome = core.step(
-            13,
+            ms(13),
             Input::Command(Command::FindNode {
                 target: Target::from(peer.id),
             }),
@@ -1551,9 +1906,9 @@ mod tests {
     #[test]
     fn find_node_with_empty_routing_table_completes_with_source() {
         let source = identity(0x01);
-        let mut core = Core::new(source, 10);
+        let mut core = Core::new(source, ms(10));
         let outcome = core.step(
-            0,
+            ms(0),
             Input::Command(Command::FindNode {
                 target: Target::from(identity(0x02)),
             }),
@@ -1571,13 +1926,336 @@ mod tests {
         assert_eq!(closest[0].id, source);
     }
 
+    fn maintenance(
+        refresh_interval: u64,
+        ping_interval: u64,
+        stale_timeout: u64,
+        ping_backoff: u64,
+    ) -> MaintenanceConfig {
+        MaintenanceConfig {
+            refresh_interval: ms(refresh_interval),
+            ping_interval: ms(ping_interval),
+            stale_timeout: ms(stale_timeout),
+            ping_backoff: ms(ping_backoff),
+        }
+    }
+
+    #[test]
+    fn maintenance_pings_live_routes_and_answers_incoming_pings() {
+        let source = identity(0x01);
+        let remote = peer(0x02);
+        let mut core = maintenance_core(source, 10, 50, 8, 3, maintenance(1000, 5, 100, 0));
+        core.step(
+            ms(0),
+            Input::Observation(Observation::InboundSessionConfirmed {
+                peer: remote.clone(),
+            }),
+        );
+
+        let pinged = core.step(ms(5), Input::Command(Command::Maintain));
+        let ping_request = pinged
+            .effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::SendRequest {
+                    request,
+                    kind: RequestKind::Ping,
+                    to,
+                } if to.id == remote.id => Some(*request),
+                _ => None,
+            })
+            .expect("maintenance should send a ping request");
+        assert!(pinged.decisions.contains(&Decision::RequestStarted {
+            request: ping_request,
+            peer: remote.id,
+            kind: RequestKind::Ping,
+        }));
+
+        let answered = core.step(
+            ms(6),
+            Input::Observation(Observation::ResponseReceived {
+                request: RequestId::new(1),
+                from: remote.clone(),
+                kind: ResponseKind::Ping,
+            }),
+        );
+        assert!(answered.decisions.contains(&Decision::RequestCompleted {
+            request: RequestId::new(1),
+            from: remote.id,
+            kind: RequestKind::Ping,
+            contacts: 0,
+        }));
+        assert_eq!(core.routing().get(remote.id).unwrap().last_seen(), ms(6));
+
+        let inbound = core.step(
+            ms(7),
+            Input::Observation(Observation::RequestReceived {
+                request: RequestId::new(9),
+                from: remote.clone(),
+                kind: RequestKind::Ping,
+            }),
+        );
+        assert!(inbound.effects.contains(&Effect::SendResponse {
+            request: RequestId::new(9),
+            to: remote.clone(),
+            kind: ResponseKind::Ping,
+        }));
+        assert!(inbound.decisions.contains(&Decision::RequestAnswered {
+            request: RequestId::new(9),
+            from: remote.id,
+            kind: RequestKind::Ping,
+            contacts: 0,
+        }));
+        assert_eq!(core.routing().get(remote.id).unwrap().last_seen(), ms(7));
+    }
+
+    #[test]
+    fn maintenance_purges_stale_routes_and_probe_timeouts_evict_after_threshold() {
+        let source = identity(0x01);
+        let stale = peer(0x02);
+        let mut core = maintenance_core(source, 10, 50, 8, 3, maintenance(1000, 5, 10, 0));
+        core.step(
+            ms(0),
+            Input::Observation(Observation::InboundSessionConfirmed {
+                peer: stale.clone(),
+            }),
+        );
+        let purged = core.step(ms(11), Input::Command(Command::Maintain));
+        assert!(
+            purged
+                .decisions
+                .contains(&Decision::Routing(RoutingChange::Removed {
+                    id: stale.id,
+                    bucket: core.routing().bucket_index(stale.id).unwrap_or(0) as u8,
+                }))
+        );
+        assert!(core.routing().get(stale.id).is_none());
+
+        let remote = peer(0x03);
+        let mut core = maintenance_core(source, 10, 10, 8, 3, maintenance(1000, 5, 1000, 0));
+        core.step(
+            ms(0),
+            Input::Observation(Observation::InboundSessionConfirmed {
+                peer: remote.clone(),
+            }),
+        );
+        let pinged = core.step(ms(5), Input::Command(Command::Maintain));
+        assert!(pinged.effects.iter().any(|effect| matches!(
+            effect,
+            Effect::SendRequest {
+                kind: RequestKind::Ping,
+                ..
+            }
+        )));
+        let first_timeout = core.step(
+            ms(15),
+            Input::Observation(Observation::TimerFired { timer: TimerId(1) }),
+        );
+        assert!(first_timeout.decisions.iter().any(|decision| matches!(
+            decision,
+            Decision::RequestTimedOut {
+                query: None,
+                request,
+                peer,
+            } if *request == RequestId::new(1) && *peer == remote.id
+        )));
+        assert!(core.routing().get(remote.id).is_some());
+
+        let pinged_again = core.step(ms(16), Input::Command(Command::Maintain));
+        let second_request = pinged_again
+            .effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::SendRequest {
+                    request,
+                    kind: RequestKind::Ping,
+                    ..
+                } => Some(*request),
+                _ => None,
+            })
+            .expect("second maintenance ping should be sent");
+        assert_ne!(second_request, RequestId::new(1));
+        let second_timeout = core.step(
+            ms(26),
+            Input::Observation(Observation::TimerFired { timer: TimerId(2) }),
+        );
+        assert!(second_timeout.decisions.iter().any(|decision| matches!(
+            decision,
+            Decision::RequestTimedOut {
+                query: None,
+                request,
+                peer,
+            } if *request == second_request && *peer == remote.id
+        )));
+        assert!(core.routing().get(remote.id).is_none());
+        assert!(second_timeout.decisions.iter().any(|decision| matches!(
+            decision,
+            Decision::Routing(RoutingChange::Removed { id, .. }) if *id == remote.id
+        )));
+    }
+
+    #[test]
+    fn maintenance_refreshes_on_interval_and_rebootstraps_an_empty_table() {
+        let source = identity(0x01);
+        let remote = peer(0x02);
+        let mut core = maintenance_core(source, 10, 10, 8, 3, maintenance(20, 1000, 1000, 0));
+        core.step(
+            ms(0),
+            Input::Observation(Observation::InboundSessionConfirmed {
+                peer: remote.clone(),
+            }),
+        );
+
+        let not_due = core.step(ms(19), Input::Command(Command::Maintain));
+        assert!(not_due.effects.is_empty());
+        let due = core.step(ms(20), Input::Command(Command::Maintain));
+        assert!(due.decisions.iter().any(|decision| matches!(
+            decision,
+            Decision::QueryStarted { target, seeds: 1, .. }
+                if *target == Target::from(source)
+        )));
+        assert!(due.effects.iter().any(|effect| matches!(
+            effect,
+            Effect::SendRequest {
+                kind: RequestKind::FindNode { target },
+                ..
+            } if *target == Target::from(source)
+        )));
+
+        let mut bootstrapping =
+            maintenance_core(source, 10, 10, 8, 3, maintenance(1000, 1000, 1000, 0));
+        bootstrapping.step(
+            ms(0),
+            Input::Command(Command::Bootstrap {
+                seeds: vec![remote.clone()],
+            }),
+        );
+        bootstrapping.step(
+            ms(10),
+            Input::Observation(Observation::TimerFired { timer: TimerId(1) }),
+        );
+        assert!(bootstrapping.routing().is_empty());
+        assert!(!bootstrapping.has_active_queries());
+
+        let repopulated = bootstrapping.step(ms(11), Input::Command(Command::Maintain));
+        assert!(repopulated.decisions.iter().any(|decision| matches!(
+            decision,
+            Decision::QueryStarted { target, seeds: 1, .. }
+                if *target == Target::from(source)
+        )));
+        assert!(repopulated.effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Dial { peer, .. } if peer.id == remote.id
+        )));
+    }
+
+    #[test]
+    fn stale_routes_are_replaced_when_a_full_bucket_receives_a_new_confirmed_peer() {
+        let source = identity(0x01);
+        let table = RoutingTable::with_k(source, 2);
+        let bucket = table.bucket_index(identity(2)).unwrap();
+        let candidates: Vec<EndpointAddr> = (2..=255)
+            .map(peer)
+            .filter(|candidate| table.bucket_index(candidate.id) == Some(bucket))
+            .take(3)
+            .collect();
+        assert_eq!(candidates.len(), 3);
+        let mut core = maintenance_core(source, 10, 100, 2, 3, maintenance(1000, 1000, 10, 0));
+        for peer in &candidates[..2] {
+            core.step(
+                ms(0),
+                Input::Observation(Observation::InboundSessionConfirmed { peer: peer.clone() }),
+            );
+        }
+        let replaced = core.step(
+            ms(11),
+            Input::Observation(Observation::InboundSessionConfirmed {
+                peer: candidates[2].clone(),
+            }),
+        );
+        assert!(
+            replaced
+                .decisions
+                .contains(&Decision::Routing(RoutingChange::Replaced {
+                    id: candidates[2].id,
+                    bucket: bucket as u8,
+                    evicted: candidates[0].id,
+                }))
+        );
+        assert!(core.routing().get(candidates[0].id).is_none());
+        assert!(core.routing().get(candidates[1].id).is_some());
+        assert!(core.routing().get(candidates[2].id).is_some());
+    }
+
+    #[test]
+    fn mismatched_response_kind_does_not_disturb_in_flight_request() {
+        let source = identity(0x01);
+        let remote = peer(0x02);
+        let mut core = config_core(source, 10, 100, 8, 3);
+        core.step(
+            ms(0),
+            Input::Observation(Observation::InboundSessionConfirmed {
+                peer: remote.clone(),
+            }),
+        );
+        let started = core.step(
+            ms(1),
+            Input::Command(Command::FindNode {
+                target: Target::from(remote.id),
+            }),
+        );
+        let request = started
+            .effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::SendRequest { request, .. } => Some(*request),
+                _ => None,
+            })
+            .unwrap();
+        let ignored = core.step(
+            ms(2),
+            Input::Observation(Observation::ResponseReceived {
+                request,
+                from: remote.clone(),
+                kind: ResponseKind::Ping,
+            }),
+        );
+        assert!(ignored.decisions.contains(&Decision::RequestIgnored {
+            request,
+            from: remote.id,
+            reason: RequestIgnoreReason::KindMismatch,
+        }));
+        assert_eq!(core.snapshot().queries[0].in_flight, vec![request]);
+
+        let completed = core.step(
+            ms(3),
+            Input::Observation(Observation::ResponseReceived {
+                request,
+                from: remote.clone(),
+                kind: ResponseKind::FindNode { contacts: vec![] },
+            }),
+        );
+        assert!(completed.decisions.iter().any(|decision| matches!(
+            decision,
+            Decision::RequestCompleted {
+                request: completed_request,
+                kind: RequestKind::FindNode { .. },
+                contacts: 0,
+                ..
+            } if *completed_request == request
+        )));
+        assert!(core.snapshot().queries.is_empty());
+    }
+
     #[test]
     fn ids_are_deterministic_and_local_to_the_core() {
-        let mut first = Core::new(identity(0x01), 10);
-        let mut second = Core::new(identity(0x02), 10);
+        let mut first = Core::new(identity(0x01), ms(10));
+        let mut second = Core::new(identity(0x02), ms(10));
 
-        let first_outcome = first.step(0, Input::Command(Command::Connect { peer: peer(0x03) }));
-        let second_outcome = second.step(0, Input::Command(Command::Connect { peer: peer(0x04) }));
+        let first_outcome =
+            first.step(ms(0), Input::Command(Command::Connect { peer: peer(0x03) }));
+        let second_outcome =
+            second.step(ms(0), Input::Command(Command::Connect { peer: peer(0x04) }));
 
         for outcome in [first_outcome, second_outcome] {
             let dials: Vec<_> = outcome

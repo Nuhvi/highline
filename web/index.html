@@ -39,16 +39,16 @@
           <span>Alpha <span class="keep-case">α</span></span>
           <input id="alpha" type="number" min="1" max="64" step="1" value="3">
         </label>
-        <label title="Initial seed nodes brought online at tick 0; every later node bootstraps from this set">
+        <label title="Initial seed nodes brought online at time zero; every later node bootstraps from this set">
           <span>Seed nodes</span>
           <input id="seeds" type="number" min="1" max="10" step="1" value="3">
         </label>
-        <label title="Maximum random delivery delay added to each network leg">
-          <span>Jitter</span>
+        <label title="Maximum random whole-millisecond delay added to each network leg">
+          <span>Jitter ms</span>
           <input id="jitter" type="number" min="0" max="1000" step="1" value="0">
         </label>
-        <label title="Extra one-way delay applied to replies; makes request and response paths asymmetric">
-          <span>Reply delay</span>
+        <label title="Extra one-way delay in milliseconds applied to replies; makes request and response paths asymmetric">
+          <span>Reply delay ms</span>
           <input id="reply-delay" type="number" min="0" max="1000" step="1" value="0">
         </label>
         <label title="Deterministic percentage of logical deliveries dropped">
@@ -68,7 +68,7 @@
           <input id="sweep-runs" type="number" min="1" max="16" step="1" value="1">
         </label>
         <label>
-          <span>Latency</span>
+          <span>Latency ms</span>
           <input id="latency" type="number" min="1" max="100" step="1" value="5">
         </label>
         <button id="run" type="submit">Run simulation</button>
@@ -81,8 +81,8 @@
 
     <section class="stats" aria-label="Simulation summary">
       <article class="stat">
-        <span class="stat-label">Virtual tick</span>
-        <strong id="stat-tick">–</strong>
+        <span class="stat-label">Virtual time</span>
+        <strong id="stat-time">–</strong>
       </article>
       <article class="stat">
         <span class="stat-label">Visible nodes</span>

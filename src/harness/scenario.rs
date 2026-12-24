@@ -12,7 +12,17 @@ use serde::{Deserialize, Serialize};
 
 use super::sim::{ActorId, World, WorldConfig, WorldError, identity_from_seed};
 use crate::core::{Command, Decision};
-use crate::{Distance, Target, Tick};
+use std::time::Duration;
+
+use crate::{Distance, Target};
+
+const fn ms(value: u64) -> Duration {
+    Duration::from_millis(value)
+}
+
+fn scale(interval: Duration, count: usize) -> Duration {
+    interval.saturating_mul(u32::try_from(count).unwrap_or(u32::MAX))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ScenarioKind {
@@ -55,11 +65,11 @@ pub struct ScenarioConfig {
     pub kind: ScenarioKind,
     pub nodes: usize,
     pub seeds: usize,
-    pub latency: Tick,
-    pub reply_delay: Tick,
-    pub jitter: Tick,
+    pub latency: Duration,
+    pub reply_delay: Duration,
+    pub jitter: Duration,
     pub schedule_seed: u64,
-    pub request_timeout: Tick,
+    pub request_timeout: Duration,
     pub loss_per_mille: u16,
     pub duplicate_per_mille: u16,
     /// Number of schedule seeds evaluated by the web convergence report.
@@ -67,7 +77,7 @@ pub struct ScenarioConfig {
     pub k: usize,
     pub alpha: usize,
     /// Spacing between scheduled join/rejoin events.
-    pub join_interval: Tick,
+    pub join_interval: Duration,
 }
 
 impl ScenarioConfig {
@@ -76,17 +86,17 @@ impl ScenarioConfig {
             kind,
             nodes,
             seeds,
-            latency: 5,
-            reply_delay: 0,
-            jitter: 0,
+            latency: ms(5),
+            reply_delay: Duration::ZERO,
+            jitter: Duration::ZERO,
             schedule_seed: 0,
-            request_timeout: 100,
+            request_timeout: ms(100),
             loss_per_mille: 0,
             duplicate_per_mille: 0,
             sweep_runs: 1,
             k: 8,
             alpha: 3,
-            join_interval: 4,
+            join_interval: ms(4),
         };
         config.normalize();
         config
@@ -105,9 +115,10 @@ impl ScenarioConfig {
             k: self.k,
             alpha: self.alpha,
             request_timeout: self.request_timeout,
-            order: if self.jitter == 0
+            maintenance: crate::core::MaintenanceConfig::default(),
+            order: if self.jitter.is_zero()
                 && self.schedule_seed == 0
-                && self.reply_delay == 0
+                && self.reply_delay.is_zero()
                 && self.loss_per_mille == 0
                 && self.duplicate_per_mille == 0
             {
@@ -120,14 +131,15 @@ impl ScenarioConfig {
         }
     }
 
-    fn settle_pad(&self) -> Tick {
+    fn settle_pad(&self) -> Duration {
         self.request_timeout
-            + self
-                .latency
-                .saturating_add(self.reply_delay)
-                .saturating_mul(8)
-            + self.jitter
-            + 20
+            .saturating_add(
+                self.latency
+                    .saturating_add(self.reply_delay)
+                    .saturating_mul(8),
+            )
+            .saturating_add(self.jitter)
+            .saturating_add(ms(20))
     }
 }
 
@@ -149,7 +161,7 @@ pub enum ActionKind {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScheduledAction {
-    pub at: Tick,
+    pub at: Duration,
     pub actor: usize,
     pub action: ActionKind,
 }
@@ -196,7 +208,7 @@ impl Scenario {
         self.actors[index].identity.into()
     }
 
-    fn schedule_online(&mut self, at: Tick, actor: usize, online: bool) {
+    fn schedule_online(&mut self, at: Duration, actor: usize, online: bool) {
         self.actions.push(ScheduledAction {
             at,
             actor,
@@ -204,7 +216,7 @@ impl Scenario {
         });
     }
 
-    fn schedule_command(&mut self, at: Tick, actor: usize, command: Command) {
+    fn schedule_command(&mut self, at: Duration, actor: usize, command: Command) {
         self.actions.push(ScheduledAction {
             at,
             actor,
@@ -212,7 +224,7 @@ impl Scenario {
         });
     }
 
-    fn schedule_bootstrap(&mut self, at: Tick, actor: usize, contacts: &[usize]) {
+    fn schedule_bootstrap(&mut self, at: Duration, actor: usize, contacts: &[usize]) {
         let command = Command::Bootstrap {
             seeds: contacts.iter().map(|index| self.peer(*index)).collect(),
         };
@@ -220,39 +232,45 @@ impl Scenario {
     }
 
     /// Bring non-seed nodes online one at a time, each bootstrapping from the
-    /// initial seed set. Seeds bootstrap among themselves at tick zero.
-    fn schedule_bootstrap_network(&mut self, first_member: usize, start_at: Tick) {
+    /// initial seed set. Seeds bootstrap among themselves at time zero.
+    fn schedule_bootstrap_network(&mut self, first_member: usize, start_at: Duration) {
         let seeds = self.config.seeds;
         for actor in 1..seeds {
-            self.schedule_bootstrap(0, actor, &(0..actor).collect::<Vec<_>>());
+            self.schedule_bootstrap(Duration::ZERO, actor, &(0..actor).collect::<Vec<_>>());
         }
         for actor in first_member..self.config.nodes {
-            let join_at = start_at + (actor - first_member) as Tick * self.config.join_interval;
+            let join_at =
+                start_at.saturating_add(scale(self.config.join_interval, actor - first_member));
             self.schedule_online(join_at, actor, true);
-            self.schedule_bootstrap(join_at + 1, actor, &(0..seeds).collect::<Vec<_>>());
+            self.schedule_bootstrap(
+                join_at.saturating_add(ms(1)),
+                actor,
+                &(0..seeds).collect::<Vec<_>>(),
+            );
         }
     }
 
     fn build_bootstrap(&mut self) {
-        self.schedule_bootstrap_network(self.config.seeds, 1);
+        self.schedule_bootstrap_network(self.config.seeds, ms(1));
     }
 
     fn build_warm_join(&mut self) {
         let nodes = self.config.nodes;
         let seeds = self.config.seeds;
         let founding = ((nodes * 3) / 4).max(seeds + 1).min(nodes);
-        self.schedule_bootstrap_network(seeds, 1);
+        self.schedule_bootstrap_network(seeds, ms(1));
 
         // The first extra node is part of the founding set, not a late joiner.
         if founding <= seeds {
             return;
         }
-        let late_start =
-            2 + (founding - seeds) as Tick * self.config.join_interval + self.config.settle_pad();
+        let late_start = ms(2)
+            .saturating_add(scale(self.config.join_interval, founding - seeds))
+            .saturating_add(self.config.settle_pad());
         let referrers: Vec<usize> = (seeds..founding).collect();
         let fallback: Vec<usize> = (0..seeds).collect();
         for (offset, actor) in (founding..nodes).enumerate() {
-            let join_at = late_start + offset as Tick * self.config.join_interval;
+            let join_at = late_start.saturating_add(scale(self.config.join_interval, offset));
             let pool = if referrers.is_empty() {
                 &fallback
             } else {
@@ -266,17 +284,17 @@ impl Scenario {
                 vec![first, second]
             };
             self.schedule_online(join_at, actor, true);
-            self.schedule_bootstrap(join_at + 1, actor, &contacts);
+            self.schedule_bootstrap(join_at.saturating_add(ms(1)), actor, &contacts);
         }
     }
 
     fn build_churn_rejoin(&mut self) {
         let nodes = self.config.nodes;
         let seeds = self.config.seeds;
-        self.schedule_bootstrap_network(seeds, 1);
-        let build_end = 2 + (nodes - seeds) as Tick * self.config.join_interval;
-        let churn_at = build_end + self.config.settle_pad();
-        let rejoin_at = churn_at + 20;
+        self.schedule_bootstrap_network(seeds, ms(1));
+        let build_end = ms(2).saturating_add(scale(self.config.join_interval, nodes - seeds));
+        let churn_at = build_end.saturating_add(self.config.settle_pad());
+        let rejoin_at = churn_at.saturating_add(ms(20));
 
         // Keep a minority of non-seed actors alive. The initial bootstrap
         // seeds are deliberately among the churned actors for larger runs.
@@ -339,16 +357,24 @@ impl Scenario {
             {
                 contacts.push(offline);
             }
-            self.schedule_bootstrap(rejoin_at + 2 + (offset % 3) as Tick, actor, &contacts);
+            self.schedule_bootstrap(
+                rejoin_at
+                    .saturating_add(ms(2))
+                    .saturating_add(scale(ms(1), offset % 3)),
+                actor,
+                &contacts,
+            );
         }
 
         // Once the live membership has settled again, search from every live
         // actor. This makes post-churn convergence measurable separately from
         // the bootstrap queries that repaired the routes.
-        let sweep_start = rejoin_at + 6 + self.config.settle_pad().max(120);
+        let sweep_start = rejoin_at
+            .saturating_add(ms(6))
+            .saturating_add(self.config.settle_pad().max(ms(120)));
         for (offset, actor) in survivors.iter().chain(returning.iter()).enumerate() {
             self.schedule_command(
-                sweep_start + offset as Tick * 2,
+                sweep_start.saturating_add(scale(ms(2), offset)),
                 *actor,
                 Command::FindNode {
                     target: target_for(*actor),
@@ -360,13 +386,14 @@ impl Scenario {
     fn build_query_sweep(&mut self) {
         let nodes = self.config.nodes;
         let seeds = self.config.seeds;
-        self.schedule_bootstrap_network(seeds, 1);
-        let query_start =
-            2 + (nodes - seeds) as Tick * self.config.join_interval + self.config.settle_pad();
+        self.schedule_bootstrap_network(seeds, ms(1));
+        let query_start = ms(2)
+            .saturating_add(scale(self.config.join_interval, nodes - seeds))
+            .saturating_add(self.config.settle_pad());
         for actor in 0..nodes {
             let target = target_for(actor);
             self.schedule_command(
-                query_start + actor as Tick * 2,
+                query_start.saturating_add(scale(ms(2), actor)),
                 actor,
                 Command::FindNode { target },
             );
@@ -426,9 +453,9 @@ pub fn start(scenario: &Scenario) -> Result<ScenarioRun, WorldError> {
     let mut actor_ids = Vec::with_capacity(scenario.actors.len());
     for actor in &scenario.actors {
         let id = if actor.initial_online {
-            world.add_node(actor.identity, actor.address, 100)
+            world.add_node(actor.identity, actor.address, ms(100))
         } else {
-            world.add_node_offline(actor.identity, actor.address, 100)
+            world.add_node_offline(actor.identity, actor.address, ms(100))
         };
         actor_ids.push(id);
     }
@@ -457,7 +484,7 @@ pub struct QueryMeasurement {
     pub actor: ActorId,
     pub query: crate::core::QueryId,
     pub target: Target,
-    pub completed_at: Tick,
+    pub completed_at: Duration,
     pub returned: Vec<EndpointId>,
     pub expected: Vec<EndpointId>,
     pub hits: usize,
@@ -578,7 +605,7 @@ pub struct SweepSeedResult {
     pub settled: bool,
     pub invariant_violations: usize,
     pub events: usize,
-    pub completed_at: Tick,
+    pub completed_at: Duration,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -676,13 +703,13 @@ mod tests {
 
     fn config(kind: ScenarioKind, nodes: usize) -> ScenarioConfig {
         let mut config = ScenarioConfig::new(kind, nodes, 3);
-        config.latency = 2;
-        config.jitter = 1;
+        config.latency = ms(2);
+        config.jitter = ms(1);
         config.schedule_seed = 11;
-        config.request_timeout = 40;
+        config.request_timeout = ms(40);
         config.k = 6;
         config.alpha = 3;
-        config.join_interval = 2;
+        config.join_interval = ms(2);
         config
     }
 
@@ -720,7 +747,7 @@ mod tests {
                 "actor {index} never came online"
             );
         }
-        let joins: Vec<Tick> = scenario
+        let joins: Vec<Duration> = scenario
             .actions
             .iter()
             .filter(|action| {
@@ -883,7 +910,7 @@ mod tests {
     #[test]
     fn schedule_seed_sweep_reports_convergence_and_reproducibility() {
         let mut sweep_config = config(ScenarioKind::QuerySweep, 20);
-        sweep_config.jitter = 4;
+        sweep_config.jitter = ms(4);
         sweep_config.schedule_seed = 0;
         let seeds = [0, 1, 2, 3, 4];
         let report = sweep_convergence(&sweep_config, &seeds).unwrap();
@@ -917,8 +944,8 @@ mod tests {
     #[test]
     fn lossy_asymmetric_sweep_still_terminates_without_violations() {
         let mut sweep_config = config(ScenarioKind::QuerySweep, 12);
-        sweep_config.jitter = 2;
-        sweep_config.reply_delay = 3;
+        sweep_config.jitter = ms(2);
+        sweep_config.reply_delay = ms(3);
         sweep_config.loss_per_mille = 100;
         sweep_config.duplicate_per_mille = 100;
         let report = sweep_convergence(&sweep_config, &[7, 8, 9]).unwrap();

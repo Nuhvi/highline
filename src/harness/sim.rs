@@ -18,12 +18,12 @@ use iroh_base::{EndpointAddr, EndpointId, SecretKey};
 use serde::{Deserialize, Serialize};
 
 use super::invariants::{self, InvariantViolation};
-use crate::Tick;
 use crate::core::routing::BUCKET_SIZE;
 use crate::core::{
     self, Command, Core, CoreSnapshot, DEFAULT_ALPHA, DEFAULT_REQUEST_TIMEOUT, DialId, Effect,
-    Input, Observation, TimerId,
+    Input, MaintenanceConfig, Observation, TimerId,
 };
+use std::time::Duration;
 
 /// Derive a simulated node identity from a deterministic 32-byte seed.
 ///
@@ -52,7 +52,7 @@ pub struct TraceRecord {
     pub id: u64,
     /// Trace record whose effect caused this event, if any.
     pub cause: Option<u64>,
-    pub at: Tick,
+    pub at: Duration,
     pub actor: ActorId,
     /// Revision of the actor's core after this transition.
     pub revision: u64,
@@ -64,15 +64,17 @@ pub struct TraceRecord {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorldConfig {
     /// Base one-way delay for requests and dial handshakes.
-    pub latency: Tick,
+    pub latency: Duration,
     /// Extra one-way delay applied to responses after the peer receives a
     /// request. Zero keeps request and response paths symmetric.
-    pub reply_delay: Tick,
-    pub jitter: Tick,
+    pub reply_delay: Duration,
+    /// Maximum random delivery jitter, sampled in whole milliseconds.
+    pub jitter: Duration,
     pub seed: u64,
     pub k: usize,
     pub alpha: usize,
-    pub request_timeout: Tick,
+    pub request_timeout: Duration,
+    pub maintenance: MaintenanceConfig,
     pub order: EventOrder,
     /// Deterministic probability that a logical delivery is dropped, in
     /// parts per thousand.
@@ -83,15 +85,16 @@ pub struct WorldConfig {
 }
 
 impl WorldConfig {
-    pub fn new(latency: Tick) -> Self {
+    pub fn new(latency: Duration) -> Self {
         Self {
             latency,
-            reply_delay: 0,
-            jitter: 0,
+            reply_delay: Duration::ZERO,
+            jitter: Duration::ZERO,
             seed: 0,
             k: BUCKET_SIZE,
             alpha: DEFAULT_ALPHA,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            maintenance: MaintenanceConfig::default(),
             order: EventOrder::Fifo,
             loss_per_mille: 0,
             duplicate_per_mille: 0,
@@ -101,9 +104,9 @@ impl WorldConfig {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EventOrder {
-    /// Events due at the same tick are delivered in scheduling order.
+    /// Events due at the same time are delivered in scheduling order.
     Fifo,
-    /// Each delivery gets a seeded priority, so equal-tick events interleave
+    /// Each delivery gets a seeded priority, so equal-time events interleave
     /// differently for different seeds while remaining reproducible.
     Seeded,
 }
@@ -139,7 +142,7 @@ impl Rng {
 /// Serializable state of every actor at a point in time.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorldSnapshot {
-    pub now: Tick,
+    pub now: Duration,
     pub pending_events: usize,
     pub actors: Vec<ActorSnapshot>,
 }
@@ -195,7 +198,7 @@ enum Work {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Queued {
-    at: Tick,
+    at: Duration,
     seq: u64,
     priority: u64,
     actor: ActorId,
@@ -232,7 +235,7 @@ impl Ord for Queued {
 pub struct World {
     config: WorldConfig,
     rng: Rng,
-    now: Tick,
+    now: Duration,
     actors: BTreeMap<ActorId, SimActor>,
     by_peer: BTreeMap<EndpointId, ActorId>,
     events: BinaryHeap<Queued>,
@@ -256,7 +259,7 @@ pub struct World {
 pub struct WorldCheckpoint {
     config: WorldConfig,
     rng: Rng,
-    now: Tick,
+    now: Duration,
     actors: BTreeMap<ActorId, SimActor>,
     by_peer: BTreeMap<EndpointId, ActorId>,
     pending: Vec<Queued>,
@@ -272,12 +275,12 @@ pub struct WorldCheckpoint {
 
 impl World {
     /// Create an empty world with the default K and per-delivery latency.
-    pub fn new(latency: Tick) -> Self {
+    pub fn new(latency: Duration) -> Self {
         Self::with_params(latency, BUCKET_SIZE, DEFAULT_ALPHA)
     }
 
     /// Create an empty world with a simulation-wide K and the default alpha.
-    pub fn with_k(latency: Tick, k: usize) -> Self {
+    pub fn with_k(latency: Duration, k: usize) -> Self {
         Self::with_params(latency, k, DEFAULT_ALPHA)
     }
 
@@ -287,7 +290,7 @@ impl World {
     /// capacity and the final closest set; alpha controls how many requests
     /// each query may have in flight at once. Nodes do not configure them
     /// independently.
-    pub fn with_params(latency: Tick, k: usize, alpha: usize) -> Self {
+    pub fn with_params(latency: Duration, k: usize, alpha: usize) -> Self {
         let mut config = WorldConfig::new(latency);
         config.k = k;
         config.alpha = alpha;
@@ -298,7 +301,7 @@ impl World {
         assert!(config.k > 0, "K must be positive");
         assert!(config.alpha > 0, "alpha must be positive");
         assert!(
-            config.request_timeout > 0,
+            !config.request_timeout.is_zero(),
             "request timeout must be positive"
         );
         assert!(
@@ -312,7 +315,7 @@ impl World {
         Self {
             rng: Rng::new(config.seed),
             config,
-            now: 0,
+            now: Duration::ZERO,
             actors: BTreeMap::new(),
             by_peer: BTreeMap::new(),
             events: BinaryHeap::new(),
@@ -399,7 +402,7 @@ impl World {
         &mut self,
         identity: EndpointId,
         address: IpAddr,
-        connect_timeout: Tick,
+        connect_timeout: Duration,
     ) -> ActorId {
         self.add_node_with_online(identity, address, connect_timeout, true)
     }
@@ -410,7 +413,7 @@ impl World {
         &mut self,
         identity: EndpointId,
         address: IpAddr,
-        connect_timeout: Tick,
+        connect_timeout: Duration,
     ) -> ActorId {
         self.add_node_with_online(identity, address, connect_timeout, false)
     }
@@ -419,7 +422,7 @@ impl World {
         &mut self,
         identity: EndpointId,
         address: IpAddr,
-        connect_timeout: Tick,
+        connect_timeout: Duration,
         online: bool,
     ) -> ActorId {
         let actor = ActorId(self.next_actor);
@@ -431,19 +434,20 @@ impl World {
                 address,
                 peer: identity.into(),
                 online,
-                core: Core::with_config(
+                core: Core::with_maintenance(
                     identity,
                     connect_timeout,
                     self.config.request_timeout,
                     self.config.k,
                     self.config.alpha,
+                    self.config.maintenance,
                 ),
             },
         );
         actor
     }
 
-    pub fn now(&self) -> Tick {
+    pub fn now(&self) -> Duration {
         self.now
     }
 
@@ -501,7 +505,7 @@ impl World {
     pub fn command(
         &mut self,
         actor: ActorId,
-        at: Tick,
+        at: Duration,
         command: Command,
     ) -> Result<(), WorldError> {
         if !self.actors.contains_key(&actor) {
@@ -516,7 +520,12 @@ impl World {
     /// An offline actor receives no network inputs. Its local timers continue
     /// to run so pending dials and requests reach their deadlines rather than
     /// leaving dangling protocol state when it returns.
-    pub fn set_online(&mut self, actor: ActorId, at: Tick, online: bool) -> Result<(), WorldError> {
+    pub fn set_online(
+        &mut self,
+        actor: ActorId,
+        at: Duration,
+        online: bool,
+    ) -> Result<(), WorldError> {
         if !self.actors.contains_key(&actor) {
             return Err(WorldError::UnknownActor(actor));
         }
@@ -601,19 +610,20 @@ impl World {
         }
     }
 
-    fn jitter_delay(&mut self) -> Tick {
-        if self.config.jitter == 0 {
-            0
+    fn jitter_delay(&mut self) -> Duration {
+        let max_millis = u64::try_from(self.config.jitter.as_millis()).unwrap_or(u64::MAX);
+        if max_millis == 0 {
+            Duration::ZERO
         } else {
-            self.rng.below(self.config.jitter.saturating_add(1))
+            Duration::from_millis(self.rng.below(max_millis.saturating_add(1)))
         }
     }
 
-    fn request_delay(&mut self) -> Tick {
+    fn request_delay(&mut self) -> Duration {
         self.config.latency.saturating_add(self.jitter_delay())
     }
 
-    fn reply_delay(&mut self) -> Tick {
+    fn reply_delay(&mut self) -> Duration {
         self.config.reply_delay.saturating_add(self.jitter_delay())
     }
 
@@ -636,7 +646,7 @@ impl World {
 
     fn schedule_core(
         &mut self,
-        at: Tick,
+        at: Duration,
         actor: ActorId,
         input: Input,
         cause: Option<u64>,
@@ -653,7 +663,7 @@ impl World {
         );
     }
 
-    fn schedule_work(&mut self, at: Tick, actor: ActorId, work: Work) {
+    fn schedule_work(&mut self, at: Duration, actor: ActorId, work: Work) {
         let seq = self.next_event;
         self.next_event += 1;
         let priority = self.priority();
@@ -672,7 +682,7 @@ impl World {
         });
     }
 
-    fn apply_effect(&mut self, actor: ActorId, at: Tick, cause: u64, effect: &Effect) {
+    fn apply_effect(&mut self, actor: ActorId, at: Duration, cause: u64, effect: &Effect) {
         match effect {
             Effect::Dial { dial, peer } => {
                 if !self.actors[&actor].online {
@@ -802,11 +812,7 @@ impl World {
                     self.cancelled.insert(key);
                 }
             }
-            Effect::SendRequest {
-                request,
-                to,
-                target,
-            } => {
+            Effect::SendRequest { request, to, kind } => {
                 let Some(target_actor) = self.resolve_peer(to) else {
                     return;
                 };
@@ -828,7 +834,7 @@ impl World {
                     Input::Observation(Observation::RequestReceived {
                         request: *request,
                         from: source_peer.clone(),
-                        target: *target,
+                        kind: kind.clone(),
                     }),
                     Some(cause),
                     None,
@@ -841,18 +847,14 @@ impl World {
                         Input::Observation(Observation::RequestReceived {
                             request: *request,
                             from: source_peer,
-                            target: *target,
+                            kind: kind.clone(),
                         }),
                         Some(cause),
                         None,
                     );
                 }
             }
-            Effect::SendResponse {
-                request,
-                to,
-                contacts,
-            } => {
+            Effect::SendResponse { request, to, kind } => {
                 let Some(target_actor) = self.resolve_peer(to) else {
                     return;
                 };
@@ -876,7 +878,7 @@ impl World {
                     Input::Observation(Observation::ResponseReceived {
                         request: *request,
                         from: source_peer.clone(),
-                        contacts: contacts.clone(),
+                        kind: kind.clone(),
                     }),
                     Some(cause),
                     None,
@@ -889,7 +891,7 @@ impl World {
                         Input::Observation(Observation::ResponseReceived {
                             request: *request,
                             from: source_peer,
-                            contacts: contacts.clone(),
+                            kind: kind.clone(),
                         }),
                         Some(cause),
                         None,
@@ -924,6 +926,10 @@ mod tests {
     use crate::core::{Decision, SessionOrigin, StaleObservation};
     use std::net::Ipv4Addr;
 
+    fn ms(value: u64) -> Duration {
+        Duration::from_millis(value)
+    }
+
     fn identity(byte: u8) -> EndpointId {
         identity_from_seed([byte; 32])
     }
@@ -932,32 +938,32 @@ mod tests {
         IpAddr::V4(Ipv4Addr::new(198, 51, 100, last))
     }
 
-    fn connect(world: &mut World, from: ActorId, to: ActorId, at: Tick) {
+    fn connect(world: &mut World, from: ActorId, to: ActorId, at: Duration) {
         let peer = world.peer(to).unwrap().clone();
         world.command(from, at, Command::Connect { peer }).unwrap();
     }
 
     #[test]
     fn two_nodes_establish_confirmed_sessions_with_causal_trace() {
-        let mut world = World::new(10);
-        let alice = world.add_node(identity(0x01), ip(1), 100);
-        let bob = world.add_node(identity(0x02), ip(2), 100);
+        let mut world = World::new(ms(10));
+        let alice = world.add_node(identity(0x01), ip(1), ms(100));
+        let bob = world.add_node(identity(0x02), ip(2), ms(100));
 
-        connect(&mut world, alice, bob, 0);
+        connect(&mut world, alice, bob, ms(0));
         while world.step().is_some() {}
 
         assert_eq!(world.trace().len(), 3);
         let first = &world.trace()[0];
         assert_eq!(first.actor, alice);
         assert_eq!(first.cause, None);
-        assert_eq!(first.at, 0);
+        assert_eq!(first.at, ms(0));
 
         let inbound = world
             .trace()
             .iter()
             .find(|record| record.actor == bob)
             .unwrap();
-        assert_eq!(inbound.at, 10);
+        assert_eq!(inbound.at, ms(10));
         assert_eq!(inbound.cause, Some(first.id));
         match inbound.decisions.as_slice() {
             [
@@ -993,7 +999,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(result.cause, Some(first.id));
-        assert_eq!(result.at, 10);
+        assert_eq!(result.at, ms(10));
 
         let alice_session = world.core(alice).unwrap().sessions().next().unwrap().1;
         assert_eq!(alice_session.peer().id, identity(0x02));
@@ -1006,17 +1012,17 @@ mod tests {
 
     #[test]
     fn timeout_cancels_pending_dial_and_prevents_late_inbound_session() {
-        let mut world = World::new(10);
-        let alice = world.add_node(identity(0x01), ip(1), 5);
-        let bob = world.add_node(identity(0x02), ip(2), 5);
+        let mut world = World::new(ms(10));
+        let alice = world.add_node(identity(0x01), ip(1), ms(5));
+        let bob = world.add_node(identity(0x02), ip(2), ms(5));
 
-        connect(&mut world, alice, bob, 0);
+        connect(&mut world, alice, bob, ms(0));
         while world.step().is_some() {}
 
         assert_eq!(world.trace().len(), 2);
         let timeout = &world.trace()[1];
         assert_eq!(timeout.actor, alice);
-        assert_eq!(timeout.at, 5);
+        assert_eq!(timeout.at, ms(5));
         match timeout.effects.as_slice() {
             [Effect::CancelDial { dial }] if dial.get() == 1 => {}
             other => panic!("unexpected effects: {other:?}"),
@@ -1028,13 +1034,13 @@ mod tests {
 
     #[test]
     fn unreachable_peer_fails_without_reaching_target() {
-        let mut world = World::new(4);
-        let alice = world.add_node(identity(0x01), ip(1), 20);
-        let bob = world.add_node(identity(0x02), ip(2), 20);
+        let mut world = World::new(ms(4));
+        let alice = world.add_node(identity(0x01), ip(1), ms(20));
+        let bob = world.add_node(identity(0x02), ip(2), ms(20));
 
         let wrong_id = EndpointAddr::new(identity(0x99));
         world
-            .command(alice, 0, Command::Connect { peer: wrong_id })
+            .command(alice, ms(0), Command::Connect { peer: wrong_id })
             .unwrap();
         while world.step().is_some() {}
 
@@ -1050,19 +1056,19 @@ mod tests {
 
     #[test]
     fn canceled_timer_is_lazily_ignored_when_dial_completes() {
-        let mut world = World::new(4);
-        let alice = world.add_node(identity(0x01), ip(1), 100);
-        let bob = world.add_node(identity(0x02), ip(2), 100);
+        let mut world = World::new(ms(4));
+        let alice = world.add_node(identity(0x01), ip(1), ms(100));
+        let bob = world.add_node(identity(0x02), ip(2), ms(100));
 
-        connect(&mut world, alice, bob, 0);
+        connect(&mut world, alice, bob, ms(0));
         let first = world.step().unwrap();
         let second = world.step().unwrap();
         let third = world.step().unwrap();
 
         assert_eq!(world.trace().len(), 3);
-        assert_eq!(first.at, 0);
-        assert_eq!(second.at, 4);
-        assert_eq!(third.at, 4);
+        assert_eq!(first.at, ms(0));
+        assert_eq!(second.at, ms(4));
+        assert_eq!(third.at, ms(4));
         // The canceled timeout stays queued for lazy disposal but produces no
         // transition when it is eventually popped.
         while world.step().is_some() {}
@@ -1078,13 +1084,13 @@ mod tests {
 
     #[test]
     fn new_nodes_bootstrapping_from_a_few_seeds_converge_on_full_tables() {
-        let mut world = World::new(5);
+        let mut world = World::new(ms(5));
         let mut actors = Vec::new();
-        actors.push(world.add_node(identity(0), ip(1), 50));
+        actors.push(world.add_node(identity(0), ip(1), ms(50)));
         while world.step().is_some() {}
 
         for index in 1..10u8 {
-            let actor = world.add_node(identity(index), ip(index + 1), 50);
+            let actor = world.add_node(identity(index), ip(index + 1), ms(50));
             let mut seeds = vec![world.peer(actors[0]).unwrap().clone()];
             if actors.len() > 1 {
                 seeds.push(world.peer(actors[1]).unwrap().clone());
@@ -1122,9 +1128,9 @@ mod tests {
 
     #[test]
     fn simulation_k_and_alpha_are_shared_by_every_node() {
-        let mut world = World::with_params(5, 3, 2);
-        let alice = world.add_node(identity(1), ip(1), 20);
-        let bob = world.add_node(identity(2), ip(2), 20);
+        let mut world = World::with_params(ms(5), 3, 2);
+        let alice = world.add_node(identity(1), ip(1), ms(20));
+        let bob = world.add_node(identity(2), ip(2), ms(20));
 
         assert_eq!(world.k(), 3);
         assert_eq!(world.alpha(), 2);
@@ -1137,16 +1143,16 @@ mod tests {
 
     #[test]
     fn identical_worlds_produce_identical_traces_and_can_branch() {
-        let mut original = World::new(3);
-        let alice = original.add_node(identity(0x01), ip(1), 10);
-        let bob = original.add_node(identity(0x02), ip(2), 10);
-        connect(&mut original, alice, bob, 0);
+        let mut original = World::new(ms(3));
+        let alice = original.add_node(identity(0x01), ip(1), ms(10));
+        let bob = original.add_node(identity(0x02), ip(2), ms(10));
+        connect(&mut original, alice, bob, ms(0));
         while original.step().is_some() {}
 
-        let mut replay = World::new(3);
-        let replay_alice = replay.add_node(identity(0x01), ip(1), 10);
-        let replay_bob = replay.add_node(identity(0x02), ip(2), 10);
-        connect(&mut replay, replay_alice, replay_bob, 0);
+        let mut replay = World::new(ms(3));
+        let replay_alice = replay.add_node(identity(0x01), ip(1), ms(10));
+        let replay_bob = replay.add_node(identity(0x02), ip(2), ms(10));
+        connect(&mut replay, replay_alice, replay_bob, ms(0));
         while replay.step().is_some() {}
 
         assert_eq!(original.trace(), replay.trace());
@@ -1155,41 +1161,42 @@ mod tests {
         // Branch after the completed connection by issuing another command
         // only in one clone.
         let mut branch = original.clone();
-        connect(&mut branch, bob, alice, 20);
+        connect(&mut branch, bob, alice, ms(20));
         while branch.step().is_some() {}
         assert_eq!(original.trace().len(), 3);
         assert!(branch.trace().len() > original.trace().len());
     }
 
     fn config(
-        latency: Tick,
-        jitter: Tick,
+        latency: u64,
+        jitter: u64,
         seed: u64,
         order: EventOrder,
-        request_timeout: Tick,
+        request_timeout: u64,
     ) -> WorldConfig {
         WorldConfig {
-            latency,
-            reply_delay: 0,
-            jitter,
+            latency: ms(latency),
+            reply_delay: Duration::ZERO,
+            jitter: ms(jitter),
             seed,
             k: 8,
             alpha: 3,
-            request_timeout,
+            request_timeout: ms(request_timeout),
+            maintenance: MaintenanceConfig::default(),
             order,
             loss_per_mille: 0,
             duplicate_per_mille: 0,
         }
     }
 
-    fn seeded_run(seed: u64, jitter: Tick) -> World {
+    fn seeded_run(seed: u64, jitter: u64) -> World {
         let mut world = World::with_config(config(5, jitter, seed, EventOrder::Seeded, 100));
-        let alice = world.add_node(identity(0x01), ip(1), 100);
-        let bob = world.add_node(identity(0x02), ip(2), 100);
-        let carol = world.add_node(identity(0x03), ip(3), 100);
-        connect(&mut world, alice, bob, 0);
-        connect(&mut world, bob, carol, 0);
-        connect(&mut world, alice, carol, 0);
+        let alice = world.add_node(identity(0x01), ip(1), ms(100));
+        let bob = world.add_node(identity(0x02), ip(2), ms(100));
+        let carol = world.add_node(identity(0x03), ip(3), ms(100));
+        connect(&mut world, alice, bob, ms(0));
+        connect(&mut world, bob, carol, ms(0));
+        connect(&mut world, alice, carol, ms(0));
         while world.step().is_some() {}
         world
     }
@@ -1204,7 +1211,7 @@ mod tests {
             first
                 .trace()
                 .iter()
-                .any(|record| record.at > 5 && record.at < 100)
+                .any(|record| record.at > ms(5) && record.at < ms(100))
         );
 
         let mut outcomes = BTreeSet::new();
@@ -1227,10 +1234,10 @@ mod tests {
     fn offline_dial_times_out_and_rejoined_node_can_connect() {
         let mut world = World::with_config(config(3, 0, 0, EventOrder::Fifo, 10));
         world.enable_invariant_checks();
-        let alice = world.add_node(identity(0x01), ip(1), 10);
-        let bob = world.add_node_offline(identity(0x02), ip(2), 10);
+        let alice = world.add_node(identity(0x01), ip(1), ms(10));
+        let bob = world.add_node_offline(identity(0x02), ip(2), ms(10));
 
-        connect(&mut world, alice, bob, 0);
+        connect(&mut world, alice, bob, ms(0));
         while world.step().is_some() {}
 
         assert!(!world.is_online(bob).unwrap());
@@ -1243,8 +1250,8 @@ mod tests {
             ))
         );
 
-        world.set_online(bob, 20, true).unwrap();
-        connect(&mut world, alice, bob, 21);
+        world.set_online(bob, ms(20), true).unwrap();
+        connect(&mut world, alice, bob, ms(21));
         while world.step().is_some() {}
 
         assert!(world.is_online(bob).unwrap());
@@ -1277,10 +1284,10 @@ mod tests {
         config.loss_per_mille = 1000;
         let mut world = World::with_config(config);
         world.enable_invariant_checks();
-        let alice = world.add_node(identity(0x01), ip(1), 10);
-        let bob = world.add_node(identity(0x02), ip(2), 10);
+        let alice = world.add_node(identity(0x01), ip(1), ms(10));
+        let bob = world.add_node(identity(0x02), ip(2), ms(10));
 
-        connect(&mut world, alice, bob, 0);
+        connect(&mut world, alice, bob, ms(0));
         while world.step().is_some() {}
 
         assert!(world.core(alice).unwrap().sessions().next().is_none());
@@ -1300,13 +1307,13 @@ mod tests {
         config.duplicate_per_mille = 1000;
         let mut world = World::with_config(config);
         world.enable_invariant_checks();
-        let alice = world.add_node(identity(0x01), ip(1), 100);
-        let bob = world.add_node(identity(0x02), ip(2), 100);
+        let alice = world.add_node(identity(0x01), ip(1), ms(100));
+        let bob = world.add_node(identity(0x02), ip(2), ms(100));
 
-        connect(&mut world, alice, bob, 0);
+        connect(&mut world, alice, bob, ms(0));
         while world.step().is_some() {}
         let bob_peer = world.peer(bob).unwrap().clone();
-        let start = world.now() + 1;
+        let start = world.now().saturating_add(ms(1));
         world
             .command(
                 alice,
@@ -1364,14 +1371,14 @@ mod tests {
     #[test]
     fn reply_delay_asymmetrically_delays_dial_completion_and_responses() {
         let mut config = config(5, 0, 0, EventOrder::Fifo, 100);
-        config.reply_delay = 9;
+        config.reply_delay = ms(9);
         let mut world = World::with_config(config);
         world.enable_invariant_checks();
-        let alice = world.add_node(identity(0x01), ip(1), 100);
-        let bob = world.add_node(identity(0x02), ip(2), 100);
+        let alice = world.add_node(identity(0x01), ip(1), ms(100));
+        let bob = world.add_node(identity(0x02), ip(2), ms(100));
         let bob_identity = identity(0x02);
 
-        connect(&mut world, alice, bob, 0);
+        connect(&mut world, alice, bob, ms(0));
         while world.step().is_some() {}
         let inbound = world
             .trace()
@@ -1398,10 +1405,10 @@ mod tests {
                 })
             })
             .unwrap();
-        assert_eq!(inbound.at, 5);
-        assert_eq!(finish.at, 14);
+        assert_eq!(inbound.at, ms(5));
+        assert_eq!(finish.at, ms(14));
 
-        let request_at = world.now() + 1;
+        let request_at = world.now().saturating_add(ms(1));
         world
             .command(
                 alice,
@@ -1432,25 +1439,28 @@ mod tests {
                 )
             })
             .unwrap();
-        assert_eq!(request_received.at, request_at + 5);
-        assert_eq!(response_received.at, request_received.at + 14);
+        assert_eq!(request_received.at, request_at.saturating_add(ms(5)));
+        assert_eq!(
+            response_received.at,
+            request_received.at.saturating_add(ms(14))
+        );
         assert!(world.violations().is_empty(), "{:?}", world.violations());
     }
 
     #[test]
     fn checkpoint_roundtrip_resumes_the_identical_future_trace() {
         let mut config = config(5, 3, 42, EventOrder::Seeded, 100);
-        config.reply_delay = 4;
+        config.reply_delay = ms(4);
         config.loss_per_mille = 150;
         config.duplicate_per_mille = 200;
         let mut world = World::with_config(config);
         world.enable_invariant_checks();
-        let alice = world.add_node(identity(0x01), ip(1), 100);
-        let bob = world.add_node(identity(0x02), ip(2), 100);
-        let carol = world.add_node(identity(0x03), ip(3), 100);
-        connect(&mut world, alice, bob, 0);
-        connect(&mut world, bob, carol, 0);
-        connect(&mut world, alice, carol, 0);
+        let alice = world.add_node(identity(0x01), ip(1), ms(100));
+        let bob = world.add_node(identity(0x02), ip(2), ms(100));
+        let carol = world.add_node(identity(0x03), ip(3), ms(100));
+        connect(&mut world, alice, bob, ms(0));
+        connect(&mut world, bob, carol, ms(0));
+        connect(&mut world, alice, carol, ms(0));
 
         for _ in 0..5 {
             world.step();
@@ -1485,19 +1495,79 @@ mod tests {
     }
 
     #[test]
+    fn maintenance_ping_refreshes_live_route_and_timeouts_evict_offline_peer() {
+        let mut cfg = config(2, 0, 0, EventOrder::Fifo, 20);
+        cfg.maintenance = MaintenanceConfig {
+            refresh_interval: ms(10_000),
+            ping_interval: ms(5),
+            stale_timeout: ms(1000),
+            ping_backoff: Duration::ZERO,
+        };
+        let mut world = World::with_config(cfg);
+        world.enable_invariant_checks();
+        let alice = world.add_node(identity(0x01), ip(1), ms(10));
+        let bob = world.add_node(identity(0x02), ip(2), ms(10));
+        let bob_id = identity(0x02);
+
+        connect(&mut world, alice, bob, ms(0));
+        while world.step().is_some() {}
+        assert!(world.core(alice).unwrap().routing().get(bob_id).is_some());
+
+        world.command(alice, ms(10), Command::Maintain).unwrap();
+        while world.step().is_some() {}
+        assert!(world.trace().iter().any(|record| {
+            record.decisions.iter().any(|decision| {
+                matches!(
+                    decision,
+                    Decision::RequestCompleted {
+                        kind: crate::core::RequestKind::Ping,
+                        ..
+                    }
+                )
+            })
+        }));
+        assert_eq!(
+            world
+                .core(alice)
+                .unwrap()
+                .routing()
+                .get(bob_id)
+                .unwrap()
+                .last_seen(),
+            ms(14)
+        );
+
+        world.set_online(bob, ms(20), false).unwrap();
+        while world.step().is_some() {}
+        for at in [ms(25), ms(50)] {
+            world.command(alice, at, Command::Maintain).unwrap();
+            while world.step().is_some() {}
+        }
+        assert!(world.core(alice).unwrap().routing().get(bob_id).is_none());
+        let probe_timeouts = world
+            .trace()
+            .iter()
+            .flat_map(|record| record.decisions.iter())
+            .filter(|decision| matches!(decision, Decision::RequestTimedOut { query: None, .. }))
+            .count();
+        assert_eq!(probe_timeouts, 2);
+        assert!(world.violations().is_empty(), "{:?}", world.violations());
+    }
+
+    #[test]
     fn query_request_to_offline_peer_times_out_and_succeeds_after_rejoin() {
         let mut world = World::with_config(config(2, 0, 0, EventOrder::Fifo, 10));
         world.enable_invariant_checks();
-        let alice = world.add_node(identity(0x01), ip(1), 20);
-        let bob = world.add_node(identity(0x02), ip(2), 20);
+        let alice = world.add_node(identity(0x01), ip(1), ms(20));
+        let bob = world.add_node(identity(0x02), ip(2), ms(20));
 
-        connect(&mut world, alice, bob, 0);
+        connect(&mut world, alice, bob, ms(0));
         while world.step().is_some() {}
         let bob_peer = world.peer(bob).unwrap().clone();
 
-        let online_until = world.now() + 1;
+        let online_until = world.now().saturating_add(ms(1));
         world.set_online(bob, online_until, false).unwrap();
-        let start_at = online_until + 1;
+        let start_at = online_until.saturating_add(ms(1));
         world
             .command(
                 alice,
@@ -1522,12 +1592,12 @@ mod tests {
         assert_eq!(completed.len(), 1);
         assert!(completed[0].iter().all(|entry| entry.id != bob_peer.id));
 
-        let rejoin_at = world.now() + 1;
+        let rejoin_at = world.now().saturating_add(ms(1));
         world.set_online(bob, rejoin_at, true).unwrap();
         world
             .command(
                 alice,
-                rejoin_at + 1,
+                rejoin_at.saturating_add(ms(1)),
                 Command::Bootstrap {
                     seeds: vec![bob_peer.clone()],
                 },

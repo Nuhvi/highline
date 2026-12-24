@@ -106,7 +106,7 @@ fn check_trace_record(
             "trace-time-monotonic",
             Some(item.actor),
             Some(item.id),
-            format!("time {} is before previous {}", item.at, previous.at),
+            format!("time {:?} is before previous {:?}", item.at, previous.at),
         ));
     }
     if let Some(cause) = item.cause {
@@ -124,7 +124,7 @@ fn check_trace_record(
                     Some(item.actor),
                     Some(item.id),
                     format!(
-                        "cause happened at {} after delivery at {}",
+                        "cause happened at {:?} after delivery at {:?}",
                         origin.at, item.at
                     ),
                 ));

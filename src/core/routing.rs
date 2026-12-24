@@ -6,7 +6,7 @@
 use iroh_base::EndpointId;
 use serde::{Deserialize, Serialize};
 
-use crate::Tick;
+use std::time::Duration;
 
 use super::id::{Distance, Target};
 
@@ -14,12 +14,14 @@ use super::id::{Distance, Target};
 pub const BUCKET_SIZE: usize = 20;
 /// Number of buckets covering the 256-bit ring keyspace.
 pub const BUCKET_COUNT: usize = 256;
+/// Default age after which a routed node is considered stale.
+pub const DEFAULT_STALE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 /// One routed node and when this table last confirmed direct contact with it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoutingEntry {
     id: EndpointId,
-    last_seen: Tick,
+    last_seen: Duration,
 }
 
 impl RoutingEntry {
@@ -27,7 +29,7 @@ impl RoutingEntry {
         self.id
     }
 
-    pub fn last_seen(&self) -> Tick {
+    pub fn last_seen(&self) -> Duration {
         self.last_seen
     }
 }
@@ -42,11 +44,16 @@ pub enum RoutingChange {
     Refreshed {
         id: EndpointId,
         bucket: u8,
-        last_seen: Tick,
+        last_seen: Duration,
     },
     Removed {
         id: EndpointId,
         bucket: u8,
+    },
+    Replaced {
+        id: EndpointId,
+        bucket: u8,
+        evicted: EndpointId,
     },
     SelfIgnored,
     BucketFull {
@@ -120,6 +127,11 @@ impl RoutingTable {
             .flat_map(|entries| entries.iter().map(|entry| entry.id))
     }
 
+    /// Iterate over routing entries in bucket order and least-recently-seen order.
+    pub fn entries(&self) -> impl Iterator<Item = &RoutingEntry> + '_ {
+        self.buckets.iter().flat_map(|entries| entries.iter())
+    }
+
     /// Index of the bucket that would hold `id`, or `None` for the local node.
     pub fn bucket_index(&self, id: EndpointId) -> Option<usize> {
         let distance = Target::from(self.local).distance_to(&Target::from(id));
@@ -129,26 +141,55 @@ impl RoutingTable {
 
     /// Offer a node that has been confirmed by an authenticated session.
     ///
-    /// An existing node refreshes its timestamp and never creates a duplicate.
-    /// Full buckets reject new entries; replacement policy is deliberately
-    /// left to a later explicit policy layer.
-    pub fn insert(&mut self, id: EndpointId, at: Tick) -> RoutingChange {
+    /// An existing node refreshes its timestamp and moves to the most-recent
+    /// end of its bucket. Full buckets replace the least-recently-seen entry
+    /// only when it has been stale for longer than
+    /// [`DEFAULT_STALE_TIMEOUT`]; otherwise the new entry is rejected.
+    pub fn insert(&mut self, id: EndpointId, at: Duration) -> RoutingChange {
+        self.insert_with_stale(id, at, DEFAULT_STALE_TIMEOUT)
+    }
+
+    /// Offer a confirmed node using an explicit stale timeout for full-bucket
+    /// replacement.
+    pub fn insert_with_stale(
+        &mut self,
+        id: EndpointId,
+        at: Duration,
+        stale_timeout: Duration,
+    ) -> RoutingChange {
         let Some(index) = self.bucket_index(id) else {
             return RoutingChange::SelfIgnored;
         };
         let bucket = u8::try_from(index).expect("bucket index is below 256");
         let entries = &mut self.buckets[index];
 
-        if let Some(entry) = entries.iter_mut().find(|entry| entry.id == id) {
-            entry.last_seen = entry.last_seen.max(at);
+        if let Some(position) = entries.iter().position(|entry| entry.id == id) {
+            let last_seen = entries[position].last_seen.max(at);
+            entries[position].last_seen = last_seen;
+            if position + 1 != entries.len() {
+                let entry = entries.remove(position);
+                entries.push(entry);
+            }
             return RoutingChange::Refreshed {
                 id,
                 bucket,
-                last_seen: entry.last_seen,
+                last_seen,
             };
         }
 
         if entries.len() >= self.k {
+            let oldest_is_stale = entries
+                .first()
+                .is_some_and(|oldest| at.saturating_sub(oldest.last_seen) > stale_timeout);
+            if oldest_is_stale {
+                let evicted = entries.remove(0).id;
+                entries.push(RoutingEntry { id, last_seen: at });
+                return RoutingChange::Replaced {
+                    id,
+                    bucket,
+                    evicted,
+                };
+            }
             return RoutingChange::BucketFull { id, bucket };
         }
 
@@ -210,6 +251,10 @@ mod tests {
     use super::*;
     use iroh_base::SecretKey;
 
+    fn ms(value: u64) -> Duration {
+        Duration::from_millis(value)
+    }
+
     fn identity(seed: u64) -> EndpointId {
         let mut bytes = [0u8; 32];
         bytes[..8].copy_from_slice(&seed.to_le_bytes());
@@ -241,7 +286,7 @@ mod tests {
         let local = identity(0);
         let mut table = RoutingTable::new(local);
 
-        assert_eq!(table.insert(local, 10), RoutingChange::SelfIgnored);
+        assert_eq!(table.insert(local, ms(10)), RoutingChange::SelfIgnored);
         assert!(table.is_empty());
         assert_eq!(table.bucket_index(local), None);
     }
@@ -253,33 +298,33 @@ mod tests {
         let bucket = table.bucket_index(remote).unwrap() as u8;
 
         assert_eq!(
-            table.insert(remote, 10),
+            table.insert(remote, ms(10)),
             RoutingChange::Inserted { id: remote, bucket }
         );
         assert_eq!(table.len(), 1);
-        assert_eq!(table.get(remote).unwrap().last_seen(), 10);
+        assert_eq!(table.get(remote).unwrap().last_seen(), ms(10));
 
         assert_eq!(
-            table.insert(remote, 15),
+            table.insert(remote, ms(15)),
             RoutingChange::Refreshed {
                 id: remote,
                 bucket,
-                last_seen: 15
+                last_seen: ms(15)
             }
         );
         assert_eq!(table.len(), 1);
-        assert_eq!(table.get(remote).unwrap().last_seen(), 15);
+        assert_eq!(table.get(remote).unwrap().last_seen(), ms(15));
 
         // Time entering the table is monotonic per entry.
         assert_eq!(
-            table.insert(remote, 12),
+            table.insert(remote, ms(12)),
             RoutingChange::Refreshed {
                 id: remote,
                 bucket,
-                last_seen: 15
+                last_seen: ms(15)
             }
         );
-        assert_eq!(table.get(remote).unwrap().last_seen(), 15);
+        assert_eq!(table.get(remote).unwrap().last_seen(), ms(15));
 
         assert_eq!(table.remove(remote).unwrap().id(), remote);
         assert!(table.is_empty());
@@ -293,7 +338,7 @@ mod tests {
 
         for (index, candidate) in same_bucket[..BUCKET_SIZE].iter().enumerate() {
             assert_eq!(
-                table.insert(*candidate, index as Tick),
+                table.insert(*candidate, ms(index as u64)),
                 RoutingChange::Inserted {
                     id: *candidate,
                     bucket
@@ -303,13 +348,71 @@ mod tests {
         assert_eq!(table.len(), BUCKET_SIZE);
 
         assert_eq!(
-            table.insert(same_bucket[BUCKET_SIZE], 100),
+            table.insert(same_bucket[BUCKET_SIZE], ms(100)),
             RoutingChange::BucketFull {
                 id: same_bucket[BUCKET_SIZE],
                 bucket
             }
         );
         assert_eq!(table.len(), BUCKET_SIZE);
+    }
+
+    #[test]
+    fn full_bucket_replaces_least_recently_seen_stale_entry() {
+        let local = identity(0);
+        let mut table = RoutingTable::new(local);
+        let (bucket, same_bucket) = same_bucket(&table, BUCKET_SIZE + 1);
+        for candidate in &same_bucket[..BUCKET_SIZE] {
+            assert_eq!(
+                table.insert(*candidate, ms(0)),
+                RoutingChange::Inserted {
+                    id: *candidate,
+                    bucket
+                }
+            );
+        }
+
+        // Refresh the oldest entry so it moves to the most-recent end.
+        let refreshed = same_bucket[0];
+        assert!(matches!(
+            table.insert(refreshed, ms(50)),
+            RoutingChange::Refreshed { id, .. } if id == refreshed
+        ));
+
+        // At 101 ms with a 100 ms stale timeout, entries still at 0 ms
+        // are stale; the next least-recently-seen one is evicted.
+        let incoming = same_bucket[BUCKET_SIZE];
+        assert_eq!(
+            table.insert_with_stale(incoming, ms(101), ms(100)),
+            RoutingChange::Replaced {
+                id: incoming,
+                bucket,
+                evicted: same_bucket[1],
+            }
+        );
+        assert!(table.get(same_bucket[1]).is_none());
+        assert!(table.get(refreshed).is_some());
+        assert_eq!(table.get(incoming).unwrap().last_seen(), ms(101));
+        assert_eq!(table.len(), BUCKET_SIZE);
+    }
+
+    #[test]
+    fn full_bucket_rejects_new_node_while_all_entries_are_fresh() {
+        let local = identity(0);
+        let mut table = RoutingTable::new(local);
+        let (bucket, same_bucket) = same_bucket(&table, BUCKET_SIZE + 1);
+        for candidate in &same_bucket[..BUCKET_SIZE] {
+            table.insert(*candidate, ms(10));
+        }
+        let incoming = same_bucket[BUCKET_SIZE];
+        assert_eq!(
+            table.insert_with_stale(incoming, ms(110), ms(100)),
+            RoutingChange::BucketFull {
+                id: incoming,
+                bucket
+            }
+        );
+        assert!(table.get(incoming).is_none());
     }
 
     #[test]
@@ -320,12 +423,12 @@ mod tests {
 
         for (index, candidate) in same_bucket[..3].iter().enumerate() {
             assert!(matches!(
-                table.insert(*candidate, index as Tick),
+                table.insert(*candidate, ms(index as u64)),
                 RoutingChange::Inserted { bucket: inserted, .. } if inserted == bucket
             ));
         }
         assert_eq!(
-            table.insert(same_bucket[3], 10),
+            table.insert(same_bucket[3], ms(10)),
             RoutingChange::BucketFull {
                 id: same_bucket[3],
                 bucket
@@ -338,7 +441,7 @@ mod tests {
     fn closest_returns_nodes_in_ring_distance_order() {
         let mut table = RoutingTable::new(identity(0));
         for seed in 1..=10 {
-            table.insert(identity(seed), 0);
+            table.insert(identity(seed), ms(0));
         }
         let target = Target::from_bytes([0x5a; 32]);
 
@@ -360,7 +463,7 @@ mod tests {
         let mut table = RoutingTable::new(identity(0));
         let remote = identity(1);
         let bucket = table.bucket_index(remote).unwrap() as u8;
-        table.insert(remote, 7);
+        table.insert(remote, ms(7));
 
         let snapshot = table.snapshot();
         assert_eq!(snapshot.local, table.local());

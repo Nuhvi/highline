@@ -69,8 +69,11 @@ struct SimConfig {
     scenario: String,
     nodes: usize,
     seeds: usize,
+    /// Base one-way delay in milliseconds.
     latency: u64,
+    /// Extra reply delay in milliseconds.
     reply_delay: u64,
+    /// Maximum random delivery jitter in milliseconds.
     jitter: u64,
     schedule_seed: u64,
     loss_per_mille: u16,
@@ -87,7 +90,7 @@ struct WebActor {
     identity: EndpointId,
     /// First frame index at which this actor should be visible.
     added_at: usize,
-    /// Initial seed node, online at tick zero.
+    /// Initial seed node, online at time zero.
     seed: bool,
 }
 
@@ -119,7 +122,7 @@ struct WebBucket {
 #[derive(Serialize)]
 struct WebRoute {
     label: String,
-    last_seen: u64,
+    last_seen: Duration,
 }
 
 #[derive(Serialize)]
@@ -450,14 +453,14 @@ fn simulation_from_query(
         return Err(format!("alpha must be between 1 and {MAX_ALPHA}"));
     }
     let mut config = ScenarioConfig::new(kind, nodes, seeds);
-    config.latency = latency;
-    config.reply_delay = reply_delay;
-    config.jitter = jitter;
+    config.latency = Duration::from_millis(latency);
+    config.reply_delay = Duration::from_millis(reply_delay);
+    config.jitter = Duration::from_millis(jitter);
     config.schedule_seed = schedule_seed;
     config.loss_per_mille = loss_per_mille;
     config.duplicate_per_mille = duplicate_per_mille;
     config.sweep_runs = sweep_runs;
-    config.request_timeout = 100;
+    config.request_timeout = Duration::from_millis(100);
     config.k = k;
     config.alpha = alpha;
     let (mut response, stored) = run_simulation(config).map_err(|error| error.to_string())?;
@@ -647,9 +650,9 @@ fn run_simulation(
                 scenario: kind.name().to_string(),
                 nodes: scenario.config.nodes,
                 seeds: scenario.config.seeds,
-                latency: scenario.config.latency,
-                reply_delay: scenario.config.reply_delay,
-                jitter: scenario.config.jitter,
+                latency: millis(scenario.config.latency),
+                reply_delay: millis(scenario.config.reply_delay),
+                jitter: millis(scenario.config.jitter),
                 schedule_seed: scenario.config.schedule_seed,
                 loss_per_mille: scenario.config.loss_per_mille,
                 duplicate_per_mille: scenario.config.duplicate_per_mille,
@@ -696,6 +699,10 @@ where
     value
         .parse()
         .map_err(|_| format!("invalid {key}: {value:?}"))
+}
+
+fn millis(time: Duration) -> u64 {
+    u64::try_from(time.as_millis()).unwrap_or(u64::MAX)
 }
 
 fn preview_from_query(query: &str, store: &Mutex<RunStore>) -> Result<PreviewResponse, String> {
