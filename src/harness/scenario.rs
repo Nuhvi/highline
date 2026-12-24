@@ -10,6 +10,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use iroh_base::EndpointId;
 use serde::{Deserialize, Serialize};
 
+use super::attack::{self, AttackPlan};
 use super::sim::{ActorId, World, WorldConfig, WorldError, identity_from_seed};
 use crate::core::{Command, Decision};
 use std::time::Duration;
@@ -30,14 +31,18 @@ pub enum ScenarioKind {
     WarmJoin,
     ChurnRejoin,
     QuerySweep,
+    SybilEclipse,
+    SybilBucketFlood,
 }
 
 impl ScenarioKind {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 6] = [
         Self::Bootstrap,
         Self::WarmJoin,
         Self::ChurnRejoin,
         Self::QuerySweep,
+        Self::SybilEclipse,
+        Self::SybilBucketFlood,
     ];
 
     pub fn name(self) -> &'static str {
@@ -46,6 +51,8 @@ impl ScenarioKind {
             Self::WarmJoin => "warm-join",
             Self::ChurnRejoin => "churn-rejoin",
             Self::QuerySweep => "query-sweep",
+            Self::SybilEclipse => "sybil-eclipse",
+            Self::SybilBucketFlood => "sybil-bucket-flood",
         }
     }
 
@@ -55,7 +62,44 @@ impl ScenarioKind {
             "warm-join" => Some(Self::WarmJoin),
             "churn-rejoin" => Some(Self::ChurnRejoin),
             "query-sweep" => Some(Self::QuerySweep),
+            "sybil-eclipse" => Some(Self::SybilEclipse),
+            "sybil-bucket-flood" => Some(Self::SybilBucketFlood),
             _ => None,
+        }
+    }
+
+    pub fn is_attack(self) -> bool {
+        matches!(self, Self::SybilEclipse | Self::SybilBucketFlood)
+    }
+}
+
+/// Attack-specific parameters layered on top of [`ScenarioConfig`].
+///
+/// For `TargetEclipse`, `nodes` is the number of honest nodes. For
+/// `BucketFlood`, `nodes` is the number of honest newcomers; the victim is
+/// additional. `seeds`, jitter, loss, and the other generic scenario knobs do
+/// not apply to the attack scenarios.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttackParams {
+    TargetEclipse { sybils: usize },
+    BucketFlood { bucket_count: usize },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScenarioRole {
+    Member,
+    Sybil,
+    Victim,
+    Newcomer,
+}
+
+impl ScenarioRole {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Member => "member",
+            Self::Sybil => "sybil",
+            Self::Victim => "victim",
+            Self::Newcomer => "newcomer",
         }
     }
 }
@@ -78,6 +122,8 @@ pub struct ScenarioConfig {
     pub alpha: usize,
     /// Spacing between scheduled join/rejoin events.
     pub join_interval: Duration,
+    /// Set for Sybil attack scenarios; ignored by ordinary scenarios.
+    pub attack: Option<AttackParams>,
 }
 
 impl ScenarioConfig {
@@ -97,6 +143,7 @@ impl ScenarioConfig {
             k: 8,
             alpha: 3,
             join_interval: ms(4),
+            attack: None,
         };
         config.normalize();
         config
@@ -151,6 +198,7 @@ pub struct ScenarioActor {
     pub address: IpAddr,
     pub seed: bool,
     pub initial_online: bool,
+    pub role: ScenarioRole,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -172,6 +220,8 @@ pub struct Scenario {
     pub config: ScenarioConfig,
     pub actors: Vec<ScenarioActor>,
     pub actions: Vec<ScheduledAction>,
+    /// Attack metadata used to measure an attack scenario after it runs.
+    pub attack_plan: Option<AttackPlan>,
 }
 
 impl Scenario {
@@ -179,25 +229,222 @@ impl Scenario {
         let mut config = config;
         config.kind = kind;
         config.normalize();
-        let mut actors: Vec<ScenarioActor> = (0..config.nodes).map(actor_spec).collect();
-        for actor in &mut actors {
-            actor.seed = actor.index < config.seeds;
-            actor.initial_online = actor.seed;
-        }
         let mut scenario = Self {
             kind,
             config,
-            actors,
+            actors: Vec::new(),
             actions: Vec::new(),
+            attack_plan: None,
         };
         match kind {
-            ScenarioKind::Bootstrap => scenario.build_bootstrap(),
-            ScenarioKind::WarmJoin => scenario.build_warm_join(),
-            ScenarioKind::ChurnRejoin => scenario.build_churn_rejoin(),
-            ScenarioKind::QuerySweep => scenario.build_query_sweep(),
+            ScenarioKind::SybilEclipse => scenario.build_sybil_eclipse(),
+            ScenarioKind::SybilBucketFlood => scenario.build_sybil_bucket_flood(),
+            _ => {
+                let mut actors: Vec<ScenarioActor> =
+                    (0..scenario.config.nodes).map(actor_spec).collect();
+                for actor in &mut actors {
+                    actor.seed = actor.index < scenario.config.seeds;
+                    actor.initial_online = actor.seed;
+                }
+                scenario.actors = actors;
+                match kind {
+                    ScenarioKind::Bootstrap => scenario.build_bootstrap(),
+                    ScenarioKind::WarmJoin => scenario.build_warm_join(),
+                    ScenarioKind::ChurnRejoin => scenario.build_churn_rejoin(),
+                    ScenarioKind::QuerySweep => scenario.build_query_sweep(),
+                    ScenarioKind::SybilEclipse | ScenarioKind::SybilBucketFlood => unreachable!(),
+                }
+            }
         }
         scenario.actions.sort_by_key(|action| action.at);
         scenario
+    }
+
+    fn build_sybil_eclipse(&mut self) {
+        let sybils = match self.config.attack {
+            Some(AttackParams::TargetEclipse { sybils }) => sybils,
+            None => self.config.k,
+            Some(AttackParams::BucketFlood { .. }) => {
+                panic!("target-eclipse scenario requires TargetEclipse attack params")
+            }
+        };
+        assert!(sybils > 0, "target-eclipse Sybil count must be positive");
+        let setup = attack::prepare_target_eclipse(self.config.nodes, sybils);
+        let honest_count = setup.honest.len();
+        let mut actors: Vec<ScenarioActor> = setup
+            .honest
+            .iter()
+            .enumerate()
+            .map(|(index, (identity, address))| ScenarioActor {
+                index,
+                label: format!("N{}", index + 1),
+                identity: *identity,
+                address: *address,
+                seed: index == 0,
+                initial_online: true,
+                role: ScenarioRole::Member,
+            })
+            .collect();
+        let sybil_start = actors.len();
+        actors.extend(
+            setup
+                .placements
+                .iter()
+                .enumerate()
+                .map(|(offset, placement)| ScenarioActor {
+                    index: sybil_start + offset,
+                    label: format!("S{}", offset + 1),
+                    identity: placement.identity,
+                    address: placement.address,
+                    seed: false,
+                    initial_online: false,
+                    role: ScenarioRole::Sybil,
+                }),
+        );
+        self.actors = actors;
+
+        let target = setup.target;
+        let baseline_query_at = ms(2).saturating_add(self.config.settle_pad());
+        let join_at = baseline_query_at
+            .saturating_add(self.config.settle_pad())
+            .saturating_add(ms(2));
+        let attack_query_at = join_at
+            .saturating_add(ms(2 + sybils as u64))
+            .saturating_add(self.config.settle_pad());
+
+        for left in 0..honest_count {
+            for (identity, _) in setup.honest.iter().skip(left + 1) {
+                self.schedule_command(
+                    ms(1),
+                    left,
+                    Command::Connect {
+                        peer: (*identity).into(),
+                    },
+                );
+            }
+        }
+        for actor in 0..honest_count {
+            self.schedule_command(baseline_query_at, actor, Command::FindNode { target });
+        }
+        for offset in 0..sybils {
+            let actor = sybil_start + offset;
+            self.schedule_online(join_at, actor, true);
+            self.schedule_command(
+                join_at.saturating_add(ms(1 + offset as u64)),
+                actor,
+                Command::Bootstrap {
+                    seeds: vec![setup.honest[0].0.into()],
+                },
+            );
+        }
+        for actor in 0..honest_count {
+            self.schedule_command(attack_query_at, actor, Command::FindNode { target });
+        }
+        self.attack_plan = Some(AttackPlan::TargetEclipse {
+            target,
+            closest_honest_leading_zeros: setup.closest_honest_leading_zeros,
+            placements: setup.placements,
+            baseline_query_at,
+            join_at,
+            attack_query_at,
+        });
+    }
+
+    fn build_sybil_bucket_flood(&mut self) {
+        let bucket_count = match self.config.attack {
+            Some(AttackParams::BucketFlood { bucket_count }) => bucket_count,
+            None => 6,
+            Some(AttackParams::TargetEclipse { .. }) => {
+                panic!("bucket-flood scenario requires BucketFlood attack params")
+            }
+        };
+        assert!(self.config.k > 0, "K must be positive");
+        assert!(
+            (1..=8).contains(&bucket_count),
+            "bucket count must be between 1 and 8"
+        );
+        assert!(
+            self.config.nodes > 0,
+            "bucket-flood scenario needs at least one newcomer"
+        );
+        let setup = attack::prepare_bucket_flood(self.config.k, bucket_count, self.config.nodes);
+        let mut actors = vec![ScenarioActor {
+            index: 0,
+            label: "V1".to_string(),
+            identity: setup.victim,
+            address: setup.victim_address,
+            seed: true,
+            initial_online: true,
+            role: ScenarioRole::Victim,
+        }];
+        let sybil_start = actors.len();
+        actors.extend(
+            setup
+                .placements
+                .iter()
+                .enumerate()
+                .map(|(offset, placement)| ScenarioActor {
+                    index: sybil_start + offset,
+                    label: format!("S{}", offset + 1),
+                    identity: placement.identity,
+                    address: placement.address,
+                    seed: false,
+                    initial_online: false,
+                    role: ScenarioRole::Sybil,
+                }),
+        );
+        let newcomer_start = actors.len();
+        actors.extend(
+            setup
+                .newcomers
+                .iter()
+                .enumerate()
+                .map(|(offset, (identity, address))| ScenarioActor {
+                    index: newcomer_start + offset,
+                    label: format!("N{}", offset + 1),
+                    identity: *identity,
+                    address: *address,
+                    seed: false,
+                    initial_online: false,
+                    role: ScenarioRole::Newcomer,
+                }),
+        );
+        self.actors = actors;
+
+        let sybil_count = setup.placements.len();
+        let join_at = ms(1);
+        for offset in 0..sybil_count {
+            let actor = sybil_start + offset;
+            self.schedule_online(join_at, actor, true);
+            self.schedule_command(
+                join_at.saturating_add(ms(1 + offset as u64)),
+                actor,
+                Command::Connect {
+                    peer: setup.victim.into(),
+                },
+            );
+        }
+        let newcomer_phase_at = join_at
+            .saturating_add(ms(2 + sybil_count as u64))
+            .saturating_add(self.config.latency)
+            .saturating_add(ms(1));
+        for offset in 0..self.config.nodes {
+            let actor = newcomer_start + offset;
+            self.schedule_online(newcomer_phase_at, actor, true);
+            self.schedule_command(
+                newcomer_phase_at.saturating_add(ms(1 + offset as u64)),
+                actor,
+                Command::Bootstrap {
+                    seeds: vec![setup.victim.into()],
+                },
+            );
+        }
+        self.attack_plan = Some(AttackPlan::BucketFlood {
+            victim: setup.victim,
+            placements: setup.placements,
+            bucket_count,
+            newcomer_phase_at,
+        });
     }
 
     pub fn actor_identity(&self, index: usize) -> EndpointId {
@@ -413,6 +660,7 @@ fn actor_spec(index: usize) -> ScenarioActor {
         address: IpAddr::V4(Ipv4Addr::new(198, 51, 100, last_octet)),
         seed: false,
         initial_online: false,
+        role: ScenarioRole::Member,
     }
 }
 

@@ -154,7 +154,7 @@ button {
 }
 
 .controls select#scenario {
-  width: 118px;
+  width: 184px;
 }
 
 .controls input:focus,
@@ -211,6 +211,103 @@ button:disabled {
 .status.error {
   color: var(--danger);
   border-left-color: var(--danger);
+}
+
+.status.attack {
+  color: var(--danger);
+  border-left-color: var(--danger);
+}
+
+.attack-brief {
+  margin-bottom: 14px;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-left: 4px solid var(--danger);
+  border-radius: 4px;
+  background: var(--surface);
+}
+
+.attack-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.attack-kicker {
+  display: block;
+  margin-bottom: 2px;
+  color: var(--danger);
+  font-family: var(--mono);
+  font-size: 0.62rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.attack-brief h2 {
+  margin: 0;
+  font-size: 1rem;
+  line-height: 1.25;
+}
+
+.attack-tag {
+  padding: 3px 8px;
+  border: 1px solid rgba(180, 35, 35, 0.35);
+  border-radius: 2px;
+  color: var(--danger);
+  background: rgba(180, 35, 35, 0.06);
+  font-family: var(--mono);
+  font-size: 0.62rem;
+  letter-spacing: 0.04em;
+}
+
+.attack-note {
+  margin: 6px 0 0;
+  max-width: 980px;
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+
+.attack-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.attack-metric {
+  padding: 8px 10px;
+  border: 1px solid var(--line-soft);
+  border-radius: 3px;
+  background: var(--surface-2);
+}
+
+.attack-metric span {
+  display: block;
+  margin-bottom: 2px;
+  color: var(--faint);
+  font-family: var(--mono);
+  font-size: 0.6rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.attack-metric strong {
+  font-family: var(--mono);
+  font-size: 0.92rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.attack-metric.critical {
+  border-color: rgba(180, 35, 35, 0.35);
+  background: rgba(180, 35, 35, 0.06);
+}
+
+.attack-metric.critical strong {
+  color: var(--danger);
 }
 
 /* Summary strip */
@@ -367,6 +464,18 @@ button:disabled {
 
 .legend-dot.current {
   background: var(--accent);
+}
+
+.legend-dot.sybil {
+  background: var(--danger);
+}
+
+.legend-dot.victim {
+  background: var(--violet);
+}
+
+.legend-dot.newcomer {
+  background: var(--blue);
 }
 
 .graph-toolbar {
@@ -719,6 +828,21 @@ kbd {
   stroke: var(--blue);
 }
 
+.graph .node.role-sybil .node-circle {
+  fill: #f6ded9;
+  stroke: var(--danger);
+}
+
+.graph .node.role-victim .node-circle {
+  fill: #ece5f6;
+  stroke: var(--violet);
+}
+
+.graph .node.role-newcomer .node-circle {
+  fill: #e2edf4;
+  stroke: var(--blue);
+}
+
 .graph .node:hover .node-circle {
   fill: var(--surface-2);
   stroke: var(--ink);
@@ -910,7 +1034,8 @@ kbd {
   font-weight: 600;
 }
 
-.seed-tag {
+.seed-tag,
+.role-tag {
   padding: 1px 4px;
   border: 1px solid rgba(45, 95, 139, 0.4);
   border-radius: 2px;
@@ -921,6 +1046,24 @@ kbd {
   font-weight: 700;
   letter-spacing: 0.08em;
   text-transform: uppercase;
+}
+
+.role-tag {
+  border-color: rgba(180, 35, 35, 0.4);
+  color: var(--danger);
+  background: rgba(180, 35, 35, 0.08);
+}
+
+.role-tag.victim {
+  border-color: rgba(104, 74, 161, 0.4);
+  color: var(--violet);
+  background: rgba(104, 74, 161, 0.08);
+}
+
+.role-tag.newcomer {
+  border-color: rgba(45, 95, 139, 0.4);
+  color: var(--blue);
+  background: rgba(45, 95, 139, 0.08);
 }
 
 .identity {

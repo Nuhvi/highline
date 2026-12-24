@@ -4,6 +4,8 @@ const ui = {
   controls: $("controls"),
   scenario: $("scenario"),
   nodes: $("nodes"),
+  sybils: $("sybils"),
+  buckets: $("buckets"),
   k: $("k"),
   alpha: $("alpha"),
   seeds: $("seeds"),
@@ -21,6 +23,7 @@ const ui = {
   statFull: $("stat-full"),
   statAverage: $("stat-average"),
   statEvents: $("stat-events"),
+  attackBrief: $("attack-brief"),
   graph: $("graph"),
   targetReadout: $("target-readout"),
   clearTarget: $("clear-target"),
@@ -106,7 +109,7 @@ function nodeRefHtml(actor) {
 }
 
 function decorateNodeLabels(text) {
-  return escapeHtml(text).replace(/\bN\d+\b/g, (label) => {
+  return escapeHtml(text).replace(/\b(?:N|S|V)\d+\b/g, (label) => {
     if (!state.labelToActor.has(label)) return label;
     return `<span class="node-ref" data-node-ref="${label}">${label}</span>`;
   });
@@ -383,6 +386,10 @@ function targetFromFraction(fraction) {
   return (prefix << 203n) & (U256_LIMIT - 1n);
 }
 
+function targetFractionFromHex(hex) {
+  return parseInt(String(hex).slice(0, 13), 16) / Number(TARGET_SCALE);
+}
+
 function cancelPendingPreview() {
   if (state.previewTimer != null) {
     clearTimeout(state.previewTimer);
@@ -527,6 +534,7 @@ function seek(target) {
 function renderAll() {
   if (!state.sim) return;
   renderStats();
+  renderAttackBrief();
   renderGraph();
   renderInspector();
   renderEventDetail();
@@ -561,6 +569,134 @@ function renderStats() {
     ? (totalRoutes / active.length).toFixed(1)
     : "0.0";
   ui.statEvents.textContent = state.sim.frames.length;
+}
+
+function clearAttackBrief() {
+  ui.attackBrief.hidden = true;
+  ui.attackBrief.innerHTML = "";
+  document.querySelectorAll(".attack-legend").forEach((element) => {
+    element.hidden = true;
+  });
+}
+
+function attackMetric(label, value, critical = false) {
+  return `<div class="attack-metric${critical ? " critical" : ""}"><span>${escapeHtml(label)}</span><strong>${escapeHtml(value)}</strong></div>`;
+}
+
+function attackPercent(part, total) {
+  return total > 0 ? `${((part / total) * 100).toFixed(1)}%` : "–";
+}
+
+function renderAttackBrief() {
+  const attack = state.sim?.attack;
+  if (!attack) {
+    clearAttackBrief();
+    return;
+  }
+  document.querySelectorAll(".attack-legend").forEach((element) => {
+    element.hidden = !state.sim.actors.some((actor) => actor.role === element.dataset.role);
+  });
+  ui.attackBrief.hidden = false;
+
+  if ("attacked_lookups" in attack) {
+    const attackedSlots = attack.attacked_lookups.reduce(
+      (total, lookup) => total + lookup.attacker_selected,
+      0,
+    );
+    const returnedSlots = attack.attacked_lookups.reduce(
+      (total, lookup) => total + lookup.returned.length,
+      0,
+    );
+    const routeTotal = attack.attacker_route_entries + attack.honest_route_entries;
+    const maxTries = Math.max(0, ...attack.placements.map((placement) => placement.keypairs_tried));
+    const metrics = [
+      attackMetric(
+        "Attacked lookups · all Sybil",
+        `${attack.attacked_all_attacker_lookups} / ${attack.attacked_lookups.length}`,
+        true,
+      ),
+      attackMetric(
+        "Baseline lookups · all honest",
+        `${attack.baseline_all_honest_lookups} / ${attack.baseline_lookups.length}`,
+      ),
+      attackMetric(
+        "Result slots captured",
+        `${attackedSlots} / ${returnedSlots} (${attackPercent(attackedSlots, returnedSlots)})`,
+        true,
+      ),
+      attackMetric(
+        "Keypairs ground",
+        `${attack.total_keypairs_tried} total · max ${maxTries} per Sybil`,
+      ),
+      attackMetric(
+        "Honest table entries · Sybil",
+        `${attack.attacker_route_entries} / ${routeTotal} (${attackPercent(attack.attacker_route_entries, routeTotal)})`,
+      ),
+      attackMetric(
+        "Sessions accepted",
+        `${attack.attacker_sessions_on_honest} Sybil sessions`,
+      ),
+    ];
+    ui.attackBrief.innerHTML = `
+      <div class="attack-head">
+        <div>
+          <span class="attack-kicker">Baseline vulnerability</span>
+          <h2>Target lookup captured by ${attack.sybils} Sybils</h2>
+        </div>
+        <span class="attack-tag">no trust plane · no IP limits</span>
+      </div>
+      <p class="attack-note">All Sybils use ${escapeHtml(attack.sybil_address)} and only follow ordinary protocol behavior. Honest lookups run first; scrub forward past the moment S nodes join to replay the same target lookup. The table ranks by ring distance, so generated IDs near the target take every result slot.</p>
+      <div class="attack-metrics">${metrics.join("")}</div>`;
+    return;
+  }
+
+  const filled = attack.victim_target_buckets.filter(
+    (bucket) => bucket.entries >= attack.k,
+  ).length;
+  const victimTotal = attack.victim_routing_sybil_entries + attack.victim_routing_honest_entries;
+  const bootstrapSybils = attack.bootstrap_lookups.reduce(
+    (total, lookup) => total + lookup.attacker_selected,
+    0,
+  );
+  const bootstrapReturned = attack.bootstrap_lookups.reduce(
+    (total, lookup) => total + lookup.returned.length,
+    0,
+  );
+  const metrics = [
+    attackMetric(
+      "Newcomers rejected · bucket full",
+      `${attack.newcomers_rejected_bucket_full} / ${attack.newcomers}`,
+      true,
+    ),
+    attackMetric("Victim buckets filled", `${filled} / ${attack.bucket_count}`, true),
+    attackMetric(
+      "Victim table entries · Sybil",
+      `${attack.victim_routing_sybil_entries} / ${victimTotal} (${attackPercent(attack.victim_routing_sybil_entries, victimTotal)})`,
+      true,
+    ),
+    attackMetric(
+      "Bootstrap contacts · Sybil",
+      `${bootstrapSybils} / ${bootstrapReturned} (${attackPercent(bootstrapSybils, bootstrapReturned)})`,
+    ),
+    attackMetric(
+      "Newcomer table entries · Sybil",
+      `${attack.newcomer_sybil_route_entries} / ${attack.newcomer_route_entries} (${attackPercent(attack.newcomer_sybil_route_entries, attack.newcomer_route_entries)})`,
+    ),
+    attackMetric(
+      "Keypairs ground · one IP",
+      `${attack.total_keypairs_tried} from ${attack.sybil_address}`,
+    ),
+  ];
+  ui.attackBrief.innerHTML = `
+    <div class="attack-head">
+      <div>
+        <span class="attack-kicker">Baseline vulnerability</span>
+        <h2>One address fills the victim’s routing buckets</h2>
+      </div>
+      <span class="attack-tag">no trust plane · no IP limits</span>
+    </div>
+    <p class="attack-note">${attack.placements.length} Sybil identities all share ${escapeHtml(attack.sybil_address)}. They only open confirmed sessions and answer normally; no messages are forged. Once the victim’s buckets are full, honest newcomers bootstrap through it and inherit Sybil contacts.</p>
+    <div class="attack-metrics">${metrics.join("")}</div>`;
 }
 
 const RING_RADIUS = 208;
@@ -878,6 +1014,8 @@ function renderGraph() {
       const finalClass = finalActors.has(actor.actor) ? " query-final" : "";
       const hoverClass = actor.actor === state.hoveredActor ? " hover-ref" : "";
       const seedClass = actor.seed ? " seed" : "";
+      const roleClass =
+        actor.role && actor.role !== "member" ? ` role-${actor.role}` : "";
       const radius = dense ? compactRadius + (isSelected ? 2.6 : 0) : isSelected ? 28 : 24;
       let label = "";
       let countLabel = "";
@@ -902,13 +1040,13 @@ function renderGraph() {
 
       const hitRadius = dense ? Math.max(radius + 4, 10) : radius + 5;
       return `
-        <g class="node${selectedClass}${currentClass}${pathClass}${finalClass}${hoverClass}${seedClass}" data-actor="${actor.actor}" data-node-ref="${escapeHtml(actor.label)}" transform="translate(${position.x.toFixed(1)} ${position.y.toFixed(1)})">
+        <g class="node${selectedClass}${currentClass}${pathClass}${finalClass}${hoverClass}${seedClass}${roleClass}" data-actor="${actor.actor}" data-node-ref="${escapeHtml(actor.label)}" transform="translate(${position.x.toFixed(1)} ${position.y.toFixed(1)})">
           <circle class="node-hit" r="${hitRadius}"></circle>
           <circle class="node-halo" r="${radius + (dense ? 4 : 8)}"></circle>
           <circle class="node-circle" r="${radius}"></circle>
           ${label}
           ${countLabel}
-          <title>${escapeHtml(actor.label)} · ${escapeHtml(actor.identity)}${actor.seed ? " · seed node" : ""}\nrouted peers: ${count}</title>
+          <title>${escapeHtml(actor.label)} · ${escapeHtml(actor.identity)}${actor.seed ? " · seed node" : ""}${actor.role && actor.role !== "member" ? ` · ${escapeHtml(actor.role)}` : ""}\nrouted peers: ${count}</title>
         </g>`;
     })
     .join("");
@@ -1149,10 +1287,14 @@ function renderInspector() {
     : `<div class="section-title">Active query</div><div class="empty">No active query for this node.</div>`;
 
   state.hoveredBucket = null;
+  const roleTag =
+    actor.role && actor.role !== "member"
+      ? ` <em class="role-tag ${escapeHtml(actor.role)}">${escapeHtml(actor.role)}</em>`
+      : "";
   ui.inspector.innerHTML = `
     <div class="inspector-head">
       <h2>Node inspector</h2>
-      <span class="node-badge" data-node-ref="${escapeHtml(actor.label)}">${escapeHtml(actor.label)}${actor.seed ? ' <em class="seed-tag">seed</em>' : ""}</span>
+      <span class="node-badge" data-node-ref="${escapeHtml(actor.label)}">${escapeHtml(actor.label)}${actor.seed ? ' <em class="seed-tag">seed</em>' : ""}${roleTag}</span>
     </div>
     <p class="identity" data-node-ref="${escapeHtml(actor.label)}" title="${escapeHtml(actor.identity)}">${escapeHtml(actor.identity)}</p>
     <div class="metrics">
@@ -1384,11 +1526,36 @@ function togglePlayback() {
   state.timer = setTimeout(playbackTick, Number(ui.speed.value));
 }
 
+const GENERIC_ONLY_CONTROLS = [
+  "control-seeds",
+  "control-jitter",
+  "control-reply-delay",
+  "control-loss",
+  "control-duplicate",
+  "control-schedule-seed",
+  "control-sweep-runs",
+];
+
+function syncScenarioControls() {
+  const scenario = ui.scenario.value;
+  const eclipse = scenario === "sybil-eclipse";
+  const flood = scenario === "sybil-bucket-flood";
+  const attack = eclipse || flood;
+  for (const id of GENERIC_ONLY_CONTROLS) {
+    const element = $(id);
+    if (element) element.hidden = attack;
+  }
+  $("control-sybils").hidden = !eclipse;
+  $("control-buckets").hidden = !flood;
+  $("label-nodes").textContent = eclipse ? "Honest nodes" : flood ? "Newcomers" : "Nodes";
+}
+
 async function runSimulation(event) {
   if (event) event.preventDefault();
   if (window.location.protocol === "file:") {
     stopPlayback();
     state.sim = null;
+    clearAttackBrief();
     ui.play.disabled = true;
     ui.back.disabled = true;
     ui.forward.disabled = true;
@@ -1404,12 +1571,15 @@ async function runSimulation(event) {
   }
   stopPlayback();
   state.sim = null;
+  clearAttackBrief();
   ui.run.disabled = true;
   setStatus("Running simulation…");
 
   const params = new URLSearchParams({
     scenario: ui.scenario.value,
     nodes: ui.nodes.value,
+    sybils: ui.sybils.value,
+    buckets: ui.buckets.value,
     k: ui.k.value,
     alpha: ui.alpha.value,
     seeds: ui.seeds.value,
@@ -1437,6 +1607,10 @@ async function runSimulation(event) {
     state.frame = -1;
     state.queryTarget = null;
     state.queryTargetFraction = null;
+    if (payload.attack?.target) {
+      state.queryTarget = BigInt(`0x${payload.attack.target}`);
+      state.queryTargetFraction = targetFractionFromHex(payload.attack.target);
+    }
     state.hoveredActor = null;
     state.hoveredBucket = null;
     invalidatePreviewState();
@@ -1448,15 +1622,30 @@ async function runSimulation(event) {
 
     const cfg = payload.config;
     const delivery = `${cfg.latency} ms${cfg.jitter ? `+${cfg.jitter} ms jitter` : ""}${cfg.reply_delay ? `+${cfg.reply_delay} ms reply` : ""}${cfg.loss_per_mille ? ` · loss ${cfg.loss_per_mille / 10}%` : ""}${cfg.duplicate_per_mille ? ` · dup ${cfg.duplicate_per_mille / 10}%` : ""}`;
-    const metrics = payload.metrics;
-    const convergence =
-      metrics?.find_node_queries > 0
-        ? ` · recall ${(metrics.mean_recall * 100).toFixed(1)}% · top ${(metrics.top_correct_fraction * 100).toFixed(1)}%${metrics.sweep_runs > 1 ? ` over ${metrics.sweep_runs} seeds (worst ${(metrics.worst_run_recall * 100).toFixed(1)}%)` : ""}`
-        : "";
-    setStatus(
-      `${cfg.scenario} · ${cfg.nodes} nodes · ${cfg.seeds} seed node${cfg.seeds === 1 ? "" : "s"} · K ${cfg.k} · α ${cfg.alpha} · ${delivery} · seed ${cfg.schedule_seed} · ${payload.frames.length} events · settled: ${payload.settled ? "yes" : "no"}${convergence}`,
-      payload.settled ? "ok" : "",
-    );
+    const attack = payload.attack;
+    if (attack) {
+      if ("attacked_lookups" in attack) {
+        setStatus(
+          `${cfg.scenario} · ${attack.honest_nodes} honest nodes · ${attack.sybils} Sybils from one IP · K ${cfg.k} · α ${cfg.alpha} · ${delivery} · baseline lookups all honest: ${attack.baseline_all_honest_lookups}/${attack.baseline_lookups.length} · attacked lookups all Sybil: ${attack.attacked_all_attacker_lookups}/${attack.attacked_lookups.length} · ${payload.frames.length} events`,
+          "attack",
+        );
+      } else {
+        setStatus(
+          `${cfg.scenario} · 1 victim · ${attack.placements.length} Sybils from one IP · ${attack.newcomers} newcomers · K ${cfg.k} · α ${cfg.alpha} · ${delivery} · rejected by full buckets: ${attack.newcomers_rejected_bucket_full}/${attack.newcomers} · ${payload.frames.length} events`,
+          "attack",
+        );
+      }
+    } else {
+      const metrics = payload.metrics;
+      const convergence =
+        metrics?.find_node_queries > 0
+          ? ` · recall ${(metrics.mean_recall * 100).toFixed(1)}% · top ${(metrics.top_correct_fraction * 100).toFixed(1)}%${metrics.sweep_runs > 1 ? ` over ${metrics.sweep_runs} seeds (worst ${(metrics.worst_run_recall * 100).toFixed(1)}%)` : ""}`
+          : "";
+      setStatus(
+        `${cfg.scenario} · ${cfg.nodes} nodes · ${cfg.seeds} seed node${cfg.seeds === 1 ? "" : "s"} · K ${cfg.k} · α ${cfg.alpha} · ${delivery} · seed ${cfg.schedule_seed} · ${payload.frames.length} events · settled: ${payload.settled ? "yes" : "no"}${convergence}`,
+        payload.settled ? "ok" : "",
+      );
+    }
     ui.play.disabled = false;
     ui.back.disabled = false;
     ui.forward.disabled = false;
@@ -1464,6 +1653,7 @@ async function runSimulation(event) {
   } catch (error) {
     stopPlayback();
     state.sim = null;
+    clearAttackBrief();
     ui.play.disabled = true;
     ui.back.disabled = true;
     ui.forward.disabled = true;
@@ -1478,6 +1668,7 @@ async function runSimulation(event) {
 }
 
 ui.controls.addEventListener("submit", runSimulation);
+ui.scenario.addEventListener("change", syncScenarioControls);
 ui.clearTarget.addEventListener("click", clearQueryTarget);
 ui.play.addEventListener("click", togglePlayback);
 ui.back.addEventListener("click", () => {
@@ -1567,4 +1758,5 @@ ui.play.disabled = true;
 ui.back.disabled = true;
 ui.forward.disabled = true;
 updateTargetToolbar();
+syncScenarioControls();
 runSimulation();

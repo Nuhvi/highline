@@ -20,9 +20,11 @@ use std::thread;
 use std::time::Duration;
 
 use highline::core::{CoreSnapshot, DEFAULT_ALPHA};
+use highline::harness::attack;
 use highline::harness::preview::{closest_neighbors_for, query_preview};
 use highline::harness::scenario::{
-    self, Scenario, ScenarioConfig, ScenarioKind, measure_find_node_queries, sweep_convergence,
+    self, AttackParams, Scenario, ScenarioConfig, ScenarioKind, measure_find_node_queries,
+    sweep_convergence,
 };
 use highline::harness::sim::{ActorId, TraceRecord};
 use highline::{EndpointId, Target};
@@ -40,6 +42,9 @@ const MAX_K: usize = 64;
 const MAX_ALPHA: usize = 64;
 const MAX_STORED_RUNS: usize = 4;
 const MAX_SWEEP_RUNS: usize = 16;
+const MAX_SYBILS: usize = 128;
+const MAX_ATTACK_BUCKETS: usize = 8;
+const MAX_ACTORS: usize = 400;
 
 #[derive(Serialize)]
 struct SimulationResponse {
@@ -50,6 +55,8 @@ struct SimulationResponse {
     initial_nodes: Vec<WebNode>,
     frames: Vec<WebFrame>,
     settled: bool,
+    /// Full attack report for the Sybil scenarios; `None` otherwise.
+    attack: Option<serde_json::Value>,
 }
 
 #[derive(Serialize)]
@@ -92,6 +99,8 @@ struct WebActor {
     added_at: usize,
     /// Initial seed node, online at time zero.
     seed: bool,
+    /// `member`, `sybil`, `victim`, or `newcomer`.
+    role: String,
 }
 
 #[derive(Serialize)]
@@ -427,7 +436,7 @@ fn simulation_from_query(
     if !(MIN_NODES..=MAX_NODES).contains(&nodes) {
         return Err(format!("nodes must be between {MIN_NODES} and {MAX_NODES}"));
     }
-    if seeds == 0 || seeds >= nodes {
+    if !kind.is_attack() && (seeds == 0 || seeds >= nodes) {
         return Err("seeds must be at least 1 and smaller than nodes".to_string());
     }
     if latency == 0 || latency > 1000 {
@@ -465,6 +474,46 @@ fn simulation_from_query(
     config.request_timeout = Duration::from_millis(100);
     config.k = k;
     config.alpha = alpha;
+    if kind.is_attack() {
+        let sybils: usize = query_number(query, "sybils", k)?;
+        let buckets: usize = query_number(query, "buckets", 6)?;
+        match kind {
+            ScenarioKind::SybilEclipse => {
+                if !(1..=MAX_SYBILS).contains(&sybils) {
+                    return Err(format!("sybils must be between 1 and {MAX_SYBILS}"));
+                }
+                if nodes + sybils > MAX_ACTORS {
+                    return Err(format!("attack actors must be at most {MAX_ACTORS}"));
+                }
+                config.attack = Some(AttackParams::TargetEclipse { sybils });
+            }
+            ScenarioKind::SybilBucketFlood => {
+                if !(1..=MAX_ATTACK_BUCKETS).contains(&buckets) {
+                    return Err(format!(
+                        "buckets must be between 1 and {MAX_ATTACK_BUCKETS}"
+                    ));
+                }
+                let actors = 1usize
+                    .saturating_add(nodes)
+                    .saturating_add(k.saturating_mul(buckets));
+                if actors > MAX_ACTORS {
+                    return Err(format!("attack actors must be at most {MAX_ACTORS}"));
+                }
+                config.attack = Some(AttackParams::BucketFlood {
+                    bucket_count: buckets,
+                });
+            }
+            _ => unreachable!(),
+        }
+        // Attack scenarios use the deterministic transport model and feed the
+        // generic jitter/loss knobs from the form are intentionally ignored.
+        config.jitter = Duration::ZERO;
+        config.reply_delay = Duration::ZERO;
+        config.loss_per_mille = 0;
+        config.duplicate_per_mille = 0;
+        config.schedule_seed = 0;
+        config.sweep_runs = 1;
+    }
     let (mut response, stored) = run_simulation(config).map_err(|error| error.to_string())?;
     let run_id = store
         .lock()
@@ -568,6 +617,15 @@ fn run_simulation(
     if !run.world.violations().is_empty() {
         return Err(format!("invariant violations: {:#?}", run.world.violations()).into());
     }
+    let attack = match scenario.kind {
+        ScenarioKind::SybilEclipse => {
+            Some(serde_json::to_value(attack::analyze_target_eclipse(&run))?)
+        }
+        ScenarioKind::SybilBucketFlood => {
+            Some(serde_json::to_value(attack::analyze_bucket_flood(&run))?)
+        }
+        _ => None,
+    };
 
     let added_at: Vec<usize> = added_at
         .into_iter()
@@ -584,6 +642,7 @@ fn run_simulation(
             identity: actor.identity,
             added_at: added_at[index],
             seed: actor.seed,
+            role: actor.role.name().to_string(),
         })
         .collect();
 
@@ -654,7 +713,7 @@ fn run_simulation(
             run_id: 0,
             config: SimConfig {
                 scenario: kind.name().to_string(),
-                nodes: scenario.config.nodes,
+                nodes: scenario.actors.len(),
                 seeds: scenario.config.seeds,
                 latency: millis(scenario.config.latency),
                 reply_delay: millis(scenario.config.reply_delay),
@@ -671,6 +730,7 @@ fn run_simulation(
             initial_nodes,
             frames,
             settled,
+            attack,
         },
         StoredRun {
             frame_count,

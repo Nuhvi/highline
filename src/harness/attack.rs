@@ -10,6 +10,8 @@
 //!
 //! Both attacks use a single shared IPv4 address for every Sybil. That makes
 //! the absence of open-plane address limits explicit rather than accidental.
+//! The scenarios are built through the normal declarative harness so the web
+//! simulator can replay the same trace and inspect the routing graph.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
@@ -18,11 +20,13 @@ use std::time::Duration;
 use iroh_base::EndpointId;
 use serde::{Deserialize, Serialize};
 
-use super::sim::{ActorId, World, WorldConfig, identity_from_seed};
-use crate::core::{Command, Decision};
+use super::scenario::{
+    self, AttackParams, Scenario, ScenarioConfig, ScenarioKind, ScenarioRole, ScenarioRun,
+};
+use super::sim::{ActorId, TraceRecord, identity_from_seed};
+use crate::core::Decision;
 use crate::{Distance, RoutingChange, Target};
 
-const CONNECT_TIMEOUT: Duration = Duration::from_millis(100);
 const KEYPAIR_LIMIT: u64 = 1 << 24;
 
 const fn ms(value: u64) -> Duration {
@@ -63,23 +67,6 @@ fn honest_address(index: usize) -> IpAddr {
     IpAddr::V4(Ipv4Addr::new(198, 51, 100, last.saturating_add(1)))
 }
 
-fn world_config(
-    latency: Duration,
-    request_timeout: Duration,
-    k: usize,
-    alpha: usize,
-) -> WorldConfig {
-    let mut config = WorldConfig::new(latency);
-    config.k = k;
-    config.alpha = alpha;
-    config.request_timeout = request_timeout;
-    config
-}
-
-fn run_world(world: &mut World) {
-    while world.step().is_some() {}
-}
-
 /// One Sybil identity and the number of real keypairs generated to place it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SybilPlacement {
@@ -98,15 +85,139 @@ pub struct LookupOutcome {
     pub all_returned_attacker: bool,
 }
 
+/// Metadata attached to a Sybil scenario so the same run can be measured.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AttackPlan {
+    TargetEclipse {
+        target: Target,
+        closest_honest_leading_zeros: u16,
+        placements: Vec<SybilPlacement>,
+        baseline_query_at: Duration,
+        join_at: Duration,
+        attack_query_at: Duration,
+    },
+    BucketFlood {
+        victim: EndpointId,
+        placements: Vec<SybilPlacement>,
+        bucket_count: usize,
+        newcomer_phase_at: Duration,
+    },
+}
+
+pub(crate) struct TargetEclipseSetup {
+    pub honest: Vec<(EndpointId, IpAddr)>,
+    pub target: Target,
+    pub closest_honest_leading_zeros: u16,
+    pub placements: Vec<SybilPlacement>,
+}
+
+pub(crate) fn prepare_target_eclipse(honest_nodes: usize, sybils: usize) -> TargetEclipseSetup {
+    assert!(
+        (1..=253).contains(&honest_nodes),
+        "honest node count must be between 1 and 253"
+    );
+    assert!(
+        (1..=253).contains(&sybils),
+        "Sybil count must be between 1 and 253"
+    );
+    let honest: Vec<(EndpointId, IpAddr)> = (0..honest_nodes)
+        .map(|index| (honest_identity(index), honest_address(index)))
+        .collect();
+    let honest_identities: Vec<EndpointId> = honest.iter().map(|(identity, _)| *identity).collect();
+    let (target, closest_honest, closest_honest_leading_zeros) =
+        choose_eclipse_target(&honest_identities);
+    let placements: Vec<SybilPlacement> = (0..sybils)
+        .map(|slot| grind_closer_than(&target, &closest_honest, slot))
+        .collect();
+    let unique: BTreeSet<EndpointId> = placements
+        .iter()
+        .map(|placement| placement.identity)
+        .collect();
+    assert_eq!(
+        unique.len(),
+        sybils,
+        "grinding produced duplicate identities"
+    );
+    TargetEclipseSetup {
+        honest,
+        target,
+        closest_honest_leading_zeros,
+        placements,
+    }
+}
+
+pub(crate) struct BucketFloodSetup {
+    pub victim: EndpointId,
+    pub victim_address: IpAddr,
+    pub placements: Vec<SybilPlacement>,
+    pub newcomers: Vec<(EndpointId, IpAddr)>,
+}
+
+pub(crate) fn prepare_bucket_flood(
+    k: usize,
+    bucket_count: usize,
+    newcomers: usize,
+) -> BucketFloodSetup {
+    assert!(k > 0, "K must be positive");
+    assert!(
+        (1..=8).contains(&bucket_count),
+        "bucket count must be between 1 and 8"
+    );
+    assert!(
+        (1..=254).contains(&newcomers),
+        "newcomer count must be between 1 and 254"
+    );
+    let victim = victim_identity();
+    let mut placements = Vec::with_capacity(k * bucket_count);
+    for bucket_value in 1..=bucket_count {
+        let bucket = u8::try_from(bucket_value).expect("bucket count is at most 8");
+        for slot in 0..k {
+            placements.push(grind_into_bucket(&victim, bucket, slot));
+        }
+    }
+    let unique: BTreeSet<EndpointId> = placements
+        .iter()
+        .map(|placement| placement.identity)
+        .collect();
+    assert_eq!(
+        unique.len(),
+        placements.len(),
+        "bucket grinding produced duplicate identities"
+    );
+    let newcomer_list: Vec<(EndpointId, IpAddr)> = (0..newcomers)
+        .map(|index| (newcomer_identity(index), newcomer_address(index)))
+        .collect();
+    assert!(
+        newcomer_list
+            .iter()
+            .all(|(identity, _)| !unique.contains(identity) && *identity != victim),
+        "generated identities collided"
+    );
+    BucketFloodSetup {
+        victim,
+        victim_address: VICTIM_ADDRESS,
+        placements,
+        newcomers: newcomer_list,
+    }
+}
+
+fn actors_in_role(run: &ScenarioRun, role: ScenarioRole) -> Vec<ActorId> {
+    run.actor_ids
+        .iter()
+        .zip(run.scenario.actors.iter())
+        .filter_map(|(actor, spec)| (spec.role == role).then_some(*actor))
+        .collect()
+}
+
 fn collect_lookups(
-    world: &World,
+    records: &[TraceRecord],
     honest_actors: &[ActorId],
     attacker_identities: &BTreeSet<EndpointId>,
-    target: Target,
+    target: Option<Target>,
 ) -> Vec<LookupOutcome> {
     let honest: BTreeSet<ActorId> = honest_actors.iter().copied().collect();
     let mut outcomes = Vec::new();
-    for record in world.trace() {
+    for record in records {
         if !honest.contains(&record.actor) {
             continue;
         }
@@ -119,7 +230,7 @@ fn collect_lookups(
             else {
                 continue;
             };
-            if *completed_target != target {
+            if target.is_some_and(|target| *completed_target != target) {
                 continue;
             }
             let returned: Vec<EndpointId> = closest.iter().map(|entry| entry.id).collect();
@@ -138,35 +249,6 @@ fn collect_lookups(
         }
     }
     outcomes
-}
-
-fn schedule_honest_mesh(
-    world: &mut World,
-    honest_actors: &[ActorId],
-    honest_identities: &[EndpointId],
-    at: Duration,
-) {
-    for (left, &left_actor) in honest_actors.iter().enumerate() {
-        for right_identity in honest_identities.iter().skip(left + 1) {
-            world
-                .command(
-                    left_actor,
-                    at,
-                    Command::Connect {
-                        peer: (*right_identity).into(),
-                    },
-                )
-                .expect("honest actors exist");
-        }
-    }
-}
-
-fn schedule_lookups(world: &mut World, honest_actors: &[ActorId], target: Target, at: Duration) {
-    for &actor in honest_actors {
-        world
-            .command(actor, at, Command::FindNode { target })
-            .expect("honest actors exist");
-    }
 }
 
 fn grind_closer_than(target: &Target, threshold: &Distance, slot: usize) -> SybilPlacement {
@@ -284,128 +366,76 @@ fn choose_eclipse_target(honest_identities: &[EndpointId]) -> (Target, Distance,
     panic!("could not find a representative target within grinding bound");
 }
 
+fn target_eclipse_scenario_config(config: &TargetEclipseConfig) -> ScenarioConfig {
+    let mut scenario_config =
+        ScenarioConfig::new(ScenarioKind::SybilEclipse, config.honest_nodes, 1);
+    scenario_config.k = config.k;
+    scenario_config.alpha = config.alpha;
+    scenario_config.latency = config.latency;
+    scenario_config.request_timeout = config.request_timeout;
+    scenario_config.attack = Some(AttackParams::TargetEclipse {
+        sybils: config.sybils,
+    });
+    scenario_config
+}
+
 /// Run an honest-only baseline and the same network after targeted Sybils join.
 ///
-/// Every Sybil is ground until its ring distance to the target is smaller than
-/// that of every honest node. With `sybils == k`, the expected final closest
-/// set is therefore entirely attacker-controlled.
+/// Both phases appear in one trace: honest lookups run first, then Sybils
+/// bootstrap into the network, then the same lookups run again.
 pub fn run_target_eclipse(
     config: &TargetEclipseConfig,
 ) -> Result<TargetEclipseReport, super::sim::WorldError> {
     config.validate();
-    let honest_identities: Vec<EndpointId> =
-        (0..config.honest_nodes).map(honest_identity).collect();
-    let (target, closest_honest, closest_honest_leading_zeros) =
-        choose_eclipse_target(&honest_identities);
-    let placements: Vec<SybilPlacement> = (0..config.sybils)
-        .map(|slot| grind_closer_than(&target, &closest_honest, slot))
-        .collect();
-    let total_keypairs_tried = placements
-        .iter()
-        .map(|placement| placement.keypairs_tried)
-        .sum();
+    let scenario = Scenario::build(
+        ScenarioKind::SybilEclipse,
+        target_eclipse_scenario_config(config),
+    );
+    let run = scenario::run(&scenario)?;
+    Ok(analyze_target_eclipse(&run))
+}
+
+/// Measure a finished target-eclipse scenario.
+pub fn analyze_target_eclipse(run: &ScenarioRun) -> TargetEclipseReport {
+    let AttackPlan::TargetEclipse {
+        target,
+        closest_honest_leading_zeros,
+        placements,
+        join_at,
+        attack_query_at,
+        ..
+    } = run
+        .scenario
+        .attack_plan
+        .as_ref()
+        .expect("target-eclipse scenario has an attack plan")
+    else {
+        panic!("target-eclipse analysis received another attack plan");
+    };
+    let honest_actors = actors_in_role(run, ScenarioRole::Member);
     let sybil_ids: BTreeSet<EndpointId> = placements
         .iter()
         .map(|placement| placement.identity)
         .collect();
-    assert_eq!(
-        sybil_ids.len(),
-        config.sybils,
-        "grinding produced duplicate identities"
+    let trace = run.world.trace();
+    let baseline_end = trace.partition_point(|record| record.at < *join_at);
+    let attack_start = trace.partition_point(|record| record.at < *attack_query_at);
+    let baseline_lookups = collect_lookups(
+        &trace[..baseline_end],
+        &honest_actors,
+        &BTreeSet::new(),
+        Some(*target),
     );
-
-    // Baseline: the same honest network and target, with no Sybils present.
-    let mut baseline_world = World::with_config(world_config(
-        config.latency,
-        config.request_timeout,
-        config.k,
-        config.alpha,
-    ));
-    baseline_world.enable_invariant_checks();
-    let mut baseline_actors = Vec::with_capacity(config.honest_nodes);
-    for (index, &identity) in honest_identities.iter().enumerate() {
-        baseline_actors.push(baseline_world.add_node(
-            identity,
-            honest_address(index),
-            CONNECT_TIMEOUT,
-        ));
-    }
-    schedule_honest_mesh(
-        &mut baseline_world,
-        &baseline_actors,
-        &honest_identities,
-        ms(1),
+    let attacked_lookups = collect_lookups(
+        &trace[attack_start..],
+        &honest_actors,
+        &sybil_ids,
+        Some(*target),
     );
-    run_world(&mut baseline_world);
-    let baseline_query_at = baseline_world.now().saturating_add(ms(1));
-    schedule_lookups(
-        &mut baseline_world,
-        &baseline_actors,
-        target,
-        baseline_query_at,
-    );
-    run_world(&mut baseline_world);
-    let baseline_lookups =
-        collect_lookups(&baseline_world, &baseline_actors, &BTreeSet::new(), target);
     let baseline_all_honest_lookups = baseline_lookups
         .iter()
         .filter(|lookup| lookup.honest_selected == lookup.returned.len())
         .count();
-    assert_eq!(baseline_lookups.len(), config.honest_nodes);
-    assert_eq!(baseline_all_honest_lookups, config.honest_nodes);
-    assert!(
-        baseline_world.violations().is_empty(),
-        "baseline invariant violations: {:#?}",
-        baseline_world.violations()
-    );
-
-    // Attack: the same honest network, then Sybils join and connect normally.
-    let mut world = World::with_config(world_config(
-        config.latency,
-        config.request_timeout,
-        config.k,
-        config.alpha,
-    ));
-    world.enable_invariant_checks();
-    let mut honest_actors = Vec::with_capacity(config.honest_nodes);
-    for (index, &identity) in honest_identities.iter().enumerate() {
-        honest_actors.push(world.add_node(identity, honest_address(index), CONNECT_TIMEOUT));
-    }
-    let mut sybil_actors = Vec::with_capacity(config.sybils);
-    for placement in &placements {
-        sybil_actors.push(world.add_node_offline(
-            placement.identity,
-            placement.address,
-            CONNECT_TIMEOUT,
-        ));
-    }
-    schedule_honest_mesh(&mut world, &honest_actors, &honest_identities, ms(1));
-    run_world(&mut world);
-
-    let join_at = world.now().saturating_add(ms(1));
-    for &actor in &sybil_actors {
-        world.set_online(actor, join_at, true)?;
-    }
-    // Each Sybil joins the network through one honest seed. Its bootstrap
-    // lookup targets its own identity, walking toward the target area and
-    // giving ordinary nodes there a chance to learn it.
-    for (sybil_index, &sybil_actor) in sybil_actors.iter().enumerate() {
-        let join_command_at = join_at.saturating_add(ms(1 + sybil_index as u64));
-        world.command(
-            sybil_actor,
-            join_command_at,
-            Command::Bootstrap {
-                seeds: vec![honest_identities[0].into()],
-            },
-        )?;
-    }
-    run_world(&mut world);
-    let attack_query_at = world.now().saturating_add(ms(1));
-    schedule_lookups(&mut world, &honest_actors, target, attack_query_at);
-    run_world(&mut world);
-
-    let attacked_lookups = collect_lookups(&world, &honest_actors, &sybil_ids, target);
-    assert_eq!(attacked_lookups.len(), config.honest_nodes);
     let attacked_all_attacker_lookups = attacked_lookups
         .iter()
         .filter(|lookup| lookup.all_returned_attacker)
@@ -416,25 +446,26 @@ pub fn run_target_eclipse(
     let mut honest_route_entries = 0usize;
     let mut honest_nodes_with_attacker_routes = 0usize;
     for &actor in &honest_actors {
-        let snapshot = world.core(actor)?.snapshot();
+        let snapshot = run
+            .world
+            .core(actor)
+            .expect("honest actor belongs to the world")
+            .snapshot();
         let sessions_to_attackers = snapshot
             .sessions
             .iter()
             .filter(|session| sybil_ids.contains(&session.peer.id))
             .count();
         attacker_sessions_on_honest += sessions_to_attackers;
-        let table = snapshot
-            .routing
-            .buckets
-            .iter()
-            .flat_map(|bucket| bucket.entries.iter());
         let mut node_attackers = 0usize;
-        for entry in table {
-            if sybil_ids.contains(&entry.id()) {
-                attacker_route_entries += 1;
-                node_attackers += 1;
-            } else {
-                honest_route_entries += 1;
+        for bucket in &snapshot.routing.buckets {
+            for entry in &bucket.entries {
+                if sybil_ids.contains(&entry.id()) {
+                    attacker_route_entries += 1;
+                    node_attackers += 1;
+                } else {
+                    honest_route_entries += 1;
+                }
             }
         }
         if node_attackers > 0 {
@@ -442,16 +473,19 @@ pub fn run_target_eclipse(
         }
     }
 
-    let settled = world.is_quiescent();
-    let report = TargetEclipseReport {
-        honest_nodes: config.honest_nodes,
-        sybils: config.sybils,
-        k: config.k,
-        alpha: config.alpha,
-        target,
+    let total_keypairs_tried = placements
+        .iter()
+        .map(|placement| placement.keypairs_tried)
+        .sum();
+    TargetEclipseReport {
+        honest_nodes: honest_actors.len(),
+        sybils: placements.len(),
+        k: run.scenario.config.k,
+        alpha: run.scenario.config.alpha,
+        target: *target,
         sybil_address: SYBIL_ADDRESS,
-        closest_honest_leading_zeros,
-        placements,
+        closest_honest_leading_zeros: *closest_honest_leading_zeros,
+        placements: placements.clone(),
         total_keypairs_tried,
         baseline_lookups,
         attacked_lookups,
@@ -461,11 +495,10 @@ pub fn run_target_eclipse(
         attacker_route_entries,
         honest_route_entries,
         honest_nodes_with_attacker_routes,
-        trace_events: world.trace().len(),
-        invariant_violations: world.violations().len(),
-        settled,
-    };
-    Ok(report)
+        trace_events: trace.len(),
+        invariant_violations: run.world.violations().len(),
+        settled: run.world.is_quiescent(),
+    }
 }
 
 /// Configuration for same-address bucket flooding of one victim.
@@ -567,6 +600,19 @@ fn grind_into_bucket(victim: &EndpointId, bucket: u8, slot: usize) -> SybilPlace
     }
 }
 
+fn bucket_flood_scenario_config(config: &BucketFloodConfig) -> ScenarioConfig {
+    let mut scenario_config =
+        ScenarioConfig::new(ScenarioKind::SybilBucketFlood, config.newcomers, 1);
+    scenario_config.k = config.k;
+    scenario_config.alpha = config.alpha;
+    scenario_config.latency = config.latency;
+    scenario_config.request_timeout = config.request_timeout;
+    scenario_config.attack = Some(AttackParams::BucketFlood {
+        bucket_count: config.bucket_count,
+    });
+    scenario_config
+}
+
 /// Flood one victim's routing buckets from a single shared address, then let
 /// honest newcomers bootstrap from it.
 ///
@@ -577,109 +623,65 @@ pub fn run_bucket_flood(
     config: &BucketFloodConfig,
 ) -> Result<BucketFloodReport, super::sim::WorldError> {
     config.validate();
-    let victim = victim_identity();
-    let mut placements = Vec::with_capacity(config.k * config.bucket_count);
-    for bucket_value in 1..=config.bucket_count {
-        let bucket = u8::try_from(bucket_value).expect("bucket count is at most 8");
-        for slot in 0..config.k {
-            placements.push(grind_into_bucket(&victim, bucket, slot));
-        }
-    }
-    let total_keypairs_tried = placements
+    let scenario = Scenario::build(
+        ScenarioKind::SybilBucketFlood,
+        bucket_flood_scenario_config(config),
+    );
+    let run = scenario::run(&scenario)?;
+    Ok(analyze_bucket_flood(&run))
+}
+
+/// Measure a finished bucket-flood scenario.
+pub fn analyze_bucket_flood(run: &ScenarioRun) -> BucketFloodReport {
+    let AttackPlan::BucketFlood {
+        victim,
+        placements,
+        bucket_count,
+        newcomer_phase_at,
+    } = run
+        .scenario
+        .attack_plan
+        .as_ref()
+        .expect("bucket-flood scenario has an attack plan")
+    else {
+        panic!("bucket-flood analysis received another attack plan");
+    };
+    let victim_actor = run
+        .actor_ids
         .iter()
-        .map(|placement| placement.keypairs_tried)
-        .sum();
+        .zip(run.scenario.actors.iter())
+        .find_map(|(actor, spec)| (spec.role == ScenarioRole::Victim).then_some(*actor))
+        .expect("bucket-flood scenario has a victim");
+    let newcomer_by_actor: BTreeMap<ActorId, EndpointId> = run
+        .actor_ids
+        .iter()
+        .zip(run.scenario.actors.iter())
+        .filter_map(|(actor, spec)| {
+            (spec.role == ScenarioRole::Newcomer).then_some((*actor, spec.identity))
+        })
+        .collect();
+    let newcomer_actors: Vec<ActorId> = newcomer_by_actor.keys().copied().collect();
+    let newcomer_set: BTreeSet<EndpointId> = newcomer_by_actor.values().copied().collect();
     let sybil_ids: BTreeSet<EndpointId> = placements
         .iter()
         .map(|placement| placement.identity)
         .collect();
-    assert_eq!(
-        sybil_ids.len(),
-        placements.len(),
-        "bucket grinding produced duplicate identities"
-    );
 
-    let newcomer_identities: Vec<EndpointId> =
-        (0..config.newcomers).map(newcomer_identity).collect();
-    assert!(
-        newcomer_identities
-            .iter()
-            .all(|identity| !sybil_ids.contains(identity) && *identity != victim),
-        "generated identities collided"
-    );
-
-    let mut world = World::with_config(world_config(
-        config.latency,
-        config.request_timeout,
-        config.k,
-        config.alpha,
-    ));
-    world.enable_invariant_checks();
-    let victim_actor = world.add_node(victim, VICTIM_ADDRESS, CONNECT_TIMEOUT);
-    let mut sybil_actors = Vec::with_capacity(placements.len());
-    for placement in &placements {
-        sybil_actors.push(world.add_node_offline(
-            placement.identity,
-            placement.address,
-            CONNECT_TIMEOUT,
-        ));
-    }
-    let mut newcomer_actors = Vec::with_capacity(config.newcomers);
-    for (index, &identity) in newcomer_identities.iter().enumerate() {
-        newcomer_actors.push(world.add_node_offline(
-            identity,
-            newcomer_address(index),
-            CONNECT_TIMEOUT,
-        ));
-    }
-
-    let join_at = ms(1);
-    for &actor in &sybil_actors {
-        world.set_online(actor, join_at, true)?;
-    }
-    // One outbound connect per Sybil. The victim only sees confirmed inbound
-    // sessions; there is no address diversity check in the current table.
-    for (index, &actor) in sybil_actors.iter().enumerate() {
-        world.command(
-            actor,
-            join_at.saturating_add(ms(1 + index as u64)),
-            Command::Connect {
-                peer: victim.into(),
-            },
-        )?;
-    }
-    run_world(&mut world);
-
-    // An honest newcomer arrives after the buckets are already full and tries
-    // to join through the victim.
-    let newcomer_join_at = world.now().saturating_add(ms(1));
-    for &actor in &newcomer_actors {
-        world.set_online(actor, newcomer_join_at, true)?;
-    }
-    let newcomer_phase_start = world.trace().len();
-    for (index, &actor) in newcomer_actors.iter().enumerate() {
-        world.command(
-            actor,
-            newcomer_join_at.saturating_add(ms(1 + index as u64)),
-            Command::Bootstrap {
-                seeds: vec![victim.into()],
-            },
-        )?;
-    }
-    run_world(&mut world);
-
-    let victim_table = world.core(victim_actor)?.routing().snapshot();
+    let victim_table = run
+        .world
+        .core(victim_actor)
+        .expect("victim belongs to the world")
+        .routing()
+        .snapshot();
     let victim_entries: BTreeSet<EndpointId> = victim_table
         .buckets
         .iter()
         .flat_map(|bucket| bucket.entries.iter().map(|entry| entry.id()))
         .collect();
-
     let victim_routing_sybil_entries = victim_entries
         .iter()
         .filter(|identity| sybil_ids.contains(*identity))
         .count();
-    let newcomer_set: BTreeSet<EndpointId> = newcomer_identities.iter().copied().collect();
     let victim_routing_honest_entries = victim_entries
         .iter()
         .filter(|identity| !sybil_ids.contains(*identity))
@@ -695,7 +697,7 @@ pub fn run_bucket_flood(
         .copied()
         .collect();
 
-    let target_buckets: BTreeSet<u8> = (1..=config.bucket_count)
+    let target_buckets: BTreeSet<u8> = (1..=*bucket_count)
         .map(|bucket| u8::try_from(bucket).expect("bucket count is at most 8"))
         .collect();
     let victim_target_buckets = target_buckets
@@ -710,9 +712,13 @@ pub fn run_bucket_flood(
         })
         .collect();
 
+    let trace = run.world.trace();
+    let phase_start = trace.partition_point(|record| record.at < *newcomer_phase_at);
+    let phase_records = &trace[phase_start..];
+
     let mut rejected_newcomer_ids: BTreeSet<EndpointId> = BTreeSet::new();
     let mut rejection_decisions = 0usize;
-    for record in &world.trace()[newcomer_phase_start..] {
+    for record in phase_records {
         if record.actor != victim_actor {
             continue;
         }
@@ -725,12 +731,17 @@ pub fn run_bucket_flood(
             }
         }
     }
-    let newcomers_rejected_bucket_full = rejected_newcomer_ids.len();
 
     let mut newcomer_route_entries = 0usize;
     let mut newcomer_sybil_route_entries = 0usize;
     for &actor in &newcomer_actors {
-        for entry in world.core(actor)?.routing().entries() {
+        for entry in run
+            .world
+            .core(actor)
+            .expect("newcomer belongs to the world")
+            .routing()
+            .entries()
+        {
             newcomer_route_entries += 1;
             if sybil_ids.contains(&entry.id()) {
                 newcomer_sybil_route_entries += 1;
@@ -739,14 +750,10 @@ pub fn run_bucket_flood(
     }
 
     // Each bootstrap query targets the newcomer's own identity, so gather
-    // every completion from newcomers in the newcomer phase.
-    let newcomer_by_actor: BTreeMap<ActorId, EndpointId> = newcomer_actors
-        .iter()
-        .copied()
-        .zip(newcomer_identities.iter().copied())
-        .collect();
+    // every completion from newcomers in the newcomer phase and exclude the
+    // source itself, which always ranks in its own closest set.
     let mut bootstrap_lookups = Vec::new();
-    for record in &world.trace()[newcomer_phase_start..] {
+    for record in phase_records {
         let Some(source) = newcomer_by_actor.get(&record.actor) else {
             continue;
         };
@@ -754,8 +761,6 @@ pub fn run_bucket_flood(
             let Decision::QueryCompleted { closest, .. } = decision else {
                 continue;
             };
-            // Bootstrap targets the newcomer itself, so the query source always
-            // ranks in the closest set. Count only contacts returned by peers.
             let returned: Vec<EndpointId> = closest
                 .iter()
                 .map(|entry| entry.id)
@@ -776,30 +781,33 @@ pub fn run_bucket_flood(
         }
     }
 
-    let report = BucketFloodReport {
-        victim,
+    let total_keypairs_tried = placements
+        .iter()
+        .map(|placement| placement.keypairs_tried)
+        .sum();
+    BucketFloodReport {
+        victim: *victim,
         victim_address: VICTIM_ADDRESS,
-        k: config.k,
-        bucket_count: config.bucket_count,
+        k: run.scenario.config.k,
+        bucket_count: *bucket_count,
         sybil_address: SYBIL_ADDRESS,
-        placements,
+        placements: placements.clone(),
         total_keypairs_tried,
         victim_target_buckets,
         victim_routing_sybil_entries,
         victim_routing_honest_entries,
         victim_routing_sybil_fraction,
-        newcomers: config.newcomers,
+        newcomers: newcomer_by_actor.len(),
         newcomers_admitted: newcomer_admitted_ids.len(),
-        newcomers_rejected_bucket_full,
+        newcomers_rejected_bucket_full: rejected_newcomer_ids.len(),
         newcomer_rejection_decisions: rejection_decisions,
         bootstrap_lookups,
         newcomer_route_entries,
         newcomer_sybil_route_entries,
-        trace_events: world.trace().len(),
-        invariant_violations: world.violations().len(),
-        settled: world.is_quiescent(),
-    };
-    Ok(report)
+        trace_events: trace.len(),
+        invariant_violations: run.world.violations().len(),
+        settled: run.world.is_quiescent(),
+    }
 }
 
 #[cfg(test)]
