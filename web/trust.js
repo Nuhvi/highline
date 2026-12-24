@@ -5,10 +5,17 @@
 
   const ui = {
     form: $("trust-controls"),
+    scenario: $("trust-scenario"),
     seed: $("trust-seed"),
     honest: $("trust-honest"),
-    sybils: $("trust-sybils"),
-    attacks: $("trust-attacks"),
+    founders: $("trust-founders"),
+    sybilRatio: $("trust-sybil-ratio"),
+    sybilCount: $("trust-sybil-count"),
+    compromised: $("trust-compromised"),
+    growth: $("trust-growth"),
+    reciprocity: $("trust-reciprocity"),
+    shortcut: $("trust-shortcut"),
+    k: $("trust-k"),
     cutoff: $("trust-cutoff"),
     cutoffValue: $("trust-cutoff-value"),
     multi: $("trust-multi"),
@@ -21,13 +28,77 @@
     statSybilMass: $("stat-sybil-mass"),
     graph: $("trust-graph"),
     inspector: $("trust-inspector"),
+    zoomIn: $("zoom-in"),
+    zoomOut: $("zoom-out"),
+    zoomReset: $("zoom-reset"),
+    zoomReadout: $("zoom-readout"),
+    smallWorldStats: $("smallworld-stats"),
+    bucketObservers: $("bucket-observers"),
+    bucketCaptured: $("bucket-captured"),
+    bucketBlocked: $("bucket-blocked"),
+    bucketShare: $("bucket-share"),
+    bucketWorst: $("bucket-worst"),
+    bucketVerdict: $("bucket-verdict"),
+    bucketChart: $("bucket-chart"),
+    bucketSummary: $("bucket-summary"),
   };
 
   const SVG_NS = "http://www.w3.org/2000/svg";
   const VIEW_WIDTH = 960;
   const VIEW_HEIGHT = 640;
-  const VIEW_PAD = 48;
   const STAY_PROBABILITY = 0.85;
+  const HONEST_GROUP_SIZE = 12;
+  const BUCKET_COUNT = 256;
+  const CHART_BUCKET_LIMIT = 20;
+  const OBSERVER_SAMPLE_LIMIT = 24;
+  const MAX_ZOOM = 12;
+
+  const SCENARIOS = {
+    bootstrap: {
+      honest: 36,
+      founders: 3,
+      sybilRatio: 0,
+      compromised: 0,
+      growth: 0,
+      reciprocity: 50,
+      shortcut: 10,
+      k: 8,
+      cutoff: 1.5,
+    },
+    growing: {
+      honest: 60,
+      founders: 3,
+      sybilRatio: 0,
+      compromised: 0,
+      growth: 35,
+      reciprocity: 55,
+      shortcut: 10,
+      k: 8,
+      cutoff: 1.0,
+    },
+    compromised: {
+      honest: 60,
+      founders: 3,
+      sybilRatio: 5,
+      compromised: 1,
+      growth: 30,
+      reciprocity: 55,
+      shortcut: 10,
+      k: 8,
+      cutoff: 1.0,
+    },
+    flood: {
+      honest: 60,
+      founders: 3,
+      sybilRatio: 100,
+      compromised: 1,
+      growth: 30,
+      reciprocity: 55,
+      shortcut: 10,
+      k: 8,
+      cutoff: 1.0,
+    },
+  };
 
   const state = {
     graph: null,
@@ -35,18 +106,36 @@
     focus: null,
     hovered: null,
     flow: new Map(),
-    trusted: new Set(),
     cutoff: 0.015,
+    trustedNodes: new Set(),
+    poolTrusted: false,
     previous: null,
     multiRoot: false,
     nodeEls: new Map(),
     edgeEls: new Map(),
+    svg: null,
+    zoom: 1,
+    center: { x: VIEW_WIDTH / 2, y: VIEW_HEIGHT / 2 },
+    baseView: { w: VIEW_WIDTH, h: VIEW_HEIGHT },
+    currentView: { x: 0, y: 0, w: VIEW_WIDTH, h: VIEW_HEIGHT },
+    pan: null,
+    bucket: null,
   };
+
+  function clamp(value, min, max) {
+    return Math.min(max, Math.max(min, value));
+  }
 
   function clampInt(value, min, max, fallback) {
     const parsed = Number.parseInt(value, 10);
     if (!Number.isFinite(parsed)) return fallback;
-    return Math.min(max, Math.max(min, parsed));
+    return clamp(parsed, min, max);
+  }
+
+  function clampNumber(value, min, max, fallback) {
+    const parsed = Number.parseFloat(value);
+    if (!Number.isFinite(parsed)) return fallback;
+    return clamp(parsed, min, max);
   }
 
   function hashSeed(text) {
@@ -81,227 +170,470 @@
     return copy;
   }
 
-  function splitSizes(total, groups) {
-    const base = Math.floor(total / groups);
-    const remainder = total % groups;
-    return Array.from({ length: groups }, (_, index) => base + (index < remainder ? 1 : 0));
+  const numberFormatter = new Intl.NumberFormat("en-US");
+
+  function formatCount(value) {
+    return numberFormatter.format(Math.round(value));
   }
 
-  function communityCountFor(honestCount) {
-    if (honestCount >= 48) return 4;
-    if (honestCount >= 24) return 3;
-    if (honestCount >= 14) return 2;
-    return 1;
+  function formatPercent(value, digits = 1) {
+    return `${(value * 100).toFixed(digits)}%`;
+  }
+
+  function formatPercentAdaptive(value) {
+    const percent = value * 100;
+    if (percent === 0) return "0%";
+    if (Math.abs(percent) < 0.01) return `${percent.toFixed(4)}%`;
+    if (Math.abs(percent) < 0.1) return `${percent.toFixed(3)}%`;
+    if (Math.abs(percent) < 1) return `${percent.toFixed(2)}%`;
+    return `${percent.toFixed(1)}%`;
+  }
+
+  function nodeMetrics(totalNodes) {
+    if (totalNodes <= 36) return { radius: 15, fontSize: 9, minDistance: 38 };
+    if (totalNodes <= 60) return { radius: 13, fontSize: 8, minDistance: 34 };
+    if (totalNodes <= 100) return { radius: 11.5, fontSize: 7.3, minDistance: 31 };
+    return { radius: 10.5, fontSize: 6.8, minDistance: 28.5 };
   }
 
   function readSettings() {
-    const honest = clampInt(ui.honest.value, 12, 48, 28);
-    const sybils = clampInt(ui.sybils.value, 0, 10, 6);
-    const attacks = clampInt(ui.attacks.value, 0, 5, 2);
+    const honest = clampInt(ui.honest.value, 12, 500, 36);
+    const founders = clampInt(ui.founders.value, 2, Math.min(6, honest), 3);
+    const sybilRatio = clampNumber(ui.sybilRatio.value, 0, 1000, 0);
+    const sybilCount = sybilRatio > 0 ? Math.max(1, Math.round(honest * sybilRatio)) : 0;
+    const compromised =
+      sybilCount > 0
+        ? clampInt(ui.compromised.value, 0, Math.min(10, honest - founders), 0)
+        : 0;
+    const growth = clampInt(ui.growth.value, 0, 100, 0);
+    const reciprocity = clampInt(ui.reciprocity.value, 0, 100, 50);
+    const shortcut = clampInt(ui.shortcut.value, 0, 50, 10);
+    const k = clampInt(ui.k.value, 1, 32, 8);
     const seed = clampInt(ui.seed.value, 0, 99999, 7);
-    return { seed, honest, sybils, attacks };
+    return {
+      scenario: ui.scenario.value,
+      seed,
+      honest,
+      founders,
+      sybilRatio,
+      sybilCount,
+      compromised,
+      growth,
+      reciprocity,
+      shortcut,
+      k,
+    };
   }
 
   function writeSettings(settings) {
     ui.seed.value = String(settings.seed);
     ui.honest.value = String(settings.honest);
-    ui.sybils.value = String(settings.sybils);
-    ui.attacks.value = String(settings.attacks);
-    ui.attacks.disabled = settings.sybils === 0;
+    ui.founders.value = String(settings.founders);
+    ui.sybilRatio.value = String(settings.sybilRatio);
+    ui.compromised.value = String(settings.compromised);
+    ui.growth.value = String(settings.growth);
+    ui.reciprocity.value = String(settings.reciprocity);
+    ui.shortcut.value = String(settings.shortcut);
+    ui.k.value = String(settings.k);
+    ui.sybilCount.textContent = `${formatCount(settings.sybilCount)} identities`;
+    ui.compromised.disabled = settings.sybilCount === 0;
+    ui.compromised.max = String(Math.min(10, settings.honest - settings.founders));
+  }
+
+  function applyScenario(name, { rebuild = true } = {}) {
+    const preset = SCENARIOS[name] ?? SCENARIOS.bootstrap;
+    ui.scenario.value = name;
+    ui.honest.value = String(preset.honest);
+    ui.founders.value = String(preset.founders);
+    ui.sybilRatio.value = String(preset.sybilRatio);
+    ui.compromised.value = String(preset.compromised);
+    ui.growth.value = String(preset.growth);
+    ui.reciprocity.value = String(preset.reciprocity);
+    ui.shortcut.value = String(preset.shortcut);
+    ui.k.value = String(preset.k);
+    ui.cutoff.value = String(preset.cutoff);
+    ui.cutoffValue.textContent = `${preset.cutoff.toFixed(2)}%`;
+    if (rebuild) buildFromControls();
+  }
+
+  function buildSmallWorld(honestCount, shortcutProbability, rng) {
+    const adjacency = Array.from({ length: honestCount }, () => new Set());
+    if (honestCount <= 1) {
+      return { adjacency, edges: [], stats: { clustering: 0, meanPath: 0, diameter: 0, components: 1 } };
+    }
+
+    const half = Math.max(1, Math.min(3, Math.floor((honestCount - 1) / 2)));
+    const edgeKeys = new Set();
+    const edges = [];
+
+    function addEdge(a, b) {
+      if (a === b) return false;
+      const key = a < b ? `${a}|${b}` : `${b}|${a}`;
+      if (edgeKeys.has(key)) return false;
+      edgeKeys.add(key);
+      adjacency[a].add(b);
+      adjacency[b].add(a);
+      edges.push([Math.min(a, b), Math.max(a, b)]);
+      return true;
+    }
+
+    for (let i = 0; i < honestCount; i += 1) {
+      for (let offset = 1; offset <= half; offset += 1) {
+        addEdge(i, (i + offset) % honestCount);
+      }
+    }
+
+    const rewired = [];
+    for (const [a, b] of edges) {
+      if (rng() >= shortcutProbability) {
+        rewired.push([Math.min(a, b), Math.max(a, b)]);
+        continue;
+      }
+      adjacency[a].delete(b);
+      adjacency[b].delete(a);
+      const oldKey = a < b ? `${a}|${b}` : `${b}|${a}`;
+      edgeKeys.delete(oldKey);
+      let replacement = -1;
+      for (let attempt = 0; attempt < 60; attempt += 1) {
+        const candidate = Math.floor(rng() * honestCount);
+        if (candidate !== a && candidate !== b && !adjacency[a].has(candidate)) {
+          replacement = candidate;
+          break;
+        }
+      }
+      if (replacement === -1) {
+        adjacency[a].add(b);
+        adjacency[b].add(a);
+        edgeKeys.add(oldKey);
+        rewired.push([Math.min(a, b), Math.max(a, b)]);
+      } else {
+        adjacency[a].add(replacement);
+        adjacency[replacement].add(a);
+        const key = a < replacement ? `${a}|${replacement}` : `${replacement}|${a}`;
+        edgeKeys.add(key);
+        rewired.push([Math.min(a, replacement), Math.max(a, replacement)]);
+      }
+    }
+
+    const stats = smallWorldStats(adjacency);
+    return { adjacency, edges: rewired, stats };
+  }
+
+  function smallWorldStats(adjacency) {
+    const n = adjacency.length;
+    if (n === 0) return { clustering: 0, meanPath: 0, diameter: 0, components: 0 };
+
+    let clusteringSum = 0;
+    for (let i = 0; i < n; i += 1) {
+      const neighbors = [...adjacency[i]];
+      const degree = neighbors.length;
+      if (degree < 2) continue;
+      let triangles = 0;
+      for (let j = 0; j < neighbors.length; j += 1) {
+        for (let k = j + 1; k < neighbors.length; k += 1) {
+          if (adjacency[neighbors[j]].has(neighbors[k])) triangles += 1;
+        }
+      }
+      clusteringSum += (2 * triangles) / (degree * (degree - 1));
+    }
+
+    let reachablePairs = 0;
+    let pathSum = 0;
+    let diameter = 0;
+    const seenGlobally = new Array(n).fill(false);
+    let components = 0;
+
+    for (let start = 0; start < n; start += 1) {
+      const distance = new Array(n).fill(-1);
+      const queue = [start];
+      distance[start] = 0;
+      for (let head = 0; head < queue.length; head += 1) {
+        const current = queue[head];
+        for (const next of adjacency[current]) {
+          if (distance[next] !== -1) continue;
+          distance[next] = distance[current] + 1;
+          queue.push(next);
+        }
+      }
+      if (!seenGlobally[start]) {
+        components += 1;
+        for (let i = 0; i < n; i += 1) {
+          if (distance[i] !== -1) seenGlobally[i] = true;
+        }
+      }
+      for (let target = 0; target < n; target += 1) {
+        if (target === start || distance[target] < 0) continue;
+        reachablePairs += 1;
+        pathSum += distance[target];
+        if (distance[target] > diameter) diameter = distance[target];
+      }
+    }
+
+    return {
+      clustering: clusteringSum / n,
+      meanPath: reachablePairs > 0 ? pathSum / reachablePairs : 0,
+      diameter,
+      components,
+    };
+  }
+
+  function addTrustEdge(set, from, to) {
+    if (from === to) return;
+    set.add(`${from}>${to}`);
   }
 
   function generateGraph(settings) {
     const rng = makeRng(
       hashSeed(
-        `highline-trust-v1:${settings.seed}:${settings.honest}:${settings.sybils}:${settings.attacks}`,
+        `highline-trust-v2:${settings.seed}:${settings.honest}:${settings.founders}:${settings.sybilCount}:${settings.compromised}:${settings.growth}:${settings.reciprocity}:${settings.shortcut}`,
       ),
     );
-    const communityCount = communityCountFor(settings.honest);
-    const communitySizes = splitSizes(settings.honest, communityCount);
-    const clusterCount = communityCount + (settings.sybils > 0 ? 1 : 0);
-    const sybilCluster = communityCount;
+    const honestCount = settings.honest;
+    const founders = settings.founders;
+    const sybilCount = settings.sybilCount;
+    const growth = settings.growth / 100;
+    const reciprocity = settings.reciprocity / 100;
+    const shortcut = settings.shortcut / 100;
 
-    const nodes = [];
-    const communities = Array.from({ length: communityCount }, () => []);
-
-    let honestIndex = 0;
-    for (let community = 0; community < communityCount; community += 1) {
-      for (let local = 0; local < communitySizes[community]; local += 1) {
-        const id = `h${honestIndex}`;
-        nodes.push({
-          id,
-          label: `H${honestIndex + 1}`,
-          role: "honest",
-          cluster: community,
-          community,
-          x: 0,
-          y: 0,
-        });
-        communities[community].push(id);
-        honestIndex += 1;
-      }
-    }
-
-    const sybilIds = [];
-    for (let i = 0; i < settings.sybils; i += 1) {
-      const id = `s${i}`;
-      nodes.push({
-        id,
-        label: `S${i + 1}`,
-        role: "sybil",
-        cluster: sybilCluster,
-        community: null,
+    const smallWorld = buildSmallWorld(honestCount, shortcut, rng);
+    const honestNodes = [];
+    for (let index = 0; index < honestCount; index += 1) {
+      const isFounder = index < founders;
+      honestNodes.push({
+        id: `h${index}`,
+        label: isFounder ? `F${index + 1}` : `H${index - founders + 1}`,
+        role: isFounder ? "founder" : "honest",
+        index,
+        pool: false,
+        count: 1,
+        cluster: Math.floor(index / HONEST_GROUP_SIZE),
+        compromised: false,
         x: 0,
         y: 0,
       });
-      sybilIds.push(id);
     }
 
-    const nodeById = new Map(nodes.map((node) => [node.id, node]));
-    const undirected = new Map();
-    const edgeKey = (a, b) => (a < b ? `${a}|${b}` : `${b}|${a}`);
+    const trust = new Set();
 
-    function addUndirected(a, b, kind = "honest") {
-      if (a === b) return false;
-      const key = edgeKey(a, b);
-      if (undirected.has(key)) return false;
-      undirected.set(key, { a, b, kind });
-      return true;
-    }
-
-    function addRing(group, kind) {
-      if (group.length < 2) return;
-      for (let i = 0; i < group.length; i += 1) {
-        addUndirected(group[i], group[(i + 1) % group.length], kind);
+    // Founders trust each other mutually.
+    for (let a = 0; a < founders; a += 1) {
+      for (let b = a + 1; b < founders; b += 1) {
+        addTrustEdge(trust, `h${a}`, `h${b}`);
+        addTrustEdge(trust, `h${b}`, `h${a}`);
       }
     }
 
-    function addRandomWithin(group, targetCount, kind) {
-      if (group.length < 2) return;
-      for (let n = 0; n < targetCount; n += 1) {
-        for (let attempt = 0; attempt < 50; attempt += 1) {
-          const a = pick(group, rng);
-          const b = pick(group, rng);
-          if (addUndirected(a, b, kind)) break;
-        }
+    // Every newcomer starts by trusting a subset of the founders. Founders
+    // never reciprocate merely because a newcomer trusts them.
+    for (let index = founders; index < honestCount; index += 1) {
+      const chosen = shuffle(
+        Array.from({ length: founders }, (_, founder) => `h${founder}`),
+        rng,
+      ).slice(0, 1 + Math.floor(rng() * founders));
+      for (const founderId of chosen) {
+        addTrustEdge(trust, `h${index}`, founderId);
       }
     }
 
-    for (let community = 0; community < communityCount; community += 1) {
-      const group = communities[community];
-      addRing(group, "honest");
-      addRandomWithin(group, Math.max(1, Math.round(group.length * 1.05)), "honest");
+    // Orient small-world social contacts into trust. Established members trust
+    // newer contacts only through the growth rule. Reciprocity can only add
+    // the newer-to-established direction, never make an established member
+    // trust a newcomer automatically.
+    for (const [older, newer] of smallWorld.edges) {
+      const olderTrustsNewer = rng() < growth;
+      let newerTrustsOlder = rng() < growth;
+      if (olderTrustsNewer && !newerTrustsOlder && rng() < reciprocity) {
+        newerTrustsOlder = true;
+      }
+      if (olderTrustsNewer) addTrustEdge(trust, `h${older}`, `h${newer}`);
+      if (newerTrustsOlder) addTrustEdge(trust, `h${newer}`, `h${older}`);
     }
 
-    // Keep the honest world connected, but with sparse bridges so trust is local.
-    if (communityCount > 1) {
-      for (let community = 0; community < communityCount - 1; community += 1) {
-        addUndirected(
-          pick(communities[community], rng),
-          pick(communities[community + 1], rng),
-          "honest",
-        );
-      }
-      const extraBridges = Math.max(1, communityCount - 1);
-      for (let n = 0; n < extraBridges; n += 1) {
-        for (let attempt = 0; attempt < 60; attempt += 1) {
-          const first = Math.floor(rng() * communityCount);
-          let second = Math.floor(rng() * (communityCount - 1));
-          if (second >= first) second += 1;
-          if (addUndirected(pick(communities[first], rng), pick(communities[second], rng), "honest")) {
-            break;
-          }
-        }
+    const incomingHonest = new Map(honestNodes.map((node) => [node.id, []]));
+    const outgoingHonest = new Map(honestNodes.map((node) => [node.id, []]));
+    const trustEdges = [...trust].map((key) => {
+      const [from, to] = key.split(">");
+      return { from, to };
+    });
+    trustEdges.sort((a, b) => {
+      const ai = Number.parseInt(a.from.slice(1), 10);
+      const bi = Number.parseInt(b.from.slice(1), 10);
+      if (ai !== bi) return ai - bi;
+      return Number.parseInt(a.to.slice(1), 10) - Number.parseInt(b.to.slice(1), 10);
+    });
+    for (const edge of trustEdges) {
+      incomingHonest.get(edge.to).push(edge.from);
+      outgoingHonest.get(edge.from).push(edge.to);
+    }
+
+    // Choose the most-trusted non-founders to turn into compromised vouchers.
+    const compromisedCandidates = honestNodes
+      .filter((node) => node.role !== "founder")
+      .map((node) => ({
+        node,
+        incoming: incomingHonest.get(node.id).length,
+        degree: smallWorld.adjacency[node.index].size,
+      }))
+      .sort(
+        (a, b) =>
+          b.incoming - a.incoming || b.degree - a.degree || a.node.index - b.node.index,
+      )
+      .slice(0, settings.compromised)
+      .map((entry) => entry.node);
+    for (const node of compromisedCandidates) node.compromised = true;
+
+    const nodes = [...honestNodes];
+    let poolNode = null;
+    if (sybilCount > 0) {
+      poolNode = {
+        id: "spool",
+        label: sybilCount === 1 ? "S1" : `S×${formatCount(sybilCount)}`,
+        shortLabel: "S×",
+        role: "sybil",
+        index: honestCount,
+        pool: true,
+        count: sybilCount,
+        cluster: Math.ceil(honestCount / HONEST_GROUP_SIZE),
+        compromised: false,
+        x: 0,
+        y: 0,
+      };
+      nodes.push(poolNode);
+    }
+
+    // Merge opposite honest endorsements into a mutual render edge.
+    const trustSet = trust;
+    const visitedPairs = new Set();
+    const honestRenderEdges = [];
+    for (const edge of trustEdges) {
+      const forward = `${edge.from}>${edge.to}`;
+      if (visitedPairs.has(forward)) continue;
+      const reverse = `${edge.to}>${edge.from}`;
+      if (trustSet.has(reverse)) {
+        visitedPairs.add(forward);
+        visitedPairs.add(reverse);
+        honestRenderEdges.push({ from: edge.from, to: edge.to, mutual: true });
+      } else {
+        visitedPairs.add(forward);
+        honestRenderEdges.push({ from: edge.from, to: edge.to, mutual: false });
       }
     }
 
-    if (sybilIds.length > 0) {
-      addRing(sybilIds, "sybil");
-      addRandomWithin(sybilIds, Math.max(1, Math.round(sybilIds.length * 1.35)), "sybil");
-    }
-
-    // Attack endorsements are one-way: an honest node vouches for a Sybil.
-    // They are concentrated in the first community so changing the root between
-    // communities produces visibly different leakage.
-    const attackEdges = [];
-    if (sybilIds.length > 0 && settings.attacks > 0) {
-      const sourcePool = [...shuffle(communities[0], rng)];
-      for (let community = 1; community < communityCount; community += 1) {
-        sourcePool.push(...shuffle(communities[community], rng));
-      }
-      const targetPool = shuffle(sybilIds, rng);
-      const total = Math.min(settings.attacks, sourcePool.length);
-      for (let i = 0; i < total; i += 1) {
-        const a = sourcePool[i];
-        const b = targetPool[i % targetPool.length];
-        if (!attackEdges.some((edge) => edge.a === a && edge.b === b)) {
-          attackEdges.push({ a, b });
-        }
-      }
-    }
+    const compromisedIds = compromisedCandidates.map((node) => node.id);
+    const attackEdges =
+      poolNode && compromisedIds.length > 0
+        ? compromisedIds.map((from) => ({ from, to: poolNode.id }))
+        : [];
 
     const graph = {
       settings,
-      communityCount,
-      clusterCount,
       nodes,
-      nodeById,
-      communities,
-      sybilIds,
-      undirected: [...undirected.values()],
+      nodeById: new Map(nodes.map((node) => [node.id, node])),
+      honestNodes,
+      honestById: new Map(honestNodes.map((node) => [node.id, node])),
+      founders: honestNodes.slice(0, founders),
+      poolNode,
+      sybilCount,
+      totalIdentities: honestCount + sybilCount,
+      honestCount,
+      smallWorld,
+      substrateEdges: smallWorld.edges,
+      trust,
+      trustEdges,
+      incomingHonest,
+      outgoingHonest,
+      honestRenderEdges,
       attackEdges,
-      attackTotal: attackEdges.length,
+      compromisedIds,
+      flow: null,
     };
 
-    graph.outgoing = buildOutgoing(graph);
-    layoutGraph(graph, clusterCount, rng);
+    graph.flow = buildFlowGraph(graph);
+    layoutGraph(graph, rng);
     return graph;
   }
 
-  function buildOutgoing(graph) {
+  function buildFlowGraph(graph) {
     const indexById = new Map(graph.nodes.map((node, index) => [node.id, index]));
-    const outgoing = graph.nodes.map(() => new Set());
-    for (const edge of graph.undirected) {
-      const a = indexById.get(edge.a);
-      const b = indexById.get(edge.b);
-      outgoing[a].add(b);
-      outgoing[b].add(a);
-    }
-    for (const edge of graph.attackEdges) {
-      const a = indexById.get(edge.a);
-      const b = indexById.get(edge.b);
-      outgoing[a].add(b);
-    }
-    const indexByNodeId = new Map(graph.nodes.map((node, index) => [node.id, index]));
-    return {
-      indexById: indexByNodeId,
-      lists: outgoing.map((set) => [...set]),
-    };
-  }
-
-  function layoutGraph(graph, clusterCount, rng) {
-    const centerX = VIEW_WIDTH / 2;
-    const centerY = VIEW_HEIGHT / 2 + 4;
-    const rx = VIEW_WIDTH * 0.305;
-    const ry = VIEW_HEIGHT * 0.255;
-    const centers = new Map();
-
-    for (let cluster = 0; cluster < clusterCount; cluster += 1) {
-      let angle;
-      if (clusterCount === 1) {
-        centers.set(cluster, { x: centerX, y: centerY });
+    const outgoing = graph.nodes.map(() => []);
+    for (const node of graph.nodes) {
+      const from = indexById.get(node.id);
+      if (node.pool) {
+        // The pool is a symmetric group of Sybil identities that only endorse
+        // each other, so its whole group circulates mass internally.
+        outgoing[from] = [{ to: from, weight: 1 }];
         continue;
       }
-      if (clusterCount === 2) {
-        angle = cluster === 0 ? Math.PI : 0;
-      } else {
-        angle = -Math.PI / 2 + (cluster * Math.PI * 2) / clusterCount;
+      const targets = [];
+      for (const targetId of graph.outgoingHonest.get(node.id) ?? []) {
+        targets.push({ to: indexById.get(targetId), weight: 1 });
       }
-      centers.set(cluster, {
-        x: centerX + Math.cos(angle) * rx,
-        y: centerY + Math.sin(angle) * ry,
-      });
+      if (node.compromised && graph.poolNode) {
+        // This voucher endorses every identity in the pool. Each is one
+        // outgoing endorsement choice in the random walk.
+        targets.push({ to: indexById.get(graph.poolNode.id), weight: graph.sybilCount });
+      }
+      outgoing[from] = targets;
     }
+    return { indexById, outgoing };
+  }
+
+  function layoutGraph(graph, rng) {
+    const metrics = nodeMetrics(graph.nodes.length);
+    const clusterCount = Math.max(...graph.nodes.map((node) => node.cluster)) + 1;
+    const useGrid = clusterCount > 5;
+    let viewWidth = VIEW_WIDTH;
+    let viewHeight = VIEW_HEIGHT;
+    let maxRadius;
+    const centers = new Map();
+
+    if (useGrid) {
+      const columns = Math.ceil(Math.sqrt(clusterCount * 1.35));
+      const rows = Math.ceil(clusterCount / columns);
+      const cellWidth = 190;
+      const cellHeight = 178;
+      const edge = 36;
+      viewWidth = columns * cellWidth + edge * 2;
+      viewHeight = rows * cellHeight + edge * 2;
+      maxRadius = 74;
+
+      for (let cluster = 0; cluster < clusterCount; cluster += 1) {
+        const row = Math.floor(cluster / columns);
+        const column = cluster % columns;
+        const membersInRow = Math.min(columns, clusterCount - row * columns);
+        const rowOffset = ((columns - membersInRow) * cellWidth) / 2;
+        centers.set(cluster, {
+          x: edge + rowOffset + cellWidth * (column + 0.5),
+          y: edge + cellHeight * (row + 0.5),
+        });
+      }
+    } else {
+      const centerX = VIEW_WIDTH / 2;
+      const centerY = VIEW_HEIGHT / 2 + 4;
+      const rx = VIEW_WIDTH * 0.305;
+      const ry = VIEW_HEIGHT * 0.255;
+      maxRadius = clusterCount >= 5 ? 78 : 96;
+
+      for (let cluster = 0; cluster < clusterCount; cluster += 1) {
+        let angle;
+        if (clusterCount === 1) {
+          centers.set(cluster, { x: centerX, y: centerY });
+          continue;
+        }
+        if (clusterCount === 2) {
+          angle = cluster === 0 ? Math.PI : 0;
+        } else {
+          angle = -Math.PI / 2 + (cluster * Math.PI * 2) / clusterCount;
+        }
+        centers.set(cluster, {
+          x: centerX + Math.cos(angle) * rx,
+          y: centerY + Math.sin(angle) * ry,
+        });
+      }
+    }
+
+    graph.viewWidth = viewWidth;
+    graph.viewHeight = viewHeight;
 
     const clusterMembers = new Map();
     for (const node of graph.nodes) {
@@ -310,26 +642,23 @@
     }
 
     const localEdges = new Map();
-    for (const edge of graph.undirected) {
-      const a = graph.nodeById.get(edge.a);
-      const b = graph.nodeById.get(edge.b);
-      if (a.cluster !== b.cluster) continue;
-      if (!localEdges.has(a.cluster)) localEdges.set(a.cluster, []);
-      localEdges.get(a.cluster).push(edge);
+    for (const [a, b] of graph.substrateEdges) {
+      const first = graph.honestNodes[a];
+      const second = graph.honestNodes[b];
+      if (first.cluster !== second.cluster) continue;
+      if (!localEdges.has(first.cluster)) localEdges.set(first.cluster, []);
+      localEdges.get(first.cluster).push({ a: first.id, b: second.id });
     }
 
-    // Lay out each community locally around its own anchor. Sparse bridges and
-    // attack links are drawn afterwards and must not pull whole communities
-    // into the canvas edges.
     for (const [cluster, members] of clusterMembers) {
       const center = centers.get(cluster);
-      const count = members.length;
-      if (count === 1) {
+      if (members.length === 1) {
         members[0].x = center.x;
         members[0].y = center.y;
         continue;
       }
 
+      const count = members.length;
       const initialRadius = Math.min(70, 17 + count * 4.2);
       const phase = rng() * Math.PI * 2;
       for (let index = 0; index < count; index += 1) {
@@ -342,9 +671,8 @@
       const positions = new Map();
       for (const node of members) positions.set(node.id, { x: node.x, y: node.y });
       const edges = localEdges.get(cluster) ?? [];
-      const spacing = count > 10 ? 44 : 48;
+      const spacing = metrics.minDistance + 8;
       const iterations = 240;
-      const maxRadius = clusterCount >= 5 ? 78 : 96;
 
       for (let iteration = 0; iteration < iterations; iteration += 1) {
         const disp = new Map(members.map((node) => [node.id, { x: 0, y: 0 }]));
@@ -420,11 +748,8 @@
         }
       }
 
-      // Force layouts can leave two labels nearly on top of each other.
-      // Finish with a deterministic separation pass so every node stays easy
-      // to click even in a ten-member community.
-      const minCenterDistance = graph.nodes.length <= 36 ? 38 : graph.nodes.length <= 48 ? 34 : 30;
-      for (let pass = 0; pass < 260; pass += 1) {
+      const minCenterDistance = metrics.minDistance;
+      for (let pass = 0; pass < 320; pass += 1) {
         let moved = false;
         for (let i = 0; i < count; i += 1) {
           const firstPos = positions.get(members[i].id);
@@ -465,22 +790,20 @@
 
       for (const node of members) {
         const pos = positions.get(node.id);
-        node.x = Math.min(VIEW_WIDTH - VIEW_PAD, Math.max(VIEW_PAD, pos.x));
-        node.y = Math.min(VIEW_HEIGHT - VIEW_PAD, Math.max(VIEW_PAD, pos.y));
+        node.x = Math.min(viewWidth - 24, Math.max(24, pos.x));
+        node.y = Math.min(viewHeight - 24, Math.max(24, pos.y));
       }
     }
   }
 
   function computeFlow(graph, roots) {
     const count = graph.nodes.length;
-    const rootIds = [...roots].filter((id) => graph.outgoing.indexById.has(id));
-    const masses = new Array(count).fill(0);
-
+    const rootIds = [...roots].filter((id) => graph.flow.indexById.has(id));
     if (rootIds.length === 0) {
       return new Map(graph.nodes.map((node) => [node.id, 0]));
     }
 
-    const rootIndices = rootIds.map((id) => graph.outgoing.indexById.get(id));
+    const rootIndices = rootIds.map((id) => graph.flow.indexById.get(id));
     const rootWeight = 1 / rootIndices.length;
     const restart = new Array(count).fill(0);
     for (const index of rootIndices) restart[index] = rootWeight;
@@ -488,18 +811,25 @@
     let current = restart.slice();
     let next = new Array(count).fill(0);
 
-    for (let iteration = 0; iteration < 2000; iteration += 1) {
+    for (let iteration = 0; iteration < 3000; iteration += 1) {
       for (let i = 0; i < count; i += 1) next[i] = (1 - STAY_PROBABILITY) * restart[i];
       let dangling = 0;
 
       for (let from = 0; from < count; from += 1) {
-        const outgoing = graph.outgoing.lists[from];
-        const share = STAY_PROBABILITY * current[from];
+        const outgoing = graph.flow.outgoing[from];
         if (outgoing.length === 0) {
-          dangling += share;
-        } else {
-          const each = share / outgoing.length;
-          for (const to of outgoing) next[to] += each;
+          dangling += STAY_PROBABILITY * current[from];
+          continue;
+        }
+        let totalWeight = 0;
+        for (const edge of outgoing) totalWeight += edge.weight;
+        if (totalWeight <= 0) {
+          dangling += STAY_PROBABILITY * current[from];
+          continue;
+        }
+        const share = STAY_PROBABILITY * current[from];
+        for (const edge of outgoing) {
+          next[edge.to] += (share * edge.weight) / totalWeight;
         }
       }
 
@@ -510,40 +840,31 @@
       let difference = 0;
       for (let i = 0; i < count; i += 1) difference += Math.abs(next[i] - current[i]);
       [current, next] = [next, current];
-      if (difference < 1e-14) break;
+      if (difference < 1e-13) break;
     }
 
-    for (let i = 0; i < count; i += 1) masses[i] = current[i];
-    return new Map(graph.nodes.map((node, index) => [node.id, masses[index]]));
+    return new Map(graph.nodes.map((node, index) => [node.id, current[index]]));
   }
 
-  function refreshTrust() {
-    state.flow = computeFlow(state.graph, state.roots);
+  function recomputeTrust() {
+    const graph = state.graph;
+    state.flow = computeFlow(graph, state.roots);
     const trusted = new Set();
-    for (const node of state.graph.nodes) {
+    for (const node of graph.honestNodes) {
       const mass = state.flow.get(node.id) ?? 0;
       if (state.roots.has(node.id) || mass >= state.cutoff - 1e-12) {
         trusted.add(node.id);
       }
     }
-    state.trusted = trusted;
-  }
-
-  function activeFocus() {
-    return state.hovered ?? state.focus;
-  }
-
-  function roleLabel(node) {
-    return node.role === "sybil" ? "Sybil identity" : "Honest member";
-  }
-
-  function clusterLabel(node) {
-    if (node.role === "sybil") return "Sybil cluster";
-    return `community ${node.cluster + 1} of ${state.graph.communityCount}`;
-  }
-
-  function formatPercent(value, digits = 1) {
-    return `${(value * 100).toFixed(digits)}%`;
+    let poolTrusted = false;
+    if (graph.poolNode) {
+      const poolMass = state.flow.get(graph.poolNode.id) ?? 0;
+      const perIdentity = poolMass / graph.sybilCount;
+      poolTrusted = state.roots.has(graph.poolNode.id) || perIdentity >= state.cutoff - 1e-12;
+      if (poolTrusted) trusted.add(graph.poolNode.id);
+    }
+    state.trustedNodes = trusted;
+    state.poolTrusted = poolTrusted;
   }
 
   function nodeSeeds() {
@@ -558,43 +879,57 @@
     return `${labels.slice(0, 3).join(", ")} +${labels.length - 3}`;
   }
 
+  function roleLabel(node) {
+    if (node.pool) return "Sybil pool";
+    if (node.compromised) return "Compromised voucher";
+    if (node.role === "founder") return "Founder";
+    return "Honest member";
+  }
+
+  function clusterLabel(node) {
+    if (node.pool) return `${formatCount(node.count)} identities · one aggregate pool`;
+    if (node.role === "founder") return "founding trust anchor";
+    return "newcomer / member";
+  }
+
+  function trustedStats() {
+    const graph = state.graph;
+    let honestTrusted = 0;
+    for (const node of graph.honestNodes) {
+      if (state.trustedNodes.has(node.id)) honestTrusted += 1;
+    }
+    const sybilTrusted = state.poolTrusted && graph.poolNode ? graph.sybilCount : 0;
+    const sybilMass = graph.poolNode ? state.flow.get(graph.poolNode.id) ?? 0 : 0;
+    return {
+      honestTrusted,
+      sybilTrusted,
+      trustedTotal: honestTrusted + sybilTrusted,
+      sybilMass,
+    };
+  }
+
   function statusTextAndClass() {
     const graph = state.graph;
     if (state.roots.size === 0) {
       return {
         className: "status warn",
-        text: "No root selected — trust flow is zero. Click any node to choose one.",
+        text: "No root selected — trust flow is zero. Click any node or the Sybil pool to choose one.",
       };
     }
-
-    let trustedHonest = 0;
-    let trustedSybils = 0;
-    let sybilMass = 0;
-    for (const node of graph.nodes) {
-      const trusted = state.trusted.has(node.id);
-      if (node.role === "sybil") {
-        sybilMass += state.flow.get(node.id) ?? 0;
-        if (trusted) trustedSybils += 1;
-      } else if (trusted) {
-        trustedHonest += 1;
-      }
-    }
-
-    const roots = nodeSeeds();
-    const sybilRoot = roots.some((node) => node.role === "sybil");
-    const rootPhrase = roots.length === 1 ? `Root ${rootSummaryText()}` : `Roots ${rootSummaryText()}`;
-    const base = `${rootPhrase} · ${state.trusted.size} of ${graph.nodes.length} nodes trusted (${trustedHonest} honest, ${trustedSybils} Sybils) · Sybils hold ${formatPercent(sybilMass, 1)} of total trust mass`;
-
+    const stats = trustedStats();
+    const rootPhrase = state.roots.size === 1 ? `Root ${rootSummaryText()}` : `Roots ${rootSummaryText()}`;
+    const base = `${rootPhrase} · ${formatCount(stats.trustedTotal)} of ${formatCount(graph.totalIdentities)} identities trusted (${formatCount(stats.honestTrusted)} honest, ${formatCount(stats.sybilTrusted)} Sybils) · Sybil pool holds ${formatPercentAdaptive(stats.sybilMass)} of total trust mass`;
+    const sybilRoot = graph.poolNode && state.roots.has(graph.poolNode.id);
     if (sybilRoot) {
       return {
         className: "status warn",
-        text: `${base} · a Sybil is acting as root, so its cluster is trusted`,
+        text: `${base} · the Sybil pool is a root, so every Sybil identity is trusted`,
       };
     }
-    if (trustedSybils > 0) {
+    if (stats.sybilTrusted > 0) {
       return {
         className: "status warn",
-        text: `${base} · attack links leaked enough mass for Sybils to pass the cutoff`,
+        text: `${base} · per-Sybil flow mass reached the cutoff`,
       };
     }
     return { className: "status ok", text: base };
@@ -602,18 +937,12 @@
 
   function renderStats() {
     const graph = state.graph;
-    const honest = graph.nodes.filter((node) => node.role === "honest");
-    const sybils = graph.nodes.filter((node) => node.role === "sybil");
-    const honestTrusted = honest.filter((node) => state.trusted.has(node.id)).length;
-    const sybilTrusted = sybils.filter((node) => state.trusted.has(node.id)).length;
-    let sybilMass = 0;
-    for (const node of sybils) sybilMass += state.flow.get(node.id) ?? 0;
-
+    const stats = trustedStats();
     ui.statRoots.textContent = String(state.roots.size);
-    ui.statTrusted.textContent = `${state.trusted.size} / ${graph.nodes.length}`;
-    ui.statHonest.textContent = `${honestTrusted} / ${honest.length}`;
-    ui.statSybils.textContent = `${sybilTrusted} / ${sybils.length}`;
-    ui.statSybilMass.textContent = formatPercent(sybilMass, 1);
+    ui.statTrusted.textContent = `${formatCount(stats.trustedTotal)} / ${formatCount(graph.totalIdentities)}`;
+    ui.statHonest.textContent = `${formatCount(stats.honestTrusted)} / ${formatCount(graph.honestCount)}`;
+    ui.statSybils.textContent = `${formatCount(stats.sybilTrusted)} / ${formatCount(graph.sybilCount)}`;
+    ui.statSybilMass.textContent = formatPercentAdaptive(stats.sybilMass);
   }
 
   function renderStatus() {
@@ -622,74 +951,128 @@
     ui.status.textContent = text;
   }
 
-  function updateGraphState() {
-    const graph = state.graph;
-    if (!graph) return;
+  function renderSmallWorldStats() {
+    const stats = state.graph.smallWorld.stats;
+    ui.smallWorldStats.innerHTML = `
+      <span class="sw-item" title="Average local clustering coefficient of the honest social substrate">clustering <strong>${stats.clustering.toFixed(2)}</strong></span>
+      <span class="sw-item" title="Average shortest path length between reachable honest identities">mean path <strong>${stats.meanPath.toFixed(2)}</strong></span>
+      <span class="sw-item" title="Largest shortest path length in the honest social substrate">diameter <strong>${stats.diameter}</strong></span>
+      <span class="sw-item" title="Connected components of the honest social substrate">components <strong>${stats.components}</strong></span>
+    `;
+  }
 
-    for (const node of graph.nodes) {
-      const entry = state.nodeEls.get(node.id);
-      if (!entry) continue;
-      const mass = state.flow.get(node.id) ?? 0;
-      const trusted = state.trusted.has(node.id);
-      const root = state.roots.has(node.id);
-      entry.el.classList.toggle("is-trusted", trusted);
-      entry.el.classList.toggle("is-untrusted", !trusted);
-      entry.el.classList.toggle("is-root", root);
-      entry.el.setAttribute("aria-pressed", root ? "true" : "false");
-      entry.el.setAttribute(
-        "aria-label",
-        `${node.label}, ${roleLabel(node)}, ${root ? "root, " : ""}${trusted ? "trusted" : "below cutoff"}, trust mass ${formatPercent(mass, 2)}`,
+  function applyViewBox() {
+    const base = state.baseView;
+    const zoom = state.zoom;
+    const width = base.w / zoom;
+    const height = base.h / zoom;
+    let x = clamp(state.center.x - width / 2, 0, Math.max(0, base.w - width));
+    let y = clamp(state.center.y - height / 2, 0, Math.max(0, base.h - height));
+    state.center = { x: x + width / 2, y: y + height / 2 };
+    state.currentView = { x, y, w: width, h: height };
+    if (state.svg) {
+      state.svg.setAttribute(
+        "viewBox",
+        `${x.toFixed(2)} ${y.toFixed(2)} ${width.toFixed(2)} ${height.toFixed(2)}`,
       );
-      const summary = `${node.label} · ${trusted ? "trusted" : "below cutoff"}${root ? " · root" : ""} · t = ${formatPercent(mass, 2)}`;
-      entry.title.textContent = summary;
     }
+    ui.zoomReadout.textContent = `${Math.round(zoom * 100)}%`;
+    ui.graph.classList.toggle("is-zoomed", zoom > 1.001);
+    ui.zoomOut.disabled = zoom <= 1.001;
+    ui.zoomReset.disabled = zoom <= 1.001;
   }
 
-  function clearHover() {
-    if (state.hovered === null) return;
-    state.hovered = null;
-    for (const edge of state.edgeEls.values()) edge.classList.remove("is-hover");
-    renderInspector();
+  function resetZoom() {
+    state.zoom = 1;
+    state.center = { x: state.baseView.w / 2, y: state.baseView.h / 2 };
+    state.currentView = { x: 0, y: 0, w: state.baseView.w, h: state.baseView.h };
+    ui.graph.scrollLeft = 0;
+    ui.graph.scrollTop = 0;
+    applyViewBox();
   }
 
-  function setHover(id) {
-    if (state.hovered === id) return;
-    state.hovered = id;
-    for (const edge of state.edgeEls.values()) {
-      edge.classList.toggle("is-hover", edge.dataset.a === id || edge.dataset.b === id);
+  function zoomAt(nextZoom, clientX, clientY) {
+    if (!state.svg) return;
+    const targetZoom = clamp(nextZoom, 1, MAX_ZOOM);
+    if (Math.abs(targetZoom - state.zoom) < 1e-4) return;
+    const rect = state.svg.getBoundingClientRect();
+    let anchorX = clientX;
+    let anchorY = clientY;
+    if (typeof anchorX !== "number" || typeof anchorY !== "number") {
+      const visible = ui.graph.getBoundingClientRect();
+      anchorX = visible.left + visible.width / 2;
+      anchorY = visible.top + visible.height / 2;
     }
-    renderInspector();
+    let u = 0.5;
+    let v = 0.5;
+    if (rect.width > 0 && rect.height > 0) {
+      u = clamp((anchorX - rect.left) / rect.width, 0, 1);
+      v = clamp((anchorY - rect.top) / rect.height, 0, 1);
+    }
+    const old = state.currentView;
+    const worldX = old.x + u * old.w;
+    const worldY = old.y + v * old.h;
+    const base = state.baseView;
+    const width = base.w / targetZoom;
+    const height = base.h / targetZoom;
+    const nextX = clamp(worldX - u * width, 0, Math.max(0, base.w - width));
+    const nextY = clamp(worldY - v * height, 0, Math.max(0, base.h - height));
+    state.zoom = targetZoom;
+    state.center = { x: nextX + width / 2, y: nextY + height / 2 };
+    applyViewBox();
   }
 
-  function normalEdgeClass(edge) {
-    return edge.kind === "sybil" ? "edge sybil-edge" : "edge honest-edge";
+  function poolRadiusFor(metrics) {
+    if (!state.graph || !state.graph.poolNode) return 28;
+    return Math.max(25, Math.round(metrics.radius * 1.85));
   }
 
   function renderGraph() {
     const graph = state.graph;
     state.nodeEls = new Map();
     state.edgeEls = new Map();
+    state.svg = null;
     ui.graph.replaceChildren();
 
     const svg = document.createElementNS(SVG_NS, "svg");
-    svg.setAttribute("viewBox", `0 0 ${VIEW_WIDTH} ${VIEW_HEIGHT}`);
+    const graphWidth = graph.viewWidth;
+    const graphHeight = graph.viewHeight;
+    svg.setAttribute("viewBox", `0 0 ${graphWidth} ${graphHeight}`);
     svg.setAttribute("role", "group");
-    svg.setAttribute("aria-label", "Root-dependent endorsement graph");
+    svg.setAttribute("aria-label", "Directed trust graph");
+    svg.style.width =
+      graph.nodes.length > 48 ? `${Math.max(960, graphWidth)}px` : "100%";
+
+    const metrics = nodeMetrics(graph.nodes.length);
+    const radius = metrics.radius;
+    const fontSize = metrics.fontSize;
+    const poolRadius = poolRadiusFor(metrics);
+    const arrowSize = Math.max(6.2, Math.min(8.7, radius * 0.55));
 
     const defs = document.createElementNS(SVG_NS, "defs");
-    const marker = document.createElementNS(SVG_NS, "marker");
-    marker.setAttribute("id", "trust-arrow");
-    marker.setAttribute("viewBox", "0 0 8 8");
-    marker.setAttribute("refX", "7");
-    marker.setAttribute("refY", "4");
-    marker.setAttribute("markerWidth", "7");
-    marker.setAttribute("markerHeight", "7");
-    marker.setAttribute("orient", "auto-start-reverse");
-    const arrow = document.createElementNS(SVG_NS, "path");
-    arrow.setAttribute("d", "M 0 0 L 8 4 L 0 8 z");
-    arrow.setAttribute("fill", "rgba(180, 35, 35, 0.82)");
-    marker.append(arrow);
-    defs.append(marker);
+    function addArrowMarker(id, fill, size = arrowSize) {
+      const half = size / 2;
+      const marker = document.createElementNS(SVG_NS, "marker");
+      marker.setAttribute("id", id);
+      marker.setAttribute("viewBox", `0 0 ${size} ${size}`);
+      marker.setAttribute("refX", size.toFixed(2));
+      marker.setAttribute("refY", half.toFixed(2));
+      marker.setAttribute("markerWidth", size.toFixed(2));
+      marker.setAttribute("markerHeight", size.toFixed(2));
+      marker.setAttribute("markerUnits", "userSpaceOnUse");
+      marker.setAttribute("orient", "auto-start-reverse");
+      const arrow = document.createElementNS(SVG_NS, "path");
+      arrow.setAttribute(
+        "d",
+        `M 0 0 L ${size.toFixed(2)} ${half.toFixed(2)} L 0 ${size.toFixed(2)} z`,
+      );
+      arrow.setAttribute("fill", fill);
+      marker.append(arrow);
+      defs.append(marker);
+    }
+    addArrowMarker("trust-arrow-honest", "#788b98");
+    addArrowMarker("trust-arrow-attack", "rgba(180, 35, 35, 0.88)", arrowSize + 0.6);
+    addArrowMarker("trust-arrow-loop", "#c17a76");
     svg.append(defs);
 
     const edgeLayer = document.createElementNS(SVG_NS, "g");
@@ -697,52 +1080,78 @@
     const nodeLayer = document.createElementNS(SVG_NS, "g");
     svg.append(edgeLayer, nodeLayer);
 
-    const radius = graph.nodes.length <= 36 ? 15 : graph.nodes.length <= 48 ? 13.5 : 12;
-    const fontSize = radius <= 12 ? 7.4 : radius <= 13.5 ? 8 : 9;
-
-    const orderedEdges = [
-      ...graph.undirected.filter((edge) => edge.kind !== "sybil"),
-      ...graph.undirected.filter((edge) => edge.kind === "sybil"),
-    ];
-    for (const edge of orderedEdges) {
-      const a = graph.nodeById.get(edge.a);
-      const b = graph.nodeById.get(edge.b);
-      const line = document.createElementNS(SVG_NS, "line");
-      line.setAttribute("x1", a.x.toFixed(2));
-      line.setAttribute("y1", a.y.toFixed(2));
-      line.setAttribute("x2", b.x.toFixed(2));
-      line.setAttribute("y2", b.y.toFixed(2));
-      line.setAttribute("class", normalEdgeClass(edge));
-      line.dataset.a = edge.a;
-      line.dataset.b = edge.b;
-      edgeLayer.append(line);
-      state.edgeEls.set(`u:${edge.a}:${edge.b}`, line);
+    function endpointRadius(id) {
+      const node = graph.nodeById.get(id);
+      return node && node.pool ? poolRadius : radius;
     }
 
-    for (const edge of graph.attackEdges) {
-      const a = graph.nodeById.get(edge.a);
-      const b = graph.nodeById.get(edge.b);
+    function appendSegment(edge, options) {
+      const a = graph.nodeById.get(edge.from);
+      const b = graph.nodeById.get(edge.to);
       const dx = b.x - a.x;
       const dy = b.y - a.y;
       const length = Math.hypot(dx, dy) || 1;
-      const endX = b.x - (dx / length) * (radius + 5);
-      const endY = b.y - (dy / length) * (radius + 5);
+      const ux = dx / length;
+      const uy = dy / length;
+      const startTrim = endpointRadius(edge.from) + 2.5;
+      const endTrim = endpointRadius(edge.to) + 2.5;
       const line = document.createElementNS(SVG_NS, "line");
-      line.setAttribute("x1", a.x.toFixed(2));
-      line.setAttribute("y1", a.y.toFixed(2));
-      line.setAttribute("x2", endX.toFixed(2));
-      line.setAttribute("y2", endY.toFixed(2));
-      line.setAttribute("class", "edge attack-edge");
-      line.setAttribute("marker-end", "url(#trust-arrow)");
-      line.dataset.a = edge.a;
-      line.dataset.b = edge.b;
+      line.setAttribute("x1", (a.x + ux * startTrim).toFixed(2));
+      line.setAttribute("y1", (a.y + uy * startTrim).toFixed(2));
+      line.setAttribute("x2", (b.x - ux * endTrim).toFixed(2));
+      line.setAttribute("y2", (b.y - uy * endTrim).toFixed(2));
+      line.setAttribute("class", options.className);
+      if (options.markerStart) line.setAttribute("marker-start", options.markerStart);
+      if (options.markerEnd) line.setAttribute("marker-end", options.markerEnd);
+      line.dataset.a = edge.from;
+      line.dataset.b = edge.to;
       edgeLayer.append(line);
-      state.edgeEls.set(`a:${edge.a}:${edge.b}`, line);
+      state.edgeEls.set(options.key, line);
+    }
+
+    let edgeCounter = 0;
+    for (const edge of graph.honestRenderEdges) {
+      const marker = "url(#trust-arrow-honest)";
+      appendSegment(edge, {
+        className: "edge honest-edge",
+        markerStart: edge.mutual ? marker : null,
+        markerEnd: marker,
+        key: `u:${edge.from}:${edge.to}:${edgeCounter++}`,
+      });
+    }
+
+    for (const edge of graph.attackEdges) {
+      appendSegment(edge, {
+        className: "edge attack-edge",
+        markerStart: null,
+        markerEnd: "url(#trust-arrow-attack)",
+        key: `a:${edge.from}:${edge.to}:${edgeCounter++}`,
+      });
+    }
+
+    if (graph.poolNode) {
+      const pool = graph.poolNode;
+      const r = poolRadius + 3;
+      const path = document.createElementNS(SVG_NS, "path");
+      const x = pool.x;
+      const y = pool.y;
+      path.setAttribute(
+        "d",
+        `M ${(x + r * 0.72).toFixed(2)} ${(y - r * 0.68).toFixed(2)} C ${(x + r * 1.75).toFixed(2)} ${(y - r * 1.45).toFixed(2)}, ${(x + r * 1.65).toFixed(2)} ${(y + r * 0.35).toFixed(2)}, ${(x + r * 0.68).toFixed(2)} ${(y + r * 0.72).toFixed(2)}`,
+      );
+      path.setAttribute("class", "edge sybil-edge self-loop");
+      path.setAttribute("marker-end", "url(#trust-arrow-loop)");
+      path.dataset.a = pool.id;
+      path.dataset.b = pool.id;
+      edgeLayer.append(path);
+      state.edgeEls.set("pool-loop", path);
     }
 
     for (const node of graph.nodes) {
+      const isPool = Boolean(node.pool);
+      const nodeRadius = isPool ? poolRadius : radius;
       const group = document.createElementNS(SVG_NS, "g");
-      group.setAttribute("class", `node is-${node.role} is-untrusted`);
+      group.setAttribute("class", `node is-${node.role} is-untrusted${node.compromised ? " is-compromised" : ""}${isPool ? " is-pool" : ""}`);
       group.setAttribute("transform", `translate(${node.x.toFixed(2)} ${node.y.toFixed(2)})`);
       group.setAttribute("tabindex", "0");
       group.setAttribute("role", "button");
@@ -751,41 +1160,83 @@
 
       const rootRing = document.createElementNS(SVG_NS, "circle");
       rootRing.setAttribute("class", "node-ring");
-      rootRing.setAttribute("r", (radius + 4.5).toFixed(2));
+      rootRing.setAttribute("r", (nodeRadius + 4.5).toFixed(2));
 
       const hoverRing = document.createElementNS(SVG_NS, "circle");
       hoverRing.setAttribute("class", "node-hover-ring");
-      hoverRing.setAttribute("r", (radius + 8).toFixed(2));
+      hoverRing.setAttribute("r", (nodeRadius + 8).toFixed(2));
 
       const circle = document.createElementNS(SVG_NS, "circle");
       circle.setAttribute("class", "node-circle");
-      circle.setAttribute("r", radius.toFixed(2));
+      circle.setAttribute("r", nodeRadius.toFixed(2));
 
       const label = document.createElementNS(SVG_NS, "text");
       label.setAttribute("class", "node-label");
-      label.setAttribute("style", `font-size:${fontSize}px`);
-      label.setAttribute("y", "0.5");
+      label.setAttribute(
+        "style",
+        `font-size:${isPool ? Math.max(7.2, Math.min(9, nodeRadius * 0.29)) : fontSize}px`,
+      );
+      label.setAttribute("y", isPool ? "-1.8" : "0.5");
       label.textContent = node.label;
+
+      let subLabel = null;
+      if (isPool) {
+        subLabel = document.createElementNS(SVG_NS, "text");
+        subLabel.setAttribute("class", "pool-sub");
+        subLabel.setAttribute("y", "9.5");
+        subLabel.textContent = "POOL";
+      }
 
       const rootBadge = document.createElementNS(SVG_NS, "g");
       rootBadge.setAttribute("class", "root-badge");
-      const badgeOffset = radius * 0.72;
-      rootBadge.setAttribute("transform", `translate(${badgeOffset.toFixed(2)} ${(-badgeOffset).toFixed(2)})`);
+      const badgeOffset = nodeRadius * 0.74;
+      const badgeRadius = isPool ? 7 : radius >= 14 ? 7 : radius >= 12 ? 6 : 5.5;
+      rootBadge.setAttribute(
+        "transform",
+        `translate(${badgeOffset.toFixed(2)} ${(-badgeOffset).toFixed(2)})`,
+      );
       const badgeCircle = document.createElementNS(SVG_NS, "circle");
-      badgeCircle.setAttribute("r", "7");
+      badgeCircle.setAttribute("r", badgeRadius.toFixed(1));
       const badgeStar = document.createElementNS(SVG_NS, "text");
       badgeStar.setAttribute("y", "0.5");
+      badgeStar.setAttribute("style", `font-size:${(badgeRadius * 1.25).toFixed(1)}px`);
       badgeStar.textContent = "★";
       rootBadge.append(badgeCircle, badgeStar);
+
+      let compBadge = null;
+      if (!isPool) {
+        compBadge = document.createElementNS(SVG_NS, "g");
+        compBadge.setAttribute("class", "comp-badge");
+        compBadge.setAttribute(
+          "transform",
+          `translate(${(-badgeOffset).toFixed(2)} ${badgeOffset.toFixed(2)})`,
+        );
+        const compCircle = document.createElementNS(SVG_NS, "circle");
+        compCircle.setAttribute("r", (badgeRadius - 0.8).toFixed(1));
+        const compText = document.createElementNS(SVG_NS, "text");
+        compText.setAttribute("y", "0.4");
+        compText.setAttribute("style", `font-size:${(badgeRadius * 1.15).toFixed(1)}px`);
+        compText.textContent = "!";
+        compBadge.append(compCircle, compText);
+      }
 
       const title = document.createElementNS(SVG_NS, "title");
       title.textContent = node.label;
 
       const hit = document.createElementNS(SVG_NS, "circle");
       hit.setAttribute("class", "node-hit");
-      hit.setAttribute("r", (radius + 7).toFixed(2));
+      hit.setAttribute(
+        "r",
+        isPool
+          ? (nodeRadius + 4).toFixed(2)
+          : Math.min(nodeRadius + 6, metrics.minDistance / 2 + 0.25).toFixed(2),
+      );
 
-      group.append(rootRing, hoverRing, circle, label, rootBadge, title, hit);
+      group.append(rootRing, hoverRing, circle, label);
+      if (subLabel) group.append(subLabel);
+      group.append(rootBadge);
+      if (compBadge) group.append(compBadge);
+      group.append(title, hit);
 
       group.addEventListener("mouseenter", () => setHover(node.id));
       group.addEventListener("mouseleave", () => {
@@ -808,6 +1259,71 @@
     }
 
     ui.graph.append(svg);
+    state.svg = svg;
+    state.zoom = 1;
+    state.center = { x: graphWidth / 2, y: graphHeight / 2 };
+    state.baseView = { w: graphWidth, h: graphHeight };
+    ui.graph.scrollLeft = 0;
+    ui.graph.scrollTop = 0;
+    applyViewBox();
+
+    svg.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0 || state.zoom <= 1.001) return;
+      if (event.target.closest(".node")) return;
+      event.preventDefault();
+      state.pan = {
+        pointerId: event.pointerId,
+        startX: event.clientX,
+        startY: event.clientY,
+        view: { ...state.currentView },
+        rect: svg.getBoundingClientRect(),
+      };
+      ui.graph.classList.add("is-panning");
+    });
+  }
+
+  function clearHover() {
+    if (state.hovered === null) return;
+    state.hovered = null;
+    for (const edge of state.edgeEls.values()) edge.classList.remove("is-hover");
+    renderInspector();
+  }
+
+  function setHover(id) {
+    if (state.hovered === id) return;
+    state.hovered = id;
+    for (const edge of state.edgeEls.values()) {
+      edge.classList.toggle("is-hover", edge.dataset.a === id || edge.dataset.b === id);
+    }
+    renderInspector();
+  }
+
+  function updateGraphState() {
+    const graph = state.graph;
+    if (!graph) return;
+
+    for (const node of graph.nodes) {
+      const entry = state.nodeEls.get(node.id);
+      if (!entry) continue;
+      const root = state.roots.has(node.id);
+      const trusted = state.trustedNodes.has(node.id);
+      const mass = state.flow.get(node.id) ?? 0;
+      const perIdentity = node.pool ? mass / node.count : mass;
+      entry.el.classList.toggle("is-trusted", trusted);
+      entry.el.classList.toggle("is-untrusted", !trusted);
+      entry.el.classList.toggle("is-root", root);
+      entry.el.classList.toggle("is-compromised", Boolean(node.compromised));
+      entry.el.setAttribute("aria-pressed", root ? "true" : "false");
+      entry.el.setAttribute(
+        "aria-label",
+        node.pool
+          ? `Sybil pool of ${formatCount(node.count)} identities, ${root ? "root, " : ""}${trusted ? "trusted" : "below cutoff"}, total mass ${formatPercentAdaptive(mass)}, per identity ${formatPercentAdaptive(perIdentity)}`
+          : `${node.label}, ${roleLabel(node)}, ${root ? "root, " : ""}${trusted ? "trusted" : "below cutoff"}, trust mass ${formatPercentAdaptive(mass)}`,
+      );
+      entry.title.textContent = node.pool
+        ? `${node.label} · ${formatCount(node.count)} identities · ${trusted ? "trusted" : "below cutoff"}${root ? " · root" : ""} · total ${formatPercentAdaptive(mass)} · per identity ${formatPercentAdaptive(perIdentity)}`
+        : `${node.label} · ${roleLabel(node)} · ${trusted ? "trusted" : "below cutoff"}${root ? " · root" : ""} · ${formatPercentAdaptive(mass)}`;
+    }
   }
 
   function diffForCurrent() {
@@ -816,7 +1332,7 @@
     const gained = [];
     const lost = [];
     for (const node of state.graph.nodes) {
-      const now = state.trusted.has(node.id);
+      const now = state.trustedNodes.has(node.id);
       const before = previous.trusted.has(node.id);
       if (now && !before) gained.push(node);
       if (!now && before) lost.push(node);
@@ -831,19 +1347,40 @@
     };
   }
 
-  function chipHtml(node, prefix = "", className = "") {
+  function chipHtml(node, prefix, className) {
     const classes = ["diff-chip", className, node.role === "sybil" ? "sybil" : ""]
       .filter(Boolean)
       .join(" ");
-    return `<span class="${classes}" title="${node.role === "sybil" ? "Sybil identity" : "Honest member"}">${prefix}${node.label}</span>`;
+    return `<span class="${classes}" title="${roleLabel(node)}">${prefix}${node.label}</span>`;
   }
 
   function diffChips(nodes, prefix, className) {
     if (nodes.length === 0) return "";
-    const shown = nodes.slice(0, 16);
+    const shown = nodes.slice(0, 18);
     const extra = nodes.length - shown.length;
     const chips = shown.map((node) => chipHtml(node, prefix, className)).join("");
-    return chips + (extra > 0 ? `<span class="diff-chip ${className}">+${extra} more</span>` : "");
+    return chips + (extra > 0 ? `<span class="diff-chip ${className}">${prefix}${extra} more</span>` : "");
+  }
+
+  function neighborCounts(node) {
+    if (node.pool) {
+      return {
+        trusts: node.count > 1 ? node.count - 1 : 0,
+        trustedBy: state.graph.attackEdges.filter((edge) => edge.to === node.id).length,
+        mutual: 0,
+      };
+    }
+    const outgoing = state.graph.outgoingHonest.get(node.id) ?? [];
+    const incoming = state.graph.incomingHonest.get(node.id) ?? [];
+    let mutual = 0;
+    for (const target of outgoing) {
+      if (state.graph.trust.has(`${target}>${node.id}`)) mutual += 1;
+    }
+    return {
+      trusts: outgoing.length + (node.compromised && state.graph.poolNode ? 1 : 0),
+      trustedBy: incoming.length,
+      mutual,
+    };
   }
 
   function renderInspector() {
@@ -853,89 +1390,124 @@
       return;
     }
 
-    const focusId = activeFocus() ?? state.focus;
+    const focusId = state.hovered ?? state.focus;
     const node = graph.nodeById.get(focusId);
-    const mass = state.flow.get(focusId) ?? 0;
-    const trusted = state.trusted.has(focusId);
     const root = state.roots.has(focusId);
-
+    const trusted = state.trustedNodes.has(focusId);
+    const mass = state.flow.get(focusId) ?? 0;
     let focusHtml = "";
+
     if (node) {
       const badge = root
         ? `<span class="badge root">Root</span>`
         : trusted
           ? `<span class="badge trusted">Trusted</span>`
           : `<span class="badge">Below cutoff</span>`;
+      const neighbors = neighborCounts(node);
       let explanation;
-      if (root) {
-        explanation = state.roots.size === 1
-          ? "This is the only root, so every restart begins here. A root is always marked trusted, even if its own mass is below the cutoff."
-          : `This is one of ${state.roots.size} equal roots, so each restart weight is ${formatPercent(1 / state.roots.size, 1)}. Roots are always marked trusted.`;
-      } else if (trusted) {
-        explanation = `Its flow mass is at or above the ${formatPercent(state.cutoff, 2)} cutoff. Mass is an output of graph position, not a rating assigned by the root.`;
-      } else {
-        explanation = `Its flow mass is below the ${formatPercent(state.cutoff, 2)} cutoff. It can still receive a small amount of flow without being counted as trusted.`;
-      }
-      if (node.role === "sybil" && trusted && !root) {
-        explanation += " This Sybil identity is trusted because attack endorsements leaked enough mass into its cluster.";
-      } else if (node.role === "sybil" && !trusted && mass > 0) {
-        explanation += " It receives leaked mass but not enough to pass the cutoff.";
-      }
-
-      focusHtml = `
-        <section class="inspector-section">
-          <span class="kicker">${state.hovered ? "Hovered node" : "Current focus"}</span>
-          <div class="focus-head">
-            <div class="focus-node ${node.role === "sybil" ? "sybil" : ""} ${trusted ? "" : "untrusted"}">${node.label}</div>
-            <div class="focus-title">
-              <h2>${roleLabel(node)}</h2>
-              <p>${clusterLabel(node)} · click to ${state.multiRoot ? "toggle as root" : "make root"}</p>
+      if (node.pool) {
+        const perIdentity = mass / node.count;
+        if (root) {
+          explanation =
+            "The whole Sybil pool is pinned as a root, so every identity in it is treated as fully trusted. The bucket test marks all its identities eligible.";
+        } else if (trusted) {
+          explanation = `Per-identity flow mass is at or above the ${formatPercent(state.cutoff, 2)} cutoff, so the pool counts all ${formatCount(node.count)} identities as trusted.`;
+        } else if (mass > 0) {
+          explanation = `The pool receives ${formatPercentAdaptive(mass)} of total flow, but each Sybil gets only ${formatPercentAdaptive(perIdentity)} — below the ${formatPercent(state.cutoff, 2)} cutoff. More identities split the pool further.`;
+        } else {
+          explanation = `No trust reaches this pool. Each of the ${formatCount(node.count)} identities has zero flow mass.`;
+        }
+        focusHtml = `
+          <section class="inspector-section">
+            <span class="kicker">${state.hovered ? "Hovered pool" : "Current focus"}</span>
+            <div class="focus-head">
+              <div class="focus-node pool ${trusted ? "" : "untrusted"}">S×</div>
+              <div class="focus-title">
+                <h2>Sybil pool</h2>
+                <p>${formatCount(node.count)} identities · one aggregate node</p>
+              </div>
+              ${badge}
             </div>
-            ${badge}
-          </div>
-          <div class="focus-mass">
-            <strong>${formatPercent(mass, 2)}</strong>
-            <span>of total trust mass · cutoff ${formatPercent(state.cutoff, 2)}</span>
-          </div>
-          <p>${explanation}</p>
-        </section>
-      `;
+            <div class="focus-mass">
+              <strong>${formatPercentAdaptive(mass)}</strong>
+              <span>total pool mass · ${formatPercentAdaptive(perIdentity)} per identity · cutoff ${formatPercent(state.cutoff, 2)}</span>
+            </div>
+            <p>${explanation}</p>
+            <div class="assessment-list compact">
+              <div class="assessment-row"><span>Attack endorsements in</span><strong>${neighbors.trustedBy} compromised voucher${neighbors.trustedBy === 1 ? "" : "s"}</strong></div>
+              <div class="assessment-row"><span>Internal endorsements</span><strong>mutual within pool</strong></div>
+            </div>
+          </section>
+        `;
+      } else {
+        const explanationParts = [];
+        if (root) {
+          explanationParts.push(
+            state.roots.size === 1
+              ? "This is the only root, so every restart begins here. A root is always marked trusted."
+              : `This is one of ${state.roots.size} equal roots, so each restart weight is ${formatPercent(1 / state.roots.size, 1)}. Roots are always marked trusted.`,
+          );
+        } else if (trusted) {
+          explanationParts.push(
+            `Its flow mass is at or above the ${formatPercent(state.cutoff, 2)} cutoff. Mass is an output of graph position, not a rating assigned by the root.`,
+          );
+        } else {
+          explanationParts.push(
+            `Its flow mass is below the ${formatPercent(state.cutoff, 2)} cutoff. It can still receive some flow without being counted as trusted.`,
+          );
+        }
+        if (node.compromised) {
+          explanationParts.push(
+            "This voucher is compromised: it endorses the entire Sybil pool as well as its normal honest contacts.",
+          );
+        }
+        focusHtml = `
+          <section class="inspector-section">
+            <span class="kicker">${state.hovered ? "Hovered node" : "Current focus"}</span>
+            <div class="focus-head">
+              <div class="focus-node ${trusted ? "" : "untrusted"}${node.compromised ? " compromised" : ""}">${node.label}</div>
+              <div class="focus-title">
+                <h2>${roleLabel(node)}</h2>
+                <p>${clusterLabel(node)} · click to ${state.multiRoot ? "toggle as root" : "make root"}</p>
+              </div>
+              ${badge}
+            </div>
+            <div class="focus-mass">
+              <strong>${formatPercentAdaptive(mass)}</strong>
+              <span>of total trust mass · cutoff ${formatPercent(state.cutoff, 2)}</span>
+            </div>
+            <p>${explanationParts.join(" ")}</p>
+            <div class="assessment-list compact">
+              <div class="assessment-row"><span>Trusts</span><strong>${neighbors.trusts}</strong></div>
+              <div class="assessment-row"><span>Trusted by</span><strong>${neighbors.trustedBy}</strong></div>
+              <div class="assessment-row"><span>Mutual links</span><strong>${neighbors.mutual}</strong></div>
+            </div>
+          </section>
+        `;
+      }
     }
 
     const roots = nodeSeeds();
-    const rootChips = roots.length > 0
-      ? roots.map((item) => `<span class="root-chip">${item.label}</span>`).join("")
-      : `<span class="empty-note">No roots selected.</span>`;
-
-    let honestTrusted = 0;
-    let trustedSybils = 0;
-    let sybilMass = 0;
-    for (const item of graph.nodes) {
-      const isTrusted = state.trusted.has(item.id);
-      if (item.role === "sybil") {
-        sybilMass += state.flow.get(item.id) ?? 0;
-        if (isTrusted) trustedSybils += 1;
-      } else if (isTrusted) {
-        honestTrusted += 1;
-      }
-    }
-
+    const rootChips =
+      roots.length > 0
+        ? roots.map((item) => `<span class="root-chip">${item.label}</span>`).join("")
+        : `<span class="empty-note">No roots selected.</span>`;
+    const stats = trustedStats();
     const diff = diffForCurrent();
     let diffHtml;
+
     if (!diff) {
-      diffHtml = `<p class="empty-note">Choose a different root to compare which nodes are trusted under each root set.</p>`;
+      diffHtml = `<p class="empty-note">Choose a different root to compare which identities are trusted under each root set.</p>`;
     } else {
       const previousLabels = diff.previousRoots.map((item) => item.label);
       const previousText = previousLabels.length > 0 ? previousLabels.join(", ") : "no root";
       const gainedChips = diffChips(diff.gained, "+", "gained");
       const lostChips = diffChips(diff.lost, "−", "lost");
       if (diff.gained.length === 0 && diff.lost.length === 0) {
-        diffHtml = `
-          <p class="diff-copy">Compared with ${previousText}: <strong>the trusted set is unchanged</strong>. Individual flow masses can still differ.</p>
-        `;
+        diffHtml = `<p class="diff-copy">Compared with ${previousText}: <strong>the trusted set is unchanged</strong>. Individual flow masses can still differ.</p>`;
       } else {
         diffHtml = `
-          <p class="diff-copy">Compared with ${previousText}: <strong>+${diff.gained.length}</strong> gained, <strong>−${diff.lost.length}</strong> lost.</p>
+          <p class="diff-copy">Compared with ${previousText}: <strong>+${diff.gained.length}</strong> nodes gained, <strong>−${diff.lost.length}</strong> lost${graph.poolNode ? ` · identity total ${stats.trustedTotal >= diff.previous.trustedTotal ? "+" : "−"}${formatCount(Math.abs(stats.trustedTotal - diff.previous.trustedTotal))}` : ""}.</p>
           <div class="diff-list">${gainedChips}${lostChips}</div>
         `;
       }
@@ -947,12 +1519,12 @@
         <span class="kicker">Root assessment</span>
         <div class="root-chips">${rootChips}</div>
         <div class="assessment-list">
-          <div class="assessment-row"><span>Nodes trusted</span><strong>${state.trusted.size} / ${graph.nodes.length}</strong></div>
-          <div class="assessment-row"><span>Honest trusted</span><strong>${honestTrusted} / ${graph.nodes.length - graph.sybilIds.length}</strong></div>
-          <div class="assessment-row ${trustedSybils > 0 ? "warn" : ""}"><span>Sybils trusted</span><strong>${trustedSybils} / ${graph.sybilIds.length}</strong></div>
-          <div class="assessment-row ${sybilMass > 0 ? "warn" : ""}"><span>Sybil mass share</span><strong>${formatPercent(sybilMass, 2)}</strong></div>
+          <div class="assessment-row"><span>Trusted identities</span><strong>${formatCount(stats.trustedTotal)} / ${formatCount(graph.totalIdentities)}</strong></div>
+          <div class="assessment-row"><span>Honest trusted</span><strong>${formatCount(stats.honestTrusted)} / ${formatCount(graph.honestCount)}</strong></div>
+          <div class="assessment-row ${stats.sybilTrusted > 0 ? "warn" : ""}"><span>Sybils trusted</span><strong>${formatCount(stats.sybilTrusted)} / ${formatCount(graph.sybilCount)}</strong></div>
+          <div class="assessment-row ${stats.sybilMass > 0 ? "warn" : ""}"><span>Sybil pool mass</span><strong>${formatPercentAdaptive(stats.sybilMass)}</strong></div>
         </div>
-        <p>${state.graph.attackTotal} attack endorsement${state.graph.attackTotal === 1 ? "" : "s"} in this graph. Shift-click any node to add it to the root set without leaving this assessment.</p>
+        <p>${graph.compromisedIds.length} compromised voucher${graph.compromisedIds.length === 1 ? "" : "s"}${graph.poolNode ? ` endorse all ${formatCount(graph.sybilCount)} identities in the pool` : ""}. Shift-click any node to add it to the root set without leaving this assessment.</p>
       </section>
       <section class="inspector-section">
         <span class="kicker">Change from previous root set</span>
@@ -961,11 +1533,296 @@
     `;
   }
 
-  function refreshAll() {
+  function expectedSybilBuckets(total) {
+    const counts = new Array(BUCKET_COUNT).fill(0);
+    if (total <= 0) return counts;
+    const parts = [];
+    let floors = 0;
+    const maxBucket = Math.min(BUCKET_COUNT - 1, 64);
+    for (let bucket = 0; bucket <= maxBucket; bucket += 1) {
+      const exact = total * 2 ** -(bucket + 1);
+      const whole = Math.floor(exact);
+      counts[bucket] = whole;
+      floors += whole;
+      if (exact - whole > 0) parts.push({ bucket, fraction: exact - whole });
+    }
+    let remaining = total - floors;
+    parts.sort((a, b) => b.fraction - a.fraction || a.bucket - b.bucket);
+    for (let index = 0; remaining > 0 && index < parts.length; index += 1) {
+      counts[parts[index].bucket] += 1;
+      remaining -= 1;
+    }
+    return counts;
+  }
+
+  function randomBucketFor(rng) {
+    const value = Math.max(1e-16, Math.min(1, rng() || 1e-16));
+    return clamp(Math.floor(-Math.log2(value)), 0, BUCKET_COUNT - 1);
+  }
+
+  function sampleObservers(honestNodes) {
+    const limit = OBSERVER_SAMPLE_LIMIT;
+    if (honestNodes.length <= limit) return honestNodes;
+    const indices = new Set();
+    for (let index = 0; index < limit; index += 1) {
+      indices.add(Math.round((index * (honestNodes.length - 1)) / (limit - 1)));
+    }
+    return [...indices].map((index) => honestNodes[index]);
+  }
+
+  function computeBucketFill() {
+    const graph = state.graph;
+    const settings = graph.settings;
+    const K = settings.k;
+    const cutoff = state.cutoff;
+    const observers = sampleObservers(graph.honestNodes);
+    const sybilBuckets = expectedSybilBuckets(graph.sybilCount);
+    const poolRoot = graph.poolNode ? state.roots.has(graph.poolNode.id) : false;
+    const compromisedIds = graph.compromisedIds;
+    const roots = state.roots;
+    const flow = state.flow;
+
+    const aggregate = Array.from({ length: CHART_BUCKET_LIMIT }, () => ({
+      honest: 0,
+      sybil: 0,
+      empty: 0,
+      captured: false,
+    }));
+
+    let captured = 0;
+    let blocked = 0;
+    let observedBuckets = 0;
+    let filledSlots = 0;
+    let sybilSlots = 0;
+    let worstSlots = 0;
+
+    for (const observer of observers) {
+      const rng = makeRng(hashSeed(`bucket:${settings.seed}:${observer.id}`));
+      const buckets = new Map();
+      function bucketAt(index) {
+        if (!buckets.has(index)) {
+          buckets.set(index, { honest: [], sybilCount: sybilBuckets[index] ?? 0 });
+        }
+        return buckets.get(index);
+      }
+
+      for (let index = 0; index < BUCKET_COUNT; index += 1) {
+        if (sybilBuckets[index] > 0) bucketAt(index);
+      }
+      for (const candidate of graph.honestNodes) {
+        if (candidate.id === observer.id) continue;
+        const bucket = randomBucketFor(rng);
+        bucketAt(bucket).honest.push(candidate);
+      }
+
+      for (const [bucketIndex, bucket] of buckets) {
+        const denominators = new Map();
+        for (const candidate of bucket.honest) {
+          for (const voucher of graph.incomingHonest.get(candidate.id) ?? []) {
+            denominators.set(voucher, (denominators.get(voucher) ?? 0) + 1);
+          }
+        }
+        if (bucket.sybilCount > 0) {
+          for (const voucher of compromisedIds) {
+            denominators.set(voucher, (denominators.get(voucher) ?? 0) + bucket.sybilCount);
+          }
+        }
+
+        const eligibleHonest = [];
+        for (const candidate of bucket.honest) {
+          let support = 0;
+          for (const voucher of graph.incomingHonest.get(candidate.id) ?? []) {
+            const denominator = denominators.get(voucher) ?? 0;
+            if (denominator > 0) support += (flow.get(voucher) ?? 0) / denominator;
+          }
+          if (roots.has(candidate.id)) support = Math.max(support, 1);
+          if (support >= cutoff - 1e-12) {
+            eligibleHonest.push({ node: candidate, support });
+          }
+        }
+        eligibleHonest.sort(
+          (a, b) => b.support - a.support || a.node.index - b.node.index,
+        );
+
+        let sybilSupport = 0;
+        if (bucket.sybilCount > 0) {
+          if (poolRoot) {
+            sybilSupport = 1;
+          } else {
+            for (const voucher of compromisedIds) {
+              const denominator = denominators.get(voucher) ?? 0;
+              if (denominator > 0) sybilSupport += (flow.get(voucher) ?? 0) / denominator;
+            }
+            // Internal Sybil endorsements count only when the pool itself is
+            // already trusted. Each pool member then vouches for the others
+            // with its per-identity mass.
+            if (state.poolTrusted && graph.poolNode && graph.sybilCount > 1) {
+              const poolMass = flow.get(graph.poolNode.id) ?? 0;
+              sybilSupport +=
+                (poolMass * (graph.sybilCount - 1)) /
+                (graph.sybilCount * bucket.sybilCount);
+            }
+          }
+        }
+        let sybilEligible =
+          bucket.sybilCount > 0 && (poolRoot || sybilSupport >= cutoff - 1e-12);
+
+        let honestCursor = 0;
+        let sybilCursor = 0;
+        let honestSlots = 0;
+        let bucketSybilSlots = 0;
+        while (honestSlots + bucketSybilSlots < K) {
+          const honestSupport =
+            honestCursor < eligibleHonest.length
+              ? eligibleHonest[honestCursor].support
+              : -Infinity;
+          const availableSybil =
+            sybilEligible && sybilCursor < bucket.sybilCount ? sybilSupport : -Infinity;
+          if (honestSupport === -Infinity && availableSybil === -Infinity) break;
+          if (honestSupport >= availableSybil) {
+            honestCursor += 1;
+            honestSlots += 1;
+          } else {
+            sybilCursor += 1;
+            bucketSybilSlots += 1;
+          }
+        }
+
+        const filled = honestSlots + bucketSybilSlots;
+        const empty = K - filled;
+        const withoutSybils = Math.min(K, eligibleHonest.length);
+        const blockedHere = Math.max(0, withoutSybils - honestSlots);
+        const capturedHere = bucketSybilSlots === K && filled === K;
+
+        observedBuckets += 1;
+        filledSlots += filled;
+        sybilSlots += bucketSybilSlots;
+        blocked += blockedHere;
+        if (capturedHere) captured += 1;
+        if (bucketSybilSlots > worstSlots) worstSlots = bucketSybilSlots;
+
+        if (bucketIndex < CHART_BUCKET_LIMIT) {
+          const row = aggregate[bucketIndex];
+          row.honest += honestSlots;
+          row.sybil += bucketSybilSlots;
+          row.empty += empty;
+          row.captured ||= capturedHere;
+        }
+      }
+    }
+
+    return {
+      observers: observers.length,
+      captured,
+      blocked,
+      observedBuckets,
+      filledSlots,
+      sybilSlots,
+      worstSlots,
+      poolRoot,
+      K,
+      cutoff,
+      aggregate,
+      sybilCount: graph.sybilCount,
+      compromisedCount: compromisedIds.length,
+      maxBucket: CHART_BUCKET_LIMIT,
+    };
+  }
+
+  function renderBucketPanel() {
+    const graph = state.graph;
+    if (!graph) return;
+    const bucket = computeBucketFill();
+    state.bucket = bucket;
+    const K = bucket.K;
+
+    ui.bucketObservers.textContent = String(bucket.observers);
+    ui.bucketCaptured.textContent = `${formatCount(bucket.captured)} / ${formatCount(bucket.observedBuckets)}`;
+    ui.bucketBlocked.textContent = formatCount(bucket.blocked);
+    const share = bucket.filledSlots > 0 ? bucket.sybilSlots / bucket.filledSlots : 0;
+    ui.bucketShare.textContent = formatPercentAdaptive(share);
+    ui.bucketWorst.textContent = `${bucket.worstSlots} / ${K}`;
+
+    let verdict;
+    let verdictClass;
+    if (bucket.poolRoot) {
+      verdict = "Sybil pool is a root, so every Sybil identity is fully eligible and bucket capture is immediate.";
+      verdictClass = "danger";
+    } else if (bucket.captured > 0) {
+      verdict = `Bucket filling succeeds: Sybils capture ${formatCount(bucket.captured)} of ${formatCount(bucket.observedBuckets)} observer-buckets by taking all ${K} slots.`;
+      verdictClass = "danger";
+    } else if (bucket.blocked > 0) {
+      verdict = `Partial pressure: no bucket is fully captured, but Sybils displace ${formatCount(bucket.blocked)} eligible honest candidate${bucket.blocked === 1 ? "" : "s"} from capacity.`;
+      verdictClass = "warn";
+    } else if (bucket.sybilSlots > 0) {
+      verdict = `Contained: Sybils hold ${formatPercentAdaptive(share)} of filled slots, but capture no bucket and block no honest candidate.`;
+      verdictClass = "ok";
+    } else if (bucket.sybilCount === 0) {
+      verdict = "No Sybil identities in this scenario.";
+      verdictClass = "ok";
+    } else if (bucket.compromisedCount === 0) {
+      verdict = "Contained: no compromised voucher endorses the Sybil pool, so no Sybil is eligible.";
+      verdictClass = "ok";
+    } else {
+      verdict = `Contained: Sybils are diluted below the ${formatPercent(bucket.cutoff, 2)} cutoff in every sampled bucket.`;
+      verdictClass = "ok";
+    }
+    ui.bucketVerdict.className = `bucket-verdict ${verdictClass}`;
+    ui.bucketVerdict.textContent = verdict;
+
+    const observerCount = Math.max(1, bucket.observers);
+    const denominator = observerCount * K;
+    let lastNonEmpty = -1;
+    for (let index = 0; index < CHART_BUCKET_LIMIT; index += 1) {
+      if (bucket.aggregate[index].honest + bucket.aggregate[index].sybil > 0) {
+        lastNonEmpty = index;
+      }
+    }
+
+    if (lastNonEmpty < 0) {
+      ui.bucketChart.innerHTML = `<p class="bucket-empty">No eligible trusted candidates appeared in any sampled bucket.</p>`;
+    } else {
+      const rows = [];
+      for (let index = 0; index <= lastNonEmpty; index += 1) {
+        const row = bucket.aggregate[index];
+        const honestPercent = (row.honest / denominator) * 100;
+        const sybilPercent = (row.sybil / denominator) * 100;
+        const avgHonest = row.honest / observerCount;
+        const avgSybil = row.sybil / observerCount;
+        const avgEmpty = row.empty / observerCount;
+        rows.push(`
+          <div class="bucket-row${row.captured ? " is-captured" : ""}" title="Bucket ${index}: average ${avgHonest.toFixed(2)} honest, ${avgSybil.toFixed(2)} Sybil, ${avgEmpty.toFixed(2)} empty slots per observer">
+            <span class="bucket-index">b${index}</span>
+            <div class="bucket-bar">
+              <i class="bucket-seg honest" style="width:${honestPercent.toFixed(2)}%"></i>
+              <i class="bucket-seg sybil" style="width:${sybilPercent.toFixed(2)}%"></i>
+            </div>
+            <span class="bucket-row-note">H ${avgHonest.toFixed(2)} · S ${avgSybil.toFixed(2)}</span>
+          </div>
+        `);
+      }
+      ui.bucketChart.innerHTML = rows.join("");
+    }
+
+    ui.bucketSummary.textContent = `K = ${K} · cutoff ${formatPercent(bucket.cutoff, 2)} · ${formatCount(bucket.sybilCount)} Sybils from ${bucket.compromisedCount} compromised voucher${bucket.compromisedCount === 1 ? "" : "s"} · ${formatCount(bucket.observedBuckets)} observer-buckets checked · ${formatCount(bucket.filledSlots)} filled slots, ${formatCount(bucket.sybilSlots)} held by Sybils.`;
+  }
+
+  function refreshPanels() {
     renderStats();
     renderStatus();
+    renderSmallWorldStats();
     updateGraphState();
     renderInspector();
+    renderBucketPanel();
+  }
+
+  function snapshotCurrent() {
+    const stats = trustedStats();
+    return {
+      roots: new Set(state.roots),
+      trusted: new Set(state.trustedNodes),
+      trustedTotal: stats.trustedTotal,
+    };
   }
 
   function activateNode(id, event) {
@@ -979,24 +1836,18 @@
       next.add(id);
     }
 
-    const unchanged = next.size === state.roots.size && [...next].every((item) => state.roots.has(item));
+    const unchanged =
+      next.size === state.roots.size && [...next].every((item) => state.roots.has(item));
     state.focus = id;
     if (unchanged) {
       renderInspector();
       return;
     }
 
-    if (state.roots.size > 0) {
-      state.previous = {
-        roots: new Set(state.roots),
-        trusted: new Set(state.trusted),
-      };
-    } else {
-      state.previous = null;
-    }
+    state.previous = state.roots.size > 0 ? snapshotCurrent() : null;
     state.roots = next;
-    refreshTrust();
-    refreshAll();
+    recomputeTrust();
+    refreshPanels();
   }
 
   function applyCutoffFromControl() {
@@ -1005,28 +1856,53 @@
     ui.cutoffValue.textContent = `${percentage.toFixed(2)}%`;
   }
 
+  function defaultRootFor(settings, graph) {
+    if (settings.scenario === "bootstrap") {
+      return graph.honestNodes[graph.settings.founders] ?? graph.honestNodes[0];
+    }
+    return graph.honestNodes[0];
+  }
+
   function buildFromControls() {
     const settings = readSettings();
     writeSettings(settings);
     state.graph = generateGraph(settings);
     state.previous = null;
     state.hovered = null;
-    const honestNodes = state.graph.nodes.filter((node) => node.role === "honest");
-    const defaultRoot = honestNodes.find(
-      (node) => node.cluster === state.graph.communityCount - 1,
-    ) ?? honestNodes[0];
-    state.roots = new Set(defaultRoot ? [defaultRoot.id] : []);
-    state.focus = defaultRoot ? defaultRoot.id : null;
+    const rootNode = defaultRootFor(settings, state.graph);
+    state.roots = new Set(rootNode ? [rootNode.id] : []);
+    state.focus = rootNode ? rootNode.id : null;
     state.multiRoot = ui.multi.checked;
     applyCutoffFromControl();
-    refreshTrust();
+    recomputeTrust();
     renderGraph();
-    refreshAll();
+    refreshPanels();
+  }
+
+  function endPan(event) {
+    if (!state.pan) return;
+    if (event && event.pointerId !== state.pan.pointerId) return;
+    state.pan = null;
+    ui.graph.classList.remove("is-panning");
   }
 
   ui.form.addEventListener("submit", (event) => event.preventDefault());
 
-  for (const input of [ui.seed, ui.honest, ui.sybils, ui.attacks]) {
+  ui.scenario.addEventListener("change", () => {
+    applyScenario(ui.scenario.value);
+  });
+
+  for (const input of [
+    ui.seed,
+    ui.honest,
+    ui.founders,
+    ui.sybilRatio,
+    ui.compromised,
+    ui.growth,
+    ui.reciprocity,
+    ui.shortcut,
+    ui.k,
+  ]) {
     input.addEventListener("change", () => buildFromControls());
   }
 
@@ -1046,8 +1922,8 @@
   ui.cutoff.addEventListener("input", () => {
     state.previous = null;
     applyCutoffFromControl();
-    refreshTrust();
-    refreshAll();
+    recomputeTrust();
+    refreshPanels();
   });
 
   ui.multi.addEventListener("change", () => {
@@ -1055,5 +1931,38 @@
     renderInspector();
   });
 
+  ui.zoomIn.addEventListener("click", () => zoomAt(state.zoom * 1.35));
+  ui.zoomOut.addEventListener("click", () => zoomAt(state.zoom / 1.35));
+  ui.zoomReset.addEventListener("click", resetZoom);
+
+  ui.graph.addEventListener(
+    "wheel",
+    (event) => {
+      if (!(event.ctrlKey || event.metaKey)) return;
+      event.preventDefault();
+      const factor = Math.exp(-event.deltaY * 0.0015);
+      zoomAt(state.zoom * factor, event.clientX, event.clientY);
+    },
+    { passive: false },
+  );
+
+  window.addEventListener("pointermove", (event) => {
+    if (!state.pan || event.pointerId !== state.pan.pointerId) return;
+    const pan = state.pan;
+    const base = state.baseView;
+    const dx = event.clientX - pan.startX;
+    const dy = event.clientY - pan.startY;
+    const worldDx = dx * (pan.view.w / pan.rect.width);
+    const worldDy = dy * (pan.view.h / pan.rect.height);
+    const x = clamp(pan.view.x - worldDx, 0, Math.max(0, base.w - pan.view.w));
+    const y = clamp(pan.view.y - worldDy, 0, Math.max(0, base.h - pan.view.h));
+    state.center = { x: x + pan.view.w / 2, y: y + pan.view.h / 2 };
+    applyViewBox();
+  });
+
+  window.addEventListener("pointerup", endPan);
+  window.addEventListener("pointercancel", endPan);
+
+  applyScenario(ui.scenario.value, { rebuild: false });
   buildFromControls();
 })();

@@ -14,7 +14,7 @@
           <div class="brand-mark" aria-hidden="true">H</div>
           <div>
             <h1>Highline</h1>
-            <p>Trust-flow explorer</p>
+            <p>Directed trust, small-world growth &amp; bucket fill</p>
           </div>
         </div>
         <nav class="view-nav" aria-label="Other simulations">
@@ -22,27 +22,59 @@
         </nav>
       </div>
 
-      <form id="trust-controls" class="controls" novalidate>
-        <label title="Deterministic graph seed. The graph below is fully reproducible from this value and the sizes.">
+      <form id="trust-controls" class="controls trust-controls" novalidate>
+        <label title="Typical starting point for the trust scenario. Changing the preset resets the other controls; tweak them afterwards to explore.">
+          <span>Scenario</span>
+          <select id="trust-scenario">
+            <option value="bootstrap">Founders &amp; newcomers</option>
+            <option value="growing">Growing community</option>
+            <option value="compromised">Compromised voucher</option>
+            <option value="flood">Horizontal Sybil flood</option>
+          </select>
+        </label>
+        <label title="Deterministic seed for the graph, IDs, and trust choices.">
           <span>Seed</span>
           <input id="trust-seed" type="number" min="0" max="99999" step="1" value="7">
         </label>
-        <label title="Number of honest identities. They form connected communities joined by sparse bridges.">
+        <label title="Number of honest identities, including founders, 12 to 500. They form a small-world social substrate split into layout groups of 12.">
           <span>Honest</span>
-          <input id="trust-honest" type="number" min="12" max="48" step="1" value="28">
+          <input id="trust-honest" type="number" min="12" max="500" step="1" value="36">
         </label>
-        <label title="Number of Sybil identities. They form a dense cluster with no trust path unless an honest node endorses one.">
-          <span>Sybils</span>
-          <input id="trust-sybils" type="number" min="0" max="10" step="1" value="6">
+        <label title="Founders are the initial mutually trusting core. Newcomers start by trusting a subset of founders one-way.">
+          <span>Founders</span>
+          <input id="trust-founders" type="number" min="2" max="6" step="1" value="3">
         </label>
-        <label title="One-way endorsements from honest nodes into the Sybil cluster. More attack links leak more trust mass.">
-          <span>Attack links</span>
-          <input id="trust-attacks" type="number" min="0" max="5" step="1" value="2">
+        <label class="ratio-control" title="Sybil identities per honest identity. Sybils are free, so the multiplier can be 0, 10, 100, or higher. Large populations are computed as a Sybil pool instead of drawing every identity.">
+          <span>Sybils × honest</span>
+          <span class="control-pair">
+            <input id="trust-sybil-ratio" type="number" min="0" max="1000" step="0.1" value="0">
+            <small id="trust-sybil-count">0 identities</small>
+          </span>
         </label>
-        <label class="cutoff-control" title="A non-root node is marked trusted when its trust mass reaches this share of total mass.">
+        <label title="Existing trusted nodes that turn and endorse the whole Sybil pool. They are chosen from the most-trusted non-founders.">
+          <span>Compromised</span>
+          <input id="trust-compromised" type="number" min="0" max="10" step="1" value="0">
+        </label>
+        <label title="Probability that an established member trusts a newer social contact. At 0%, newcomers only trust founders and receive no inbound trust from members.">
+          <span>Growth %</span>
+          <input id="trust-growth" type="number" min="0" max="100" step="1" value="0">
+        </label>
+        <label title="Probability that a one-way social endorsement becomes mutual. Founders do not automatically trust a newcomer just because the newcomer trusts them.">
+          <span>Reciprocity %</span>
+          <input id="trust-reciprocity" type="number" min="0" max="100" step="1" value="50">
+        </label>
+        <label title="Small-world shortcut probability: fraction of local social edges rewired to long-range contacts. Higher values shorten paths but reduce clustering.">
+          <span>Shortcut %</span>
+          <input id="trust-shortcut" type="number" min="0" max="50" step="1" value="10">
+        </label>
+        <label title="Routing table capacity per bucket. A bucket is captured when all K slots are Sybil.">
+          <span>K / bucket</span>
+          <input id="trust-k" type="number" min="1" max="32" step="1" value="8">
+        </label>
+        <label class="cutoff-control" title="Admission threshold as a percentage of total trust mass/support. A root is always trusted; a Sybil pool must meet this threshold per identity.">
           <span>Trust cutoff</span>
           <span class="range-wrap">
-            <input id="trust-cutoff" type="range" min="0.5" max="5" step="0.1" value="1.5">
+            <input id="trust-cutoff" type="range" min="0.05" max="5" step="0.05" value="1.5">
             <output id="trust-cutoff-value" for="trust-cutoff">1.50%</output>
           </span>
         </label>
@@ -61,19 +93,19 @@
         <span class="stat-label">Roots</span>
         <strong id="stat-roots">–</strong>
       </article>
-      <article class="stat" title="Nodes at or above the trust cutoff, plus all roots">
-        <span class="stat-label">Trusted</span>
+      <article class="stat" title="Honest and Sybil identities at or above the flow cutoff, plus roots">
+        <span class="stat-label">Trusted identities</span>
         <strong id="stat-trusted">–</strong>
       </article>
       <article class="stat">
         <span class="stat-label">Honest trusted</span>
         <strong id="stat-honest">–</strong>
       </article>
-      <article class="stat" title="Sybil identities at or above the trust cutoff">
+      <article class="stat" title="Sybil identities at or above the flow cutoff. A pool counts all its identities if its per-identity mass reaches the cutoff.">
         <span class="stat-label">Sybils trusted</span>
         <strong id="stat-sybils">–</strong>
       </article>
-      <article class="stat" title="Total trust mass currently sitting on Sybil identities, whether or not they pass the cutoff">
+      <article class="stat" title="Total trust mass sitting on the Sybil pool, whether or not individual Sybils pass the cutoff">
         <span class="stat-label">Sybil mass</span>
         <strong id="stat-sybil-mass">–</strong>
       </article>
@@ -83,42 +115,98 @@
       <section class="panel graph-panel">
         <div class="panel-heading">
           <div>
-            <h2>Root-dependent trust graph</h2>
-            <p class="hint">Click a node to make it the sole root. Shift-click, or enable <strong>Add roots</strong>, to toggle several roots.</p>
+            <h2>Directed trust graph</h2>
+            <p class="hint">Click a node or the Sybil pool to make it the root. Shift-click, or enable <strong>Add roots</strong>, to toggle several roots. Arrows point from the endorser to the trusted identity.</p>
           </div>
           <div class="legend" aria-label="Legend">
+            <span><i class="legend-node founder"></i>founder</span>
             <span><i class="legend-node honest"></i>honest</span>
-            <span><i class="legend-node sybil"></i>Sybil</span>
+            <span><i class="legend-node compromised"></i>compromised</span>
+            <span><i class="legend-node sybil-pool"></i>Sybil pool</span>
             <span><i class="legend-node untrusted"></i>below cutoff</span>
             <span><i class="legend-ring root"></i>root</span>
-            <span><i class="legend-line honest"></i>mutual endorsement</span>
-            <span><i class="legend-line attack"></i>attack endorsement</span>
+            <span><i class="legend-line honest"></i>one-way trust →</span>
+            <span><i class="legend-line mutual"></i>mutual trust ↔</span>
+            <span><i class="legend-line attack"></i>attack on pool →</span>
           </div>
         </div>
-        <div id="trust-graph" class="trust-graph"></div>
+        <div class="graph-shell">
+          <div class="zoom-controls" role="group" aria-label="Graph zoom and pan">
+            <button id="zoom-out" type="button" title="Zoom out" aria-label="Zoom out">−</button>
+            <span id="zoom-readout" class="zoom-readout">100%</span>
+            <button id="zoom-in" type="button" title="Zoom in" aria-label="Zoom in">+</button>
+            <button id="zoom-reset" type="button" title="Reset zoom and pan">Reset</button>
+          </div>
+          <div id="trust-graph" class="trust-graph"></div>
+        </div>
         <div class="graph-foot">
-          <span>Node fill shows role; solid nodes are trusted, faded dashed nodes are below cutoff. Gold ring marks the current root set.</span>
+          <span>Filled nodes are above the flow cutoff; faded dashed nodes are below it. The gold ring marks roots. Hold <kbd>Ctrl</kbd>/<kbd>⌘</kbd> and scroll over the graph to zoom, or drag when zoomed to pan.</span>
         </div>
       </section>
 
       <aside id="trust-inspector" class="panel inspector" aria-label="Trust assessment details"></aside>
     </main>
 
+    <section class="panel bucket-panel" aria-label="Horizontal bucket fill test">
+      <div class="panel-heading">
+        <div>
+          <h2>Horizontal bucket fill</h2>
+          <p class="hint">Uniform random IDs, no grinding. Sybils occupy slots only through endorsement support. Captured means Sybils take all <strong>K</strong> slots in a bucket.</p>
+        </div>
+        <div id="smallworld-stats" class="smallworld-stats" aria-label="Small-world substrate statistics"></div>
+      </div>
+      <div class="bucket-metrics" aria-label="Bucket fill metrics">
+        <article class="bucket-metric">
+          <span>Observers checked</span>
+          <strong id="bucket-observers">–</strong>
+        </article>
+        <article class="bucket-metric" title="Buckets where all K slots are Sybil in the top-K trusted candidates">
+          <span>Captured buckets</span>
+          <strong id="bucket-captured">–</strong>
+        </article>
+        <article class="bucket-metric" title="Eligible honest candidates displaced from a bucket's top K by Sybil entries">
+          <span>Honest blocked</span>
+          <strong id="bucket-blocked">–</strong>
+        </article>
+        <article class="bucket-metric" title="Symmetrical Sybil share of all filled trusted table slots across sampled buckets">
+          <span>Sybil slot share</span>
+          <strong id="bucket-share">–</strong>
+        </article>
+        <article class="bucket-metric" title="Highest Sybil slots / K in any bucket">
+          <span>Worst bucket</span>
+          <strong id="bucket-worst">–</strong>
+        </article>
+      </div>
+      <div id="bucket-verdict" class="bucket-verdict" role="status" aria-live="polite"></div>
+      <div class="bucket-body">
+        <div id="bucket-chart" class="bucket-chart" aria-label="Bucket composition chart"></div>
+        <div class="bucket-side">
+          <div class="bucket-legend">
+            <span><i class="bucket-swatch honest"></i>honest trusted slots</span>
+            <span><i class="bucket-swatch sybil"></i>Sybil trusted slots</span>
+            <span><i class="bucket-swatch empty"></i>unfilled / ineligible</span>
+          </div>
+          <p id="bucket-summary" class="bucket-summary"></p>
+          <p class="bucket-note">IDs are treated as uniformly random relative to each sampled observer. A voucher's support is diluted across every identity it endorses in that bucket, including all Sybils in the pool. Internal Sybil endorsements add support only when the pool itself is trusted. The current roots are treated as fully trusted candidates; rooting at the Sybil pool therefore captures buckets immediately.</p>
+        </div>
+      </div>
+    </section>
+
     <section class="panel notes-panel" aria-label="How to read this simulation">
       <article>
         <span class="note-kicker">Flow</span>
-        <h3>Who receives root trust?</h3>
-        <p>Each root starts with equal restart weight. A walker follows a uniformly random outgoing endorsement with probability λ = 0.85, otherwise it jumps back to the roots. The stationary share at node <code>v</code> is its trust mass <code>t<sub>v</sub></code>.</p>
+        <h3>Who trusts whom?</h3>
+        <p>An arrow <code>A → B</code> means A endorses B. Trust mass starts at the current roots and follows outgoing endorsements, restarting at the roots with probability 1 − λ (λ = 0.85). The Sybil pool circulates its own internal endorsements. A pool counts as trusted when its per-identity mass meets the cutoff.</p>
       </article>
       <article>
-        <span class="note-kicker">Graph</span>
-        <h3>Normal society with an attack edge</h3>
-        <p>Honest communities are mutual-endorsement clusters joined by sparse bridges. Sybils form a dense internal cluster. A dashed red link is a one-way endorsement from an honest node into that cluster, so Sybil trust can only come from those leaks.</p>
+        <span class="note-kicker">Small-world growth</span>
+        <h3>Founders, shortcuts, and one-way trust</h3>
+        <p>The honest substrate is a ring lattice of local contacts with a small fraction of long-range shortcuts. Founders trust each other mutually. Newcomers trust one or more founders immediately; established members extend trust to newer contacts only through the growth rule. Reciprocity can make a member's endorsement mutual, but never makes a founder auto-trust a newcomer.</p>
       </article>
       <article>
-        <span class="note-kicker">Scope</span>
-        <h3>Flow first, routing admission later</h3>
-        <p>“Trusted” here means trust mass at or above the cutoff, with roots always trusted. The routing model will add target-relative region support on top of this flow; support ranks candidates and never feeds back into trust mass.</p>
+        <span class="note-kicker">Horizontal attack</span>
+        <h3>Too many uniform Sybils</h3>
+        <p>Free Sybils get uniform IDs, so their bucket occupancy follows bucket size. More identities dilute each Sybil's support in a bucket. The attack question is not whether any Sybil is trusted, but whether Sybils can take all K slots in any bucket, or block honest candidates by filling slots.</p>
       </article>
     </section>
   </div>
