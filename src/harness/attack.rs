@@ -1,11 +1,12 @@
 //! Baseline Sybil attacks against the current, unhardened routing table.
 //!
-//! These simulations intentionally use only ordinary protocol behavior. The
-//! attacker generates real Ed25519 identities, connects, and answers requests
-//! like any other node. The only advantages modeled are:
+//! These simulations use no forged messages or custom RPCs. The attacker
+//! generates real Ed25519 identities and opens ordinary sessions. The only
+//! advantages modeled are:
 //!
 //! - endpoint identities can be generated until their ring distance is useful;
 //! - inbound confirmed sessions are admitted without address diversity limits;
+//! - Sybil actors omit honest contacts from their `FindNode` replies;
 //! - routing and lookup results rank only by ring distance.
 //!
 //! Both attacks use a single shared IPv4 address for every Sybil. That makes
@@ -1050,6 +1051,14 @@ mod tests {
             );
         }
         assert_eq!(report.bootstrap_lookups.len(), config.newcomers);
+        assert!(
+            report
+                .bootstrap_lookups
+                .iter()
+                .all(|lookup| lookup.all_returned_attacker),
+            "Sybil responders must not refer newcomers to honest peers: {:#?}",
+            report.bootstrap_lookups
+        );
         assert!(
             report.newcomers_rejected_bucket_full > 0,
             "no newcomer should have been rejected"

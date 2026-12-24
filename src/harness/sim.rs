@@ -175,6 +175,8 @@ struct SimActor {
     address: IpAddr,
     peer: EndpointAddr,
     online: bool,
+    /// Adversarial policy: FindNode responses advertise only other Sybils.
+    sybil: bool,
     core: Core,
 }
 
@@ -434,6 +436,7 @@ impl World {
                 address,
                 peer: identity.into(),
                 online,
+                sybil: false,
                 core: Core::with_maintenance(
                     identity,
                     connect_timeout,
@@ -449,6 +452,20 @@ impl World {
 
     pub fn now(&self) -> Duration {
         self.now
+    }
+
+    /// Mark an actor as an adversarial Sybil for response-policy simulation.
+    ///
+    /// The core still runs the normal protocol state machine. The harness
+    /// redacts honest contacts from this actor's FindNode responses, matching
+    /// an attacker that refuses to refer queries to honest peers.
+    pub fn mark_sybil(&mut self, actor: ActorId) -> Result<(), WorldError> {
+        let state = self
+            .actors
+            .get_mut(&actor)
+            .ok_or(WorldError::UnknownActor(actor))?;
+        state.sybil = true;
+        Ok(())
     }
 
     pub fn k(&self) -> usize {
@@ -582,6 +599,25 @@ impl World {
                         continue;
                     }
                     let outcome = state.core.step(queued.at, input.clone());
+                    let sybil = state.sybil;
+                    let revision = state.core.revision();
+                    let mut effects = outcome.effects;
+                    if sybil {
+                        for effect in &mut effects {
+                            if let Effect::SendResponse {
+                                kind: crate::core::ResponseKind::FindNode { contacts },
+                                ..
+                            } = effect
+                            {
+                                contacts.retain(|contact| {
+                                    self.by_peer
+                                        .get(&contact.id)
+                                        .and_then(|actor| self.actors.get(actor))
+                                        .is_some_and(|actor| actor.sybil)
+                                });
+                            }
+                        }
+                    }
 
                     let id = self.next_trace;
                     self.next_trace += 1;
@@ -590,9 +626,9 @@ impl World {
                         cause,
                         at: queued.at,
                         actor,
-                        revision: state.core.revision(),
+                        revision,
                         input,
-                        effects: outcome.effects,
+                        effects,
                         decisions: outcome.decisions,
                     };
 

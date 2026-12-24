@@ -708,6 +708,9 @@ pub fn start(scenario: &Scenario) -> Result<ScenarioRun, WorldError> {
         } else {
             world.add_node_offline(actor.identity, actor.address, ms(100))
         };
+        if actor.role == ScenarioRole::Sybil {
+            world.mark_sybil(id)?;
+        }
         actor_ids.push(id);
     }
     for action in &scenario.actions {

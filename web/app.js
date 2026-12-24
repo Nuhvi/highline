@@ -646,7 +646,7 @@ function renderAttackBrief() {
         </div>
         <span class="attack-tag">no trust plane · no IP limits</span>
       </div>
-      <p class="attack-note">All Sybils use ${escapeHtml(attack.sybil_address)} and only follow ordinary protocol behavior. Honest lookups run first; scrub forward past the moment S nodes join to replay the same target lookup. The table ranks by ring distance, so generated IDs near the target take every result slot.</p>
+      <p class="attack-note">All Sybils use ${escapeHtml(attack.sybil_address)} and omit honest contacts from their FindNode replies; no messages are forged. Honest lookups run first; scrub forward past the moment S nodes join to replay the same target lookup. The table ranks by ring distance, so generated IDs near the target take every result slot.</p>
       <div class="attack-metrics">${metrics.join("")}</div>`;
     return;
   }
@@ -696,7 +696,7 @@ function renderAttackBrief() {
       </div>
       <span class="attack-tag">no trust plane · no IP limits</span>
     </div>
-    <p class="attack-note">${attack.placements.length} Sybil identities all share ${escapeHtml(attack.sybil_address)}. They only open confirmed sessions and answer normally; no messages are forged. Once the buckets of the <span class="node-ref" data-node-ref="V1">victim V1</span> are full, honest newcomers bootstrap through it and inherit Sybil contacts. Hover or click the victim reference to highlight it.</p>
+    <p class="attack-note">${attack.placements.length} Sybil identities all share ${escapeHtml(attack.sybil_address)}. They open confirmed sessions and advertise only other Sybils in FindNode replies; no messages are forged. Once the buckets of the <span class="node-ref" data-node-ref="V1">victim V1</span> are full, honest newcomers bootstrap through it and inherit Sybil contacts. Hover or click the victim reference to highlight it.</p>
     <div class="attack-metrics">${metrics.join("")}</div>`;
 }
 
@@ -1563,6 +1563,17 @@ const GENERIC_ONLY_CONTROLS = [
   "control-sweep-runs",
 ];
 
+function syncSybilDefault() {
+  if (ui.scenario.value !== "sybil-target-eclipse") return;
+  const k = Math.max(1, Number(ui.k.value) || 1);
+  ui.sybils.min = String(k);
+  const current = Number(ui.sybils.value) || 0;
+  if (ui.sybils.dataset.auto !== "false" || current < k) {
+    ui.sybils.value = String(k);
+    ui.sybils.dataset.auto = "true";
+  }
+}
+
 function syncScenarioControls() {
   const scenario = ui.scenario.value;
   const eclipse = scenario === "sybil-target-eclipse";
@@ -1575,6 +1586,7 @@ function syncScenarioControls() {
   $("control-sybils").hidden = !eclipse;
   $("control-buckets").hidden = !saturation;
   $("label-nodes").textContent = eclipse ? "Honest nodes" : saturation ? "Newcomers" : "Nodes";
+  syncSybilDefault();
 }
 
 async function runSimulation(event) {
@@ -1696,6 +1708,10 @@ async function runSimulation(event) {
 
 ui.controls.addEventListener("submit", runSimulation);
 ui.scenario.addEventListener("change", syncScenarioControls);
+ui.k.addEventListener("input", syncSybilDefault);
+ui.sybils.addEventListener("input", () => {
+  ui.sybils.dataset.auto = "false";
+});
 ui.clearTarget.addEventListener("click", clearQueryTarget);
 ui.play.addEventListener("click", togglePlayback);
 ui.back.addEventListener("click", () => {

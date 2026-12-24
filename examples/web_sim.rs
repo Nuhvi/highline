@@ -23,8 +23,8 @@ use highline::core::{CoreSnapshot, DEFAULT_ALPHA};
 use highline::harness::attack;
 use highline::harness::preview::{closest_neighbors_for, query_preview};
 use highline::harness::scenario::{
-    self, AttackParams, Scenario, ScenarioConfig, ScenarioKind, measure_find_node_queries,
-    sweep_convergence,
+    self, AttackParams, Scenario, ScenarioConfig, ScenarioKind, ScenarioRole,
+    measure_find_node_queries, sweep_convergence,
 };
 use highline::harness::sim::{ActorId, TraceRecord};
 use highline::{EndpointId, Target};
@@ -160,6 +160,8 @@ struct StoredRun {
     route_history: BTreeMap<EndpointId, Vec<(usize, Vec<EndpointId>)>>,
     /// Actors offline after each frame; not-yet-added actors are offline too.
     offline_by_frame: Vec<BTreeSet<EndpointId>>,
+    /// Sybil actors only advertise other Sybils in FindNode responses.
+    sybil_identities: BTreeSet<EndpointId>,
 }
 
 #[derive(Default)]
@@ -557,6 +559,12 @@ fn run_simulation(
         .iter()
         .map(|actor| (actor.identity, actor.actor))
         .collect();
+    let sybil_identities: BTreeSet<EndpointId> = scenario
+        .actors
+        .iter()
+        .filter(|actor| actor.role == ScenarioRole::Sybil)
+        .map(|actor| actor.identity)
+        .collect();
     let actor_identity: BTreeMap<ActorId, EndpointId> = scenario
         .actors
         .iter()
@@ -741,6 +749,7 @@ fn run_simulation(
             initial_routes,
             route_history,
             offline_by_frame,
+            sybil_identities,
         },
     ))
 }
@@ -815,6 +824,13 @@ fn preview_from_query(query: &str, store: &Mutex<RunStore>) -> Result<PreviewRes
             neighbors.retain(|identity| !offline.contains(identity));
         }
         routes.retain(|identity, _| !offline.contains(identity));
+        // Sybils refuse to refer queries to honest peers. Mirror the harness
+        // response policy so the preview does not show Sybil -> honest edges.
+        for sybil in &run.sybil_identities {
+            if let Some(neighbors) = routes.get_mut(sybil) {
+                neighbors.retain(|identity| run.sybil_identities.contains(identity));
+            }
+        }
         (
             run.k,
             run.alpha,
