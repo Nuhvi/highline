@@ -11,16 +11,21 @@
 //! separate input carrying their authentication level rather than by this
 //! confirmed-session notification.
 
+pub mod id;
+pub mod query;
+pub mod routing;
+
 use std::collections::BTreeMap;
 
 use iroh_base::{EndpointAddr, EndpointId};
 use serde::{Deserialize, Serialize};
 
-use crate::query::{ClosestNode, Query};
-use crate::routing::{BUCKET_SIZE, RoutingChange, RoutingSnapshot, RoutingTable};
-use crate::{Target, Tick};
+use self::id::Target;
+use self::query::{ClosestNode, Query};
+use self::routing::{BUCKET_SIZE, RoutingChange, RoutingSnapshot, RoutingTable};
+use crate::Tick;
 
-pub use crate::query::{QueryId, RequestId};
+pub use self::query::{QueryId, RequestId};
 
 /// Default number of requests a query may have in flight per node.
 pub const DEFAULT_ALPHA: usize = 3;

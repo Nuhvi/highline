@@ -18,3 +18,12 @@ rcgen = "0.14"
 serde_json = "1"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[features]
+default = []
+harness = []
+
+[[example]]
+name = "web_sim"
+path = "examples/web_sim.rs"
+required-features = ["harness"]

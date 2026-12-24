@@ -6,9 +6,9 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::sim::{ActorId, TraceRecord, World};
 use crate::Target;
 use crate::core::{CoreSnapshot, Effect, Input};
-use crate::sim::{ActorId, TraceRecord, World};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InvariantViolation {

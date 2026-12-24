@@ -17,13 +17,13 @@ use std::net::IpAddr;
 use iroh_base::{EndpointAddr, EndpointId, SecretKey};
 use serde::{Deserialize, Serialize};
 
+use super::invariants::{self, InvariantViolation};
 use crate::Tick;
+use crate::core::routing::BUCKET_SIZE;
 use crate::core::{
     self, Command, Core, CoreSnapshot, DEFAULT_ALPHA, DEFAULT_REQUEST_TIMEOUT, DialId, Effect,
     Input, Observation, TimerId,
 };
-use crate::invariants::{self, InvariantViolation};
-use crate::routing::BUCKET_SIZE;
 
 /// Derive a simulated node identity from a deterministic 32-byte seed.
 ///

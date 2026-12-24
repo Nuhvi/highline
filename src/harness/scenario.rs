@@ -10,8 +10,8 @@ use std::net::{IpAddr, Ipv4Addr};
 use iroh_base::EndpointId;
 use serde::{Deserialize, Serialize};
 
+use super::sim::{ActorId, World, WorldConfig, WorldError, identity_from_seed};
 use crate::core::{Command, Decision};
-use crate::sim::{ActorId, World, WorldConfig, WorldError, identity_from_seed};
 use crate::{Distance, Target, Tick};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,9 +111,9 @@ impl ScenarioConfig {
                 && self.loss_per_mille == 0
                 && self.duplicate_per_mille == 0
             {
-                crate::sim::EventOrder::Fifo
+                super::sim::EventOrder::Fifo
             } else {
-                crate::sim::EventOrder::Seeded
+                super::sim::EventOrder::Seeded
             },
             loss_per_mille: self.loss_per_mille,
             duplicate_per_mille: self.duplicate_per_mille,

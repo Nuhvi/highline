@@ -3,7 +3,7 @@
 //! Run with:
 //!
 //! ```sh
-//! cargo run --example web_sim
+//! cargo run --example web_sim --features harness
 //! ```
 //!
 //! Then open <http://127.0.0.1:8080>. The server serves a self-contained HTML,
@@ -20,11 +20,11 @@ use std::thread;
 use std::time::Duration;
 
 use highline::core::{CoreSnapshot, DEFAULT_ALPHA};
-use highline::preview::{closest_neighbors_for, query_preview};
-use highline::scenario::{
+use highline::harness::preview::{closest_neighbors_for, query_preview};
+use highline::harness::scenario::{
     self, Scenario, ScenarioConfig, ScenarioKind, measure_find_node_queries, sweep_convergence,
 };
-use highline::sim::{ActorId, TraceRecord};
+use highline::harness::sim::{ActorId, TraceRecord};
 use highline::{EndpointId, Target};
 use serde::Serialize;
 

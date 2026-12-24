@@ -6,7 +6,9 @@
 use iroh_base::EndpointId;
 use serde::{Deserialize, Serialize};
 
-use crate::{Distance, Target, Tick};
+use crate::Tick;
+
+use super::id::{Distance, Target};
 
 /// Maximum number of entries retained in one bucket.
 pub const BUCKET_SIZE: usize = 20;

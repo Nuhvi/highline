@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use iroh_base::EndpointId;
 use serde::{Deserialize, Serialize};
 
-use crate::query::{Query, RequestId};
+use crate::core::query::{Query, RequestId};
 use crate::{Distance, Target};
 
 /// One requested node and the contacts first discovered through its response.

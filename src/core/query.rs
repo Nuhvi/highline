@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use iroh_base::EndpointId;
 use serde::{Deserialize, Serialize};
 
-use crate::{Distance, Target};
+use super::id::{Distance, Target};
 
 /// A local identifier for a query owned by one core.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
