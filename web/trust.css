@@ -1114,7 +1114,7 @@ button {
   background: #174d73;
 }
 
-.legend-node.compromised {
+.legend-node.leaky {
   border-color: var(--yellow);
   background: var(--blue);
   box-shadow: 0 0 0 1px var(--yellow);
@@ -1167,32 +1167,32 @@ button {
   opacity: 0.94;
 }
 
-.node.is-compromised .node-circle {
+.node.is-leaky .node-circle {
   stroke: var(--yellow);
   stroke-width: 2.5;
 }
 
-.node.is-compromised.is-flow-0 .node-circle {
+.node.is-leaky.is-flow-0 .node-circle {
   stroke: #b48a44;
 }
 
-.comp-badge {
+.leak-badge {
   opacity: 0;
   pointer-events: none;
   transition: opacity 120ms ease;
 }
 
-.node.is-compromised .comp-badge {
+.node.is-leaky .leak-badge {
   opacity: 1;
 }
 
-.comp-badge circle {
+.leak-badge circle {
   fill: var(--yellow);
   stroke: var(--surface);
   stroke-width: 1.4;
 }
 
-.comp-badge text {
+.leak-badge text {
   fill: #fff;
   font-family: var(--mono);
   font-weight: 700;
@@ -1252,7 +1252,7 @@ button {
   letter-spacing: 0;
 }
 
-.focus-node.compromised {
+.focus-node.leaky {
   box-shadow: 0 0 0 2px var(--yellow);
 }
 
@@ -1533,5 +1533,262 @@ button {
   .bucket-row {
     grid-template-columns: 26px minmax(0, 1fr) 108px;
     font-size: 0.58rem;
+  }
+}
+
+
+/* Per-observer POV controls, convergence, and leaky-anchor diagnostics */
+
+.pov-bar {
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  margin-bottom: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--surface);
+}
+
+.pov-control {
+  display: grid;
+  gap: 4px;
+  color: var(--faint);
+  font-family: var(--mono);
+  font-size: 0.62rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.pov-control select {
+  min-width: 165px;
+  max-width: 240px;
+  padding: 6px 8px;
+  color: var(--ink);
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  border-radius: 3px;
+  outline: none;
+  font-family: var(--mono);
+  font-size: 0.74rem;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+.pov-control select:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.pov-anchors-wrap {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-bottom: 2px;
+}
+
+.pov-label {
+  color: var(--faint);
+  font-family: var(--mono);
+  font-size: 0.62rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.pov-anchors {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.pov-anchors .root-chip,
+.pov-anchors .empty-note {
+  font-size: 0.62rem;
+}
+
+.mini-btn {
+  padding: 4px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 2px;
+  color: var(--muted);
+  background: var(--surface-2);
+  font-family: var(--mono);
+  font-size: 0.62rem;
+}
+
+.mini-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.pov-warning {
+  margin-bottom: 12px;
+  padding: 8px 11px;
+  border-left: 3px solid var(--yellow);
+  color: #6f4b00;
+  background: var(--yellow-soft);
+  font-family: var(--mono);
+  font-size: 0.69rem;
+  line-height: 1.5;
+}
+
+.pov-warning[hidden] {
+  display: none;
+}
+
+.bucket-context {
+  margin: 0;
+  padding: 9px 18px;
+  border-bottom: 1px solid var(--line-soft);
+  color: var(--muted);
+  background: var(--surface-2);
+  font-family: var(--mono);
+  font-size: 0.69rem;
+}
+
+.bucket-context strong {
+  color: var(--ink);
+}
+
+.convergence-panel {
+  margin-top: 14px;
+  overflow: hidden;
+}
+
+.convergence-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  justify-content: flex-end;
+}
+
+.convergence-body {
+  padding: 12px 18px 16px;
+}
+
+.convergence-target {
+  margin: 0 0 10px;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 0.68rem;
+}
+
+.convergence-target strong {
+  color: var(--ink);
+}
+
+.conv-list {
+  display: grid;
+  gap: 5px;
+  max-height: 360px;
+  overflow: auto;
+  padding-right: 2px;
+}
+
+.conv-row {
+  display: grid;
+  grid-template-columns: minmax(140px, 0.8fr) 92px minmax(0, 1.6fr);
+  align-items: center;
+  gap: 10px;
+  padding: 6px 8px;
+  border: 1px solid var(--line-soft);
+  border-radius: 3px;
+  background: var(--surface);
+  font-family: var(--mono);
+  font-size: 0.65rem;
+}
+
+.conv-row.is-active {
+  border-color: var(--blue);
+  background: var(--blue-soft);
+}
+
+.conv-row.is-leaky {
+  box-shadow: inset 3px 0 0 var(--yellow);
+}
+
+.conv-observer {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.conv-observer strong {
+  color: var(--ink);
+  font-size: 0.72rem;
+}
+
+.conv-observer small {
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 0.59rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.conv-verdict {
+  display: inline-block;
+  padding: 3px 6px;
+  border: 1px solid var(--line-strong);
+  border-radius: 2px;
+  color: var(--muted);
+  background: var(--surface-2);
+  font-size: 0.6rem;
+  font-weight: 600;
+  text-align: center;
+  text-transform: uppercase;
+}
+
+.conv-verdict.ok {
+  color: var(--green);
+  border-color: rgba(47, 125, 79, 0.35);
+  background: var(--green-soft);
+}
+
+.conv-verdict.warn {
+  color: #7a4c00;
+  border-color: rgba(155, 103, 0, 0.35);
+  background: var(--yellow-soft);
+}
+
+.conv-verdict.danger {
+  color: var(--danger);
+  border-color: rgba(180, 35, 35, 0.35);
+  background: var(--danger-soft);
+}
+
+.conv-metrics {
+  color: var(--muted);
+  font-size: 0.62rem;
+  line-height: 1.4;
+}
+
+.root-chip.active {
+  color: var(--blue);
+  border-color: rgba(45, 95, 139, 0.35);
+  background: var(--blue-soft);
+}
+
+@media (max-width: 860px) {
+  .conv-row {
+    grid-template-columns: minmax(110px, 1fr) 82px;
+  }
+
+  .conv-metrics {
+    grid-column: 1 / -1;
+  }
+}
+
+@media (max-width: 560px) {
+  .pov-control,
+  .pov-control select {
+    width: 100%;
+    max-width: none;
+  }
+
+  .pov-bar {
+    align-items: stretch;
   }
 }

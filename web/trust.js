@@ -11,7 +11,7 @@
     founders: $("trust-founders"),
     sybilRatio: $("trust-sybil-ratio"),
     sybilCount: $("trust-sybil-count"),
-    compromised: $("trust-compromised"),
+    leaky: $("trust-leaky"),
     growth: $("trust-growth"),
     adoption: $("trust-adoption"),
     reciprocity: $("trust-reciprocity"),
@@ -19,14 +19,21 @@
     k: $("trust-k"),
     supportCutoff: $("trust-support-cutoff"),
     supportCutoffValue: $("trust-support-cutoff-value"),
-    multi: $("trust-multi"),
+    editAnchors: $("trust-edit-anchors"),
     regenerate: $("trust-regenerate"),
     status: $("trust-status"),
-    statRoots: $("stat-roots"),
+    statAnchors: $("stat-anchors"),
     statHonestFlow: $("stat-honest-flow"),
     statInbound: $("stat-inbound"),
     statPoolMass: $("stat-pool-mass"),
     statPerSybil: $("stat-per-sybil"),
+    observer: $("trust-observer"),
+    targetMode: $("trust-target-mode"),
+    target: $("trust-target"),
+    sharedTargetControl: $("shared-target-control"),
+    povAnchors: $("pov-anchors"),
+    resetAnchors: $("reset-anchors"),
+    povWarning: $("pov-warning"),
     graph: $("trust-graph"),
     inspector: $("trust-inspector"),
     zoomIn: $("zoom-in"),
@@ -34,6 +41,7 @@
     zoomReset: $("zoom-reset"),
     zoomReadout: $("zoom-readout"),
     smallWorldStats: $("smallworld-stats"),
+    bucketContext: $("bucket-context"),
     bucketObservers: $("bucket-observers"),
     bucketCaptured: $("bucket-captured"),
     bucketBlocked: $("bucket-blocked"),
@@ -42,6 +50,8 @@
     bucketVerdict: $("bucket-verdict"),
     bucketChart: $("bucket-chart"),
     bucketSummary: $("bucket-summary"),
+    convergenceStats: $("convergence-stats"),
+    convergenceBody: $("convergence-body"),
   };
 
   const SVG_NS = "http://www.w3.org/2000/svg";
@@ -54,13 +64,14 @@
   const OBSERVER_SAMPLE_LIMIT = 24;
   const MAX_ZOOM = 12;
   const FLOW_EPSILON = 1e-12;
+  const SYBIL_POOL_ID = "spool";
 
   const SCENARIOS = {
     bootstrap: {
       honest: 36,
       founders: 3,
       sybilRatio: 0,
-      compromised: 0,
+      leaky: 0,
       growth: 0,
       adoption: 0,
       reciprocity: 50,
@@ -72,7 +83,7 @@
       honest: 60,
       founders: 3,
       sybilRatio: 0,
-      compromised: 0,
+      leaky: 0,
       growth: 35,
       adoption: 25,
       reciprocity: 55,
@@ -84,7 +95,7 @@
       honest: 60,
       founders: 3,
       sybilRatio: 5,
-      compromised: 1,
+      leaky: 1,
       growth: 30,
       adoption: 20,
       reciprocity: 55,
@@ -96,7 +107,7 @@
       honest: 60,
       founders: 3,
       sybilRatio: 100,
-      compromised: 1,
+      leaky: 1,
       growth: 30,
       adoption: 20,
       reciprocity: 55,
@@ -108,14 +119,21 @@
 
   const state = {
     graph: null,
-    roots: new Set(),
+    activeObserverId: null,
+    anchors: new Map(),
+    targetMode: "shared",
+    sharedTargetId: null,
     focus: null,
     hovered: null,
     flow: new Map(),
+    maxFlowMass: 0,
+    activeFlowEntry: null,
+    flowCache: new Map(),
+    targetCache: new Map(),
     supportCutoff: 0.015,
     reachedNodes: new Set(),
     previous: null,
-    multiRoot: false,
+    editAnchors: false,
     nodeEls: new Map(),
     edgeEls: new Map(),
     svg: null,
@@ -125,6 +143,7 @@
     currentView: { x: 0, y: 0, w: VIEW_WIDTH, h: VIEW_HEIGHT },
     pan: null,
     bucket: null,
+    convergence: null,
   };
 
   function clamp(value, min, max) {
@@ -149,6 +168,11 @@
       hash ^= text.charCodeAt(i);
       hash = Math.imul(hash, 16777619);
     }
+    hash ^= hash >>> 16;
+    hash = Math.imul(hash, 0x7feb352d);
+    hash ^= hash >>> 15;
+    hash = Math.imul(hash, 0x846ca68b);
+    hash ^= hash >>> 16;
     return hash >>> 0;
   }
 
@@ -215,9 +239,9 @@
     const founders = clampInt(ui.founders.value, 2, Math.min(6, honest), 3);
     const sybilRatio = clampNumber(ui.sybilRatio.value, 0, 1000, 0);
     const sybilCount = sybilRatio > 0 ? Math.max(1, Math.round(honest * sybilRatio)) : 0;
-    const compromised =
+    const leaky =
       sybilCount > 0
-        ? clampInt(ui.compromised.value, 0, Math.min(10, honest - founders), 0)
+        ? clampInt(ui.leaky.value, 0, Math.min(10, honest - founders), 0)
         : 0;
     const growth = clampInt(ui.growth.value, 0, 100, 0);
     const adoption = clampInt(ui.adoption.value, 0, 100, 0);
@@ -232,7 +256,7 @@
       founders,
       sybilRatio,
       sybilCount,
-      compromised,
+      leaky,
       growth,
       adoption,
       reciprocity,
@@ -246,7 +270,7 @@
     ui.honest.value = String(settings.honest);
     ui.founders.value = String(settings.founders);
     ui.sybilRatio.value = String(settings.sybilRatio);
-    ui.compromised.value = String(settings.compromised);
+    ui.leaky.value = String(settings.leaky);
     ui.growth.value = String(settings.growth);
     ui.adoption.value = String(settings.adoption);
     ui.reciprocity.value = String(settings.reciprocity);
@@ -254,8 +278,8 @@
     ui.k.value = String(settings.k);
     ui.sybilCount.textContent = `${formatCompactCount(settings.sybilCount)} identities`;
     ui.sybilCount.title = `${formatCount(settings.sybilCount)} Sybil identities in the pool`;
-    ui.compromised.disabled = settings.sybilCount === 0;
-    ui.compromised.max = String(Math.min(10, settings.honest - settings.founders));
+    ui.leaky.disabled = settings.sybilCount === 0;
+    ui.leaky.max = String(Math.min(10, settings.honest - settings.founders));
   }
 
   function applyScenario(name, { rebuild = true } = {}) {
@@ -264,7 +288,7 @@
     ui.honest.value = String(preset.honest);
     ui.founders.value = String(preset.founders);
     ui.sybilRatio.value = String(preset.sybilRatio);
-    ui.compromised.value = String(preset.compromised);
+    ui.leaky.value = String(preset.leaky);
     ui.growth.value = String(preset.growth);
     ui.adoption.value = String(preset.adoption);
     ui.reciprocity.value = String(preset.reciprocity);
@@ -308,6 +332,10 @@
         rewired.push([Math.min(a, b), Math.max(a, b)]);
         continue;
       }
+      // Rewire from a randomly chosen endpoint so long-range shortcuts do
+      // not systematically accumulate on low-index (older) identities.
+      const anchor = rng() < 0.5 ? a : b;
+      const other = anchor === a ? b : a;
       adjacency[a].delete(b);
       adjacency[b].delete(a);
       const oldKey = a < b ? `${a}|${b}` : `${b}|${a}`;
@@ -315,7 +343,7 @@
       let replacement = -1;
       for (let attempt = 0; attempt < 60; attempt += 1) {
         const candidate = Math.floor(rng() * honestCount);
-        if (candidate !== a && candidate !== b && !adjacency[a].has(candidate)) {
+        if (candidate !== anchor && candidate !== other && !adjacency[anchor].has(candidate)) {
           replacement = candidate;
           break;
         }
@@ -326,11 +354,12 @@
         edgeKeys.add(oldKey);
         rewired.push([Math.min(a, b), Math.max(a, b)]);
       } else {
-        adjacency[a].add(replacement);
-        adjacency[replacement].add(a);
-        const key = a < replacement ? `${a}|${replacement}` : `${replacement}|${a}`;
+        adjacency[anchor].add(replacement);
+        adjacency[replacement].add(anchor);
+        const key =
+          anchor < replacement ? `${anchor}|${replacement}` : `${replacement}|${anchor}`;
         edgeKeys.add(key);
-        rewired.push([Math.min(a, replacement), Math.max(a, replacement)]);
+        rewired.push([Math.min(anchor, replacement), Math.max(anchor, replacement)]);
       }
     }
 
@@ -405,14 +434,6 @@
   }
 
   function generateGraph(settings) {
-    // Sybil count and compromised voucher count are deliberately excluded:
-    // the same seed and honest settings must keep the same honest graph and
-    // voucher ranking while only the Sybil pool changes.
-    const rng = makeRng(
-      hashSeed(
-        `highline-trust-v3:${settings.seed}:${settings.honest}:${settings.founders}:${settings.growth}:${settings.adoption}:${settings.reciprocity}:${settings.shortcut}`,
-      ),
-    );
     const honestCount = settings.honest;
     const founders = settings.founders;
     const sybilCount = settings.sybilCount;
@@ -421,7 +442,16 @@
     const reciprocity = settings.reciprocity / 100;
     const shortcut = settings.shortcut / 100;
 
-    const smallWorld = buildSmallWorld(honestCount, shortcut, rng);
+    // Keep graph-shaping choices in separate deterministic streams. Changing
+    // Growth, Adoption, Reciprocity, Sybil count, or leaky count must not
+    // reroll the small-world substrate or founder choices.
+    const topologyRng = makeRng(
+      hashSeed(`trust-topology-v4:${settings.seed}:${honestCount}:${shortcut}`),
+    );
+    const founderRng = makeRng(
+      hashSeed(`trust-founders-v4:${settings.seed}:${honestCount}:${founders}`),
+    );
+    const smallWorld = buildSmallWorld(honestCount, shortcut, topologyRng);
     const honestNodes = [];
     for (let index = 0; index < honestCount; index += 1) {
       const isFounder = index < founders;
@@ -433,7 +463,7 @@
         pool: false,
         count: 1,
         cluster: Math.floor(index / HONEST_GROUP_SIZE),
-        compromised: false,
+        leaky: false,
         x: 0,
         y: 0,
       });
@@ -454,45 +484,87 @@
     for (let index = founders; index < honestCount; index += 1) {
       const chosen = shuffle(
         Array.from({ length: founders }, (_, founder) => `h${founder}`),
-        rng,
-      ).slice(0, 1 + Math.floor(rng() * founders));
+        founderRng,
+      ).slice(0, 1 + Math.floor(founderRng() * founders));
       for (const founderId of chosen) {
         addTrustEdge(trust, `h${index}`, founderId);
       }
     }
 
-    // Orient small-world social contacts into trust. Established members trust
-    // newer contacts only through the growth rule. Reciprocity can only add
-    // the newer-to-established direction, never make an established member
-    // trust a newcomer automatically.
+    // Orient small-world social contacts into trust. Each social edge has its
+    // own deterministic coin stream, so changing a policy percentage changes
+    // only the affected decisions on an otherwise fixed substrate.
     for (const [older, newer] of smallWorld.edges) {
-      const olderTrustsNewer = rng() < growth;
-      let newerTrustsOlder = rng() < growth;
-      if (olderTrustsNewer && !newerTrustsOlder && rng() < reciprocity) {
+      const edgeRng = makeRng(
+        hashSeed(
+          `trust-social-v4:${settings.seed}:${honestCount}:${founders}:${older}:${newer}`,
+        ),
+      );
+      const olderTrustsNewer = edgeRng() < growth;
+      let newerTrustsOlder = edgeRng() < growth;
+      const mirrors = edgeRng() < reciprocity;
+      if (olderTrustsNewer && !newerTrustsOlder && mirrors) {
         newerTrustsOlder = true;
       }
       if (olderTrustsNewer) addTrustEdge(trust, `h${older}`, `h${newer}`);
       if (newerTrustsOlder) addTrustEdge(trust, `h${newer}`, `h${older}`);
     }
 
-    // Adoption is a limited referral channel outside the local social ring.
-    // Each willing newcomer receives at most one one-way endorsement from an
-    // older member (founder or established), so founders still do not
-    // auto-trust a newcomer merely because the newcomer trusts them.
+    // Adoption is a limited referral channel. A willing newcomer receives at
+    // most one one-way endorsement from an older member that is already
+    // reachable from the founders' trust component. Prefer non-local contacts
+    // so referrals can add links beyond the social ring.
     if (adoption > 0) {
-      for (let newer = founders; newer < honestCount; newer += 1) {
-        if (rng() >= adoption) continue;
-        const socialContacts = smallWorld.adjacency[newer];
-        const nonLocal = [];
-        const olderMembers = [];
-        for (let older = 0; older < newer; older += 1) {
-          olderMembers.push(older);
-          if (!socialContacts.has(older)) nonLocal.push(older);
+      const outgoing = new Map(honestNodes.map((node) => [node.id, new Set()]));
+      for (const key of trust) {
+        const [from, to] = key.split(">");
+        outgoing.get(from).add(to);
+      }
+      const reachable = new Set(honestNodes.slice(0, founders).map((node) => node.id));
+      const queue = [...reachable];
+      function expandReachable() {
+        while (queue.length > 0) {
+          const current = queue.pop();
+          for (const next of outgoing.get(current) ?? []) {
+            if (reachable.has(next)) continue;
+            reachable.add(next);
+            queue.push(next);
+          }
         }
-        const candidates = nonLocal.length > 0 ? nonLocal : olderMembers;
-        if (candidates.length === 0) continue;
-        const referrer = pick(candidates, rng);
-        addTrustEdge(trust, `h${referrer}`, `h${newer}`);
+      }
+      expandReachable();
+
+      for (let newer = founders; newer < honestCount; newer += 1) {
+        const decisionRng = makeRng(
+          hashSeed(
+            `trust-adoption-v4:${settings.seed}:${honestCount}:${founders}:${newer}`,
+          ),
+        );
+        if (decisionRng() >= adoption) continue;
+        const newerId = `h${newer}`;
+        const socialContacts = smallWorld.adjacency[newer];
+        const candidates = [];
+        for (let older = 0; older < newer; older += 1) {
+          const olderId = `h${older}`;
+          if (!reachable.has(olderId)) continue;
+          if (trust.has(`${olderId}>${newerId}`)) continue;
+          candidates.push({
+            olderId,
+            nonLocal: !socialContacts.has(older),
+          });
+        }
+        const nonLocal = candidates.filter((candidate) => candidate.nonLocal);
+        const choices = nonLocal.length > 0 ? nonLocal : candidates;
+        if (choices.length === 0) continue;
+        const referrer = pick(choices, decisionRng);
+        if (addTrustEdge(trust, referrer.olderId, newerId)) {
+          outgoing.get(referrer.olderId).add(newerId);
+          if (!reachable.has(newerId)) {
+            reachable.add(newerId);
+            queue.push(newerId);
+            expandReachable();
+          }
+        }
       }
     }
 
@@ -513,18 +585,9 @@
       outgoingHonest.get(edge.from).push(edge.to);
     }
 
-    const newcomerNodes = honestNodes.filter((node) => node.role !== "founder");
-    const coveredNewcomers = newcomerNodes.filter(
-      (node) => (incomingHonest.get(node.id) ?? []).length > 0,
-    ).length;
-    const inboundCoverage = {
-      covered: coveredNewcomers,
-      total: newcomerNodes.length,
-      rate: newcomerNodes.length > 0 ? coveredNewcomers / newcomerNodes.length : 0,
-    };
-
-    // Choose the most-trusted non-founders to turn into compromised vouchers.
-    const compromisedCandidates = honestNodes
+    // Leaky endorsers remain honest identities. They are selected from
+    // high-in-degree non-founders as a structural exposure heuristic.
+    const leakyCandidates = honestNodes
       .filter((node) => node.role !== "founder")
       .map((node) => ({
         node,
@@ -535,15 +598,33 @@
         (a, b) =>
           b.incoming - a.incoming || b.degree - a.degree || a.node.index - b.node.index,
       )
-      .slice(0, settings.compromised)
+      .slice(0, settings.leaky)
       .map((entry) => entry.node);
-    for (const node of compromisedCandidates) node.compromised = true;
+    for (const node of leakyCandidates) node.leaky = true;
+
+    const newcomerNodes = honestNodes.filter((node) => node.role !== "founder");
+    const coveredNewcomers = newcomerNodes.filter(
+      (node) => (incomingHonest.get(node.id) ?? []).length > 0,
+    ).length;
+    const cleanCoveredNewcomers = newcomerNodes.filter((node) =>
+      (incomingHonest.get(node.id) ?? []).some((voucherId) => {
+        const voucher = honestNodes[Number.parseInt(voucherId.slice(1), 10)];
+        return voucher && !voucher.leaky;
+      }),
+    ).length;
+    const inboundCoverage = {
+      covered: coveredNewcomers,
+      cleanCovered: cleanCoveredNewcomers,
+      total: newcomerNodes.length,
+      rate: newcomerNodes.length > 0 ? coveredNewcomers / newcomerNodes.length : 0,
+      cleanRate: newcomerNodes.length > 0 ? cleanCoveredNewcomers / newcomerNodes.length : 0,
+    };
 
     const nodes = [...honestNodes];
     let poolNode = null;
     if (sybilCount > 0) {
       poolNode = {
-        id: "spool",
+        id: SYBIL_POOL_ID,
         label: sybilCount === 1 ? "S1" : `S×${formatCount(sybilCount)}`,
         shortLabel: "S×",
         role: "sybil",
@@ -551,7 +632,7 @@
         pool: true,
         count: sybilCount,
         cluster: Math.ceil(honestCount / HONEST_GROUP_SIZE),
-        compromised: false,
+        leaky: false,
         x: 0,
         y: 0,
       };
@@ -576,10 +657,10 @@
       }
     }
 
-    const compromisedIds = compromisedCandidates.map((node) => node.id);
+    const leakyIds = leakyCandidates.map((node) => node.id);
     const attackEdges =
-      poolNode && compromisedIds.length > 0
-        ? compromisedIds.map((from) => ({ from, to: poolNode.id }))
+      poolNode && leakyIds.length > 0
+        ? leakyIds.map((from) => ({ from, to: poolNode.id }))
         : [];
 
     const graph = {
@@ -602,12 +683,17 @@
       inboundCoverage,
       honestRenderEdges,
       attackEdges,
-      compromisedIds,
+      leakyIds,
       flow: null,
     };
 
     graph.flow = buildFlowGraph(graph);
-    layoutGraph(graph, rng);
+    const layoutRng = makeRng(
+      hashSeed(
+        `trust-layout-v4:${settings.seed}:${honestCount}:${founders}:${shortcut}:${sybilCount > 0 ? "pool" : "nopool"}`,
+      ),
+    );
+    layoutGraph(graph, layoutRng);
     return graph;
   }
 
@@ -626,7 +712,7 @@
       for (const targetId of graph.outgoingHonest.get(node.id) ?? []) {
         targets.push({ to: indexById.get(targetId), weight: 1 });
       }
-      if (node.compromised && graph.poolNode) {
+      if (node.leaky && graph.poolNode) {
         // This voucher endorses every identity in the pool. Each is one
         // outgoing endorsement choice in the random walk.
         targets.push({ to: indexById.get(graph.poolNode.id), weight: graph.sybilCount });
@@ -904,22 +990,105 @@
     return new Map(graph.nodes.map((node, index) => [node.id, current[index]]));
   }
 
-  function recomputeFlow() {
-    const graph = state.graph;
-    state.flow = computeFlow(graph, state.roots);
-    const reached = new Set();
-    for (const node of graph.nodes) {
-      if ((state.flow.get(node.id) ?? 0) > FLOW_EPSILON) reached.add(node.id);
-    }
-    state.reachedNodes = reached;
+  function anchorsForObserver(observerId) {
+    return state.anchors.get(observerId) ?? new Set([observerId]);
   }
 
-  function maxFlowMass() {
-    let max = 0;
-    for (const mass of state.flow.values()) {
-      if (mass > max) max = mass;
+  function activeAnchors() {
+    return anchorsForObserver(state.activeObserverId);
+  }
+
+  function anchorsKey(anchors) {
+    return [...anchors].sort().join(",");
+  }
+
+  function nodeLabelFor(id) {
+    return state.graph.nodeById.get(id)?.label ?? id;
+  }
+
+  function anchorsSummary(anchors) {
+    const labels = [...anchors].map(nodeLabelFor);
+    if (labels.length <= 3) return labels.join(", ");
+    return `${labels.slice(0, 3).join(", ")} +${labels.length - 3}`;
+  }
+
+  function observerLabel(observerId) {
+    const node = state.graph.nodeById.get(observerId);
+    return node ? node.label : observerId;
+  }
+
+  function observerOptionLabel(node) {
+    if (node.role === "founder") return `${node.label} · founder`;
+    if (node.leaky) return `${node.label} · leaky`;
+    return node.label;
+  }
+
+  function computeObserverView(observerId) {
+    const graph = state.graph;
+    const anchors = anchorsForObserver(observerId);
+    const key = anchorsKey(anchors);
+    const cached = state.flowCache.get(observerId);
+    if (cached && cached.key === key) return cached;
+
+    const flow = computeFlow(graph, anchors);
+    let maxMass = 0;
+    const reached = new Set();
+    for (const node of graph.nodes) {
+      const mass = flow.get(node.id) ?? 0;
+      if (mass > maxMass) maxMass = mass;
+      if (mass > FLOW_EPSILON) reached.add(node.id);
     }
-    return max;
+
+    let honestFlow = 0;
+    for (const node of graph.honestNodes) {
+      if ((flow.get(node.id) ?? 0) > FLOW_EPSILON) honestFlow += 1;
+    }
+    const poolMass = graph.poolNode ? flow.get(graph.poolNode.id) ?? 0 : 0;
+    const perSybilMass =
+      graph.poolNode && graph.sybilCount > 0 ? poolMass / graph.sybilCount : 0;
+
+    let reachableInbound = 0;
+    let cleanReachableInbound = 0;
+    for (const node of graph.honestNodes) {
+      if (node.role === "founder") continue;
+      const incoming = graph.incomingHonest.get(node.id) ?? [];
+      const flowIncoming = incoming.filter(
+        (voucherId) => (flow.get(voucherId) ?? 0) > FLOW_EPSILON,
+      );
+      if (flowIncoming.length > 0) {
+        reachableInbound += 1;
+        if (flowIncoming.some((voucherId) => !graph.nodeById.get(voucherId)?.leaky)) {
+          cleanReachableInbound += 1;
+        }
+      }
+    }
+
+    const entry = {
+      key,
+      observerId,
+      anchors: new Set(anchors),
+      flow,
+      maxMass,
+      reached,
+      stats: {
+        honestFlow,
+        poolMass,
+        perSybilMass,
+        reachableInbound,
+        cleanReachableInbound,
+      },
+    };
+    state.flowCache.set(observerId, entry);
+    return entry;
+  }
+
+  function syncActiveView() {
+    const entry = computeObserverView(state.activeObserverId);
+    state.activeFlowEntry = entry;
+    state.flow = entry.flow;
+    state.maxFlowMass = entry.maxMass;
+    state.reachedNodes = entry.reached;
+    return entry;
   }
 
   function flowLevel(mass, maxMass) {
@@ -927,26 +1096,18 @@
     if (maxMass <= 0) return 1;
     const ratio = clamp(mass / maxMass, 0, 1);
     // A logarithmic gradient keeps small but nonzero flow visible alongside
-    // the root's much larger mass. This is descriptive, not a cutoff.
+    // the anchor's much larger mass. This is descriptive, not a cutoff.
     const scaled = Math.log10(1 + ratio * 999) / 3;
     return 1 + Math.min(3, Math.floor(scaled * 4));
   }
 
-  function nodeSeeds() {
-    return [...state.roots].map((id) => state.graph.nodeById.get(id)).filter(Boolean);
-  }
-
-  function rootSummaryText() {
-    const seeds = nodeSeeds();
-    if (seeds.length === 0) return "no root";
-    const labels = seeds.map((node) => node.label);
-    if (labels.length <= 3) return labels.join(", ");
-    return `${labels.slice(0, 3).join(", ")} +${labels.length - 3}`;
+  function anchorNodes() {
+    return [...activeAnchors()].map((id) => state.graph.nodeById.get(id)).filter(Boolean);
   }
 
   function roleLabel(node) {
     if (node.pool) return "Sybil pool";
-    if (node.compromised) return "Compromised voucher";
+    if (node.leaky) return "Leaky endorser";
     if (node.role === "founder") return "Founder";
     return "Honest member";
   }
@@ -958,38 +1119,26 @@
   }
 
   function flowStats() {
-    const graph = state.graph;
-    let honestFlow = 0;
-    for (const node of graph.honestNodes) {
-      if ((state.flow.get(node.id) ?? 0) > FLOW_EPSILON) honestFlow += 1;
-    }
-    const poolMass = graph.poolNode ? state.flow.get(graph.poolNode.id) ?? 0 : 0;
-    const perSybilMass =
-      graph.poolNode && graph.sybilCount > 0 ? poolMass / graph.sybilCount : 0;
-    return {
-      honestFlow,
-      poolMass,
-      perSybilMass,
-    };
+    return state.activeFlowEntry.stats;
   }
 
   function statusTextAndClass() {
     const graph = state.graph;
-    if (state.roots.size === 0) {
+    const anchors = activeAnchors();
+    if (anchors.size === 0) {
       return {
         className: "status",
-        text: "No root selected — trust flow is zero. Click any node or the Sybil pool to choose one.",
+        text: `Observer ${observerLabel(state.activeObserverId)} has no anchors — trust flow is zero. Shift-click a node, or edit anchors, to add one.`,
       };
     }
     const stats = flowStats();
-    const rootPhrase = state.roots.size === 1 ? `Root ${rootSummaryText()}` : `Roots ${rootSummaryText()}`;
     const sybilText = graph.poolNode
       ? `Sybil pool holds ${formatPercentAdaptive(stats.poolMass)} total (${formatPercentAdaptive(stats.perSybilMass)} per Sybil)`
       : "No Sybil identities in this scenario";
-    const poolRoot = graph.poolNode && state.roots.has(graph.poolNode.id);
+    const leakyAnchor = anchors.has(SYBIL_POOL_ID);
     return {
       className: "status",
-      text: `${rootPhrase} · ${formatCount(stats.honestFlow)} of ${formatCount(graph.honestCount)} honest nodes receive flow · ${sybilText}${poolRoot ? " · Sybil pool is a root" : ""}`,
+      text: `Observer ${observerLabel(state.activeObserverId)} · anchors ${anchorsSummary(anchors)} · ${formatCount(stats.honestFlow)} of ${formatCount(graph.honestCount)} honest nodes receive flow · ${sybilText}${leakyAnchor ? " · leaky anchor (Sybil identity trusted)" : ""}`,
     };
   }
 
@@ -997,11 +1146,11 @@
     const graph = state.graph;
     const stats = flowStats();
     const coverage = graph.inboundCoverage;
-    ui.statRoots.textContent = String(state.roots.size);
+    ui.statAnchors.textContent = String(activeAnchors().size);
     ui.statHonestFlow.textContent = `${formatCount(stats.honestFlow)} / ${formatCount(graph.honestCount)}`;
     ui.statInbound.textContent =
       coverage.total > 0
-        ? `${formatCount(coverage.covered)} / ${formatCount(coverage.total)} (${formatPercent(coverage.rate, 0)})`
+        ? `${formatCount(stats.reachableInbound)} / ${formatCount(coverage.total)} (${formatPercent(stats.reachableInbound / coverage.total, 0)})`
         : "—";
     ui.statPoolMass.textContent = graph.poolNode
       ? formatPercentAdaptive(stats.poolMass)
@@ -1018,13 +1167,28 @@
   }
 
   function renderSmallWorldStats() {
-    const stats = state.graph.smallWorld.stats;
+    const graph = state.graph;
+    const stats = graph.smallWorld.stats;
+    const coverage = graph.inboundCoverage;
     ui.smallWorldStats.innerHTML = `
       <span class="sw-item" title="Average local clustering coefficient of the honest social substrate">clustering <strong>${stats.clustering.toFixed(2)}</strong></span>
       <span class="sw-item" title="Average shortest path length between reachable honest identities">mean path <strong>${stats.meanPath.toFixed(2)}</strong></span>
       <span class="sw-item" title="Largest shortest path length in the honest social substrate">diameter <strong>${stats.diameter}</strong></span>
       <span class="sw-item" title="Connected components of the honest social substrate">components <strong>${stats.components}</strong></span>
+      <span class="sw-item" title="Newcomers with at least one incoming honest endorsement, regardless of whether its endorser receives flow">structural inbound <strong>${formatCount(coverage.covered)} / ${formatCount(coverage.total)}</strong></span>
+      <span class="sw-item" title="Honest identities whose endorsement list leaks to the entire Sybil pool">leaky <strong>${formatCount(graph.leakyIds.length)}</strong></span>
     `;
+  }
+
+  function renderPovWarning() {
+    const anchors = activeAnchors();
+    const leakyAnchor = anchors.has(SYBIL_POOL_ID);
+    ui.povWarning.hidden = !leakyAnchor;
+    if (!leakyAnchor) {
+      ui.povWarning.textContent = "";
+      return;
+    }
+    ui.povWarning.textContent = `Leaky anchor: observer ${observerLabel(state.activeObserverId)} trusts the Sybil pool as an anchor. That POV starts inside attacker-controlled identities; the bucket verdict below still uses actual support and capture rather than treating every Sybil as fully eligible.`;
   }
 
   function applyViewBox() {
@@ -1217,7 +1381,7 @@
       const isPool = Boolean(node.pool);
       const nodeRadius = isPool ? poolRadius : radius;
       const group = document.createElementNS(SVG_NS, "g");
-      group.setAttribute("class", `node is-${node.role} is-flow-0${node.compromised ? " is-compromised" : ""}${isPool ? " is-pool" : ""}`);
+      group.setAttribute("class", `node is-${node.role} is-flow-0${node.leaky ? " is-leaky" : ""}${isPool ? " is-pool" : ""}`);
       group.setAttribute("transform", `translate(${node.x.toFixed(2)} ${node.y.toFixed(2)})`);
       group.setAttribute("tabindex", "0");
       group.setAttribute("role", "button");
@@ -1272,7 +1436,7 @@
       let compBadge = null;
       if (!isPool) {
         compBadge = document.createElementNS(SVG_NS, "g");
-        compBadge.setAttribute("class", "comp-badge");
+        compBadge.setAttribute("class", "leak-badge");
         compBadge.setAttribute(
           "transform",
           `translate(${(-badgeOffset).toFixed(2)} ${badgeOffset.toFixed(2)})`,
@@ -1367,12 +1531,13 @@
   function updateGraphState() {
     const graph = state.graph;
     if (!graph) return;
-    const maxMass = maxFlowMass();
+    const maxMass = state.maxFlowMass;
+    const anchors = activeAnchors();
 
     for (const node of graph.nodes) {
       const entry = state.nodeEls.get(node.id);
       if (!entry) continue;
-      const root = state.roots.has(node.id);
+      const anchor = anchors.has(node.id);
       const mass = state.flow.get(node.id) ?? 0;
       const hasFlow = mass > FLOW_EPSILON;
       const level = flowLevel(mass, maxMass);
@@ -1380,18 +1545,18 @@
       for (let step = 0; step <= 4; step += 1) {
         entry.el.classList.toggle(`is-flow-${step}`, level === step);
       }
-      entry.el.classList.toggle("is-root", root);
-      entry.el.classList.toggle("is-compromised", Boolean(node.compromised));
-      entry.el.setAttribute("aria-pressed", root ? "true" : "false");
+      entry.el.classList.toggle("is-root", anchor);
+      entry.el.classList.toggle("is-leaky", Boolean(node.leaky));
+      entry.el.setAttribute("aria-pressed", anchor ? "true" : "false");
       entry.el.setAttribute(
         "aria-label",
         node.pool
-          ? `Sybil pool of ${formatCount(node.count)} identities, ${root ? "root, " : ""}${hasFlow ? "receives flow" : "no flow"}, total mass ${formatPercentAdaptive(mass)}, per identity ${formatPercentAdaptive(perIdentity)}`
-          : `${node.label}, ${roleLabel(node)}, ${root ? "root, " : ""}${hasFlow ? "receives flow" : "no flow"}, trust mass ${formatPercentAdaptive(mass)}`,
+          ? `Sybil pool of ${formatCount(node.count)} identities, ${anchor ? "anchor, " : ""}${hasFlow ? "receives flow" : "no flow"}, total mass ${formatPercentAdaptive(mass)}, per identity ${formatPercentAdaptive(perIdentity)}`
+          : `${node.label}, ${roleLabel(node)}, ${anchor ? "anchor, " : ""}${hasFlow ? "receives flow" : "no flow"}, trust mass ${formatPercentAdaptive(mass)}`,
       );
       entry.title.textContent = node.pool
-        ? `${node.label} · ${formatCount(node.count)} identities · ${root ? "root · " : ""}${hasFlow ? "receives flow" : "no flow"} · total ${formatPercentAdaptive(mass)} · per identity ${formatPercentAdaptive(perIdentity)}`
-        : `${node.label} · ${roleLabel(node)} · ${root ? "root · " : ""}${hasFlow ? "receives flow" : "no flow"} · ${formatPercentAdaptive(mass)}`;
+        ? `${node.label} · ${formatCount(node.count)} identities · ${anchor ? "anchor · " : ""}${hasFlow ? "receives flow" : "no flow"} · total ${formatPercentAdaptive(mass)} · per identity ${formatPercentAdaptive(perIdentity)}`
+        : `${node.label} · ${roleLabel(node)} · ${anchor ? "anchor · " : ""}${hasFlow ? "receives flow" : "no flow"} · ${formatPercentAdaptive(mass)}`;
     }
   }
 
@@ -1406,14 +1571,7 @@
       if (now && !before) gained.push(node);
       if (!now && before) lost.push(node);
     }
-    return {
-      previous,
-      gained,
-      lost,
-      previousRoots: [...previous.roots]
-        .map((id) => state.graph.nodeById.get(id))
-        .filter(Boolean),
-    };
+    return { previous, gained, lost };
   }
 
   function chipHtml(node, prefix, className) {
@@ -1446,9 +1604,10 @@
       if (state.graph.trust.has(`${target}>${node.id}`)) mutual += 1;
     }
     return {
-      trusts: outgoing.length + (node.compromised && state.graph.poolNode ? 1 : 0),
+      trusts: outgoing.length,
       trustedBy: incoming.length,
       mutual,
+      leaks: Boolean(node.leaky && state.graph.poolNode),
     };
   }
 
@@ -1461,14 +1620,16 @@
 
     const focusId = state.hovered ?? state.focus;
     const node = graph.nodeById.get(focusId);
-    const root = state.roots.has(focusId);
+    const anchors = activeAnchors();
+    const anchor = anchors.has(focusId);
     const mass = state.flow.get(focusId) ?? 0;
     const hasFlow = mass > FLOW_EPSILON;
+    const observerName = observerLabel(state.activeObserverId);
     let focusHtml = "";
 
     if (node) {
-      const badge = root
-        ? `<span class="badge root">Root</span>`
+      const badge = anchor
+        ? `<span class="badge root">Anchor</span>`
         : hasFlow
           ? `<span class="badge reached">Receives flow</span>`
           : `<span class="badge">No flow</span>`;
@@ -1476,13 +1637,13 @@
       let explanation;
       if (node.pool) {
         const perIdentity = mass / node.count;
-        if (root) {
+        if (anchor) {
           explanation =
-            "The whole Sybil pool is pinned as a root, so every identity in it is fully eligible in the bucket test. That is a bucket verdict, not a property of the flow gradient.";
+            "This observer trusts a Sybil identity as an anchor, so the pool is a leaky anchor. That seeds flow into the pool, but it does not make every Sybil fully eligible; region support and actual capture still decide the bucket result.";
         } else if (hasFlow) {
-          explanation = `The pool receives ${formatPercentAdaptive(mass)} of total flow, and each of its ${formatCount(node.count)} identities receives ${formatPercentAdaptive(perIdentity)}. Flow is a neutral diagnostic: adding Sybils splits the pool mass across more identities, while total pool mass can stay the same or rise. Bucket admission is tested separately with per-bucket support.`;
+          explanation = `The pool receives ${formatPercentAdaptive(mass)} of total flow in observer ${observerName}'s POV, and each of its ${formatCount(node.count)} identities receives ${formatPercentAdaptive(perIdentity)}. Flow is a neutral diagnostic: adding Sybils splits the pool mass across more identities, while total pool mass can stay the same or rise. Bucket admission is tested separately with per-region support.`;
         } else {
-          explanation = `No trust flow reaches this pool. Each of the ${formatCount(node.count)} identities has zero flow mass.`;
+          explanation = `No trust flow reaches this pool in observer ${observerName}'s POV. Each of the ${formatCount(node.count)} identities has zero flow mass.`;
         }
         focusHtml = `
           <section class="inspector-section">
@@ -1497,46 +1658,49 @@
             </div>
             <div class="focus-mass">
               <strong>${formatPercentAdaptive(mass)}</strong>
-              <span>total pool mass</span>
+              <span>total pool mass · neutral diagnostic</span>
             </div>
             <p>${explanation}</p>
             <div class="assessment-list compact">
               <div class="assessment-row"><span>Per-Sybil mass</span><strong>${formatPercentAdaptive(perIdentity)}</strong></div>
-              <div class="assessment-row"><span>Attack endorsements in</span><strong>${neighbors.trustedBy} compromised voucher${neighbors.trustedBy === 1 ? "" : "s"}</strong></div>
-              <div class="assessment-row"><span>Internal endorsements</span><strong>mutual within pool</strong></div>
+              <div class="assessment-row"><span>Leaked endorsements in</span><strong>${neighbors.trustedBy} leaky endorser${neighbors.trustedBy === 1 ? "" : "s"}</strong></div>
+              <div class="assessment-row"><span>Internal endorsements</span><strong>complete clique (model)</strong></div>
             </div>
           </section>
         `;
       } else {
         const explanationParts = [];
-        if (root) {
+        if (anchor) {
           explanationParts.push(
-            state.roots.size === 1
-              ? "This is the only root, so every restart begins here. A root seeds flow and is always a fully eligible bucket candidate."
-              : `This is one of ${state.roots.size} equal roots, so each restart weight is ${formatPercent(1 / state.roots.size, 1)}. Roots seed flow and are always fully eligible bucket candidates.`,
+            anchors.size === 1
+              ? `This is the only anchor for observer ${observerName}, so every restart begins here. Anchors bypass the support cutoff but are ranked by actual support, never an artificial score of 1.`
+              : `This is one of ${anchors.size} equal anchors for observer ${observerName}, so each restart weight is ${formatPercent(1 / anchors.size, 1)}. Anchors bypass the support cutoff but are ranked by actual support.`,
           );
         } else if (hasFlow) {
           explanationParts.push(
-            `This node receives ${formatPercentAdaptive(mass)} of the restart mass. Fill strength is a neutral flow gradient, not an admission decision; bucket eligibility is tested separately with per-bucket support.`,
+            `This node receives ${formatPercentAdaptive(mass)} of the restart mass in observer ${observerName}'s POV. Fill strength is a neutral flow gradient, not an admission decision; bucket eligibility is tested separately with per-region support.`,
           );
         } else {
           explanationParts.push(
-            "No trust flow reaches this node under the current root set. It can still be checked in a target bucket using per-bucket support.",
+            `No trust flow reaches this node in observer ${observerName}'s POV. It can still be checked in a target region using per-region support.`,
           );
         }
-        if (node.compromised) {
+        if (node.leaky) {
           explanationParts.push(
-            "This voucher is compromised: it endorses the entire Sybil pool as well as its normal honest contacts.",
+            "This identity remains honest and can still be an observer or candidate, but its endorsement list leaks to every identity in the Sybil pool.",
           );
         }
+        const clickHint = state.editAnchors
+          ? "click to toggle as anchor"
+          : "click to view as observer · shift-click to toggle anchor";
         focusHtml = `
           <section class="inspector-section">
             <span class="kicker">${state.hovered ? "Hovered node" : "Current focus"}</span>
             <div class="focus-head">
-              <div class="focus-node ${hasFlow ? "" : "no-flow"}${node.compromised ? " compromised" : ""}">${node.label}</div>
+              <div class="focus-node ${hasFlow ? "" : "no-flow"}${node.leaky ? " leaky" : ""}">${node.label}</div>
               <div class="focus-title">
                 <h2>${roleLabel(node)}</h2>
-                <p>${clusterLabel(node)} · click to ${state.multiRoot ? "toggle as root" : "make root"}</p>
+                <p>${clusterLabel(node)} · ${clickHint}</p>
               </div>
               ${badge}
             </div>
@@ -1546,30 +1710,32 @@
             </div>
             <p>${explanationParts.join(" ")}</p>
             <div class="assessment-list compact">
-              <div class="assessment-row"><span>Trusts</span><strong>${neighbors.trusts}</strong></div>
+              <div class="assessment-row"><span>Honest trusts</span><strong>${neighbors.trusts}</strong></div>
               <div class="assessment-row"><span>Trusted by</span><strong>${neighbors.trustedBy}</strong></div>
               <div class="assessment-row"><span>Mutual links</span><strong>${neighbors.mutual}</strong></div>
+              ${neighbors.leaks ? `<div class="assessment-row warn"><span>Leaked pool endorsement</span><strong>all ${formatCount(graph.sybilCount)} Sybils</strong></div>` : ""}
             </div>
           </section>
         `;
       }
     }
 
-    const roots = nodeSeeds();
-    const rootChips =
-      roots.length > 0
-        ? roots.map((item) => `<span class="root-chip">${item.label}</span>`).join("")
-        : `<span class="empty-note">No roots selected.</span>`;
+    const anchorChips =
+      anchors.size > 0
+        ? [...anchors]
+            .map((id) => `<span class="root-chip">${nodeLabelFor(id)}</span>`)
+            .join("")
+        : `<span class="empty-note">No anchors selected.</span>`;
     const stats = flowStats();
     const coverage = graph.inboundCoverage;
+    const leakyAnchor = anchors.has(SYBIL_POOL_ID);
     const diff = diffForCurrent();
     let diffHtml;
 
     if (!diff) {
-      diffHtml = `<p class="empty-note">Choose a different root to compare which nodes receive flow under each root set.</p>`;
+      diffHtml = `<p class="empty-note">Switch observer or edit anchors to compare which nodes receive flow across two POVs.</p>`;
     } else {
-      const previousLabels = diff.previousRoots.map((item) => item.label);
-      const previousText = previousLabels.length > 0 ? previousLabels.join(", ") : "no root";
+      const previousText = diff.previous.label;
       const gainedChips = diffChips(diff.gained, "+", "gained");
       const lostChips = diffChips(diff.lost, "−", "lost");
       if (diff.gained.length === 0 && diff.lost.length === 0) {
@@ -1582,344 +1748,585 @@
       }
     }
 
-    const coverageText =
+    const structuralText =
       coverage.total > 0
         ? `${formatCount(coverage.covered)} / ${formatCount(coverage.total)} (${formatPercent(coverage.rate, 0)})`
+        : "—";
+    const cleanText =
+      coverage.total > 0
+        ? `${formatCount(coverage.cleanCovered)} / ${formatCount(coverage.total)} (${formatPercent(coverage.cleanRate, 0)})`
+        : "—";
+    const reachableText =
+      coverage.total > 0
+        ? `${formatCount(stats.reachableInbound)} / ${formatCount(coverage.total)} (${formatPercent(stats.reachableInbound / coverage.total, 0)})`
         : "—";
 
     ui.inspector.innerHTML = `
       ${focusHtml}
       <section class="inspector-section">
-        <span class="kicker">Root assessment</span>
-        <div class="root-chips">${rootChips}</div>
+        <span class="kicker">Observer POV</span>
+        <div class="root-chips"><span class="root-chip active">${observerName}</span>${anchorChips}</div>
         <div class="assessment-list">
           <div class="assessment-row"><span>Honest with flow</span><strong>${formatCount(stats.honestFlow)} / ${formatCount(graph.honestCount)}</strong></div>
-          <div class="assessment-row"><span>Inbound coverage</span><strong>${coverageText}</strong></div>
+          <div class="assessment-row" title="Newcomers with at least one incoming honest endorsement in the graph"><span>Structural inbound</span><strong>${structuralText}</strong></div>
+          <div class="assessment-row" title="Structural inbound coverage from non-leaky endorsers only"><span>Clean structural inbound</span><strong>${cleanText}</strong></div>
+          <div class="assessment-row" title="Newcomers with an incoming endorsement from a voucher carrying flow in this POV"><span>Reachable inbound</span><strong>${reachableText}</strong></div>
           <div class="assessment-row"><span>Sybil pool mass</span><strong>${graph.poolNode ? formatPercentAdaptive(stats.poolMass) : "—"}</strong></div>
           <div class="assessment-row"><span>Per-Sybil mass</span><strong>${graph.poolNode ? formatPercentAdaptive(stats.perSybilMass) : "—"}</strong></div>
+          ${leakyAnchor ? `<div class="assessment-row warn"><span>Anchor sanity</span><strong>leaky (Sybil anchor)</strong></div>` : ""}
         </div>
-        <p>${graph.compromisedIds.length} compromised voucher${graph.compromisedIds.length === 1 ? "" : "s"}${graph.poolNode ? ` endorse all ${formatCount(graph.sybilCount)} identities in the pool` : ""}. Shift-click any node to add it to the root set without leaving this assessment.</p>
+        <p>${graph.leakyIds.length} leaky endorser${graph.leakyIds.length === 1 ? "" : "s"}${graph.poolNode ? ` each leak an endorsement to all ${formatCount(graph.sybilCount)} Sybil identities` : ""}. Shift-click a node — including the Sybil pool — to toggle it as an anchor for this observer.</p>
       </section>
       <section class="inspector-section">
-        <span class="kicker">Change from previous root set</span>
+        <span class="kicker">Change from previous POV</span>
         ${diffHtml}
       </section>
     `;
   }
 
-  function expectedSybilBuckets(total) {
+  function binomialHalf(n, rng) {
+    if (n <= 0) return 0;
+    if (n <= 60) {
+      let count = 0;
+      for (let index = 0; index < n; index += 1) {
+        if (rng() < 0.5) count += 1;
+      }
+      return count;
+    }
+    const u1 = Math.max(1e-12, rng());
+    const u2 = rng();
+    const z = Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
+    return clamp(Math.round(n * 0.5 + z * Math.sqrt(n * 0.25)), 0, n);
+  }
+
+  function sampleSybilBucketCounts(total, targetId) {
     const counts = new Array(BUCKET_COUNT).fill(0);
     if (total <= 0) return counts;
-    const parts = [];
-    let floors = 0;
-    const maxBucket = Math.min(BUCKET_COUNT - 1, 64);
-    for (let bucket = 0; bucket <= maxBucket; bucket += 1) {
-      const exact = total * 2 ** -(bucket + 1);
-      const whole = Math.floor(exact);
-      counts[bucket] = whole;
-      floors += whole;
-      if (exact - whole > 0) parts.push({ bucket, fraction: exact - whole });
+    const rng = makeRng(
+      hashSeed(
+        `trust-sybil-buckets-v4:${state.graph.settings.seed}:${targetId}:${total}`,
+      ),
+    );
+    let remaining = total;
+    for (let bucket = 0; bucket < BUCKET_COUNT - 1 && remaining > 0; bucket += 1) {
+      // Conditional on not being in a shallower bucket, a uniform identity is
+      // in this bucket or deeper with probability 1/2.
+      const here = binomialHalf(remaining, rng);
+      counts[bucket] = here;
+      remaining -= here;
     }
-    let remaining = total - floors;
-    parts.sort((a, b) => b.fraction - a.fraction || a.bucket - b.bucket);
-    for (let index = 0; remaining > 0 && index < parts.length; index += 1) {
-      counts[parts[index].bucket] += 1;
-      remaining -= 1;
-    }
+    if (remaining > 0) counts[BUCKET_COUNT - 1] += remaining;
     return counts;
   }
 
-  function randomBucketFor(rng) {
-    const value = Math.max(1e-16, Math.min(1, rng() || 1e-16));
-    return clamp(Math.floor(-Math.log2(value)), 0, BUCKET_COUNT - 1);
-  }
-
-  function sampleObservers(honestNodes) {
-    const limit = OBSERVER_SAMPLE_LIMIT;
-    if (honestNodes.length <= limit) return honestNodes;
-    const indices = new Set();
-    for (let index = 0; index < limit; index += 1) {
-      indices.add(Math.round((index * (honestNodes.length - 1)) / (limit - 1)));
-    }
-    return [...indices].map((index) => honestNodes[index]);
-  }
-
-  function computeBucketFill() {
+  function getTargetModel(targetId) {
+    const cached = state.targetCache.get(targetId);
+    if (cached) return cached;
     const graph = state.graph;
-    const settings = graph.settings;
-    const K = settings.k;
-    const supportCutoff = state.supportCutoff;
-    const observers = sampleObservers(graph.honestNodes);
-    const sybilBuckets = expectedSybilBuckets(graph.sybilCount);
-    const poolRoot = graph.poolNode ? state.roots.has(graph.poolNode.id) : false;
-    const compromisedIds = graph.compromisedIds;
-    const roots = state.roots;
-    const flow = state.flow;
+    const buckets = Array.from({ length: BUCKET_COUNT }, () => ({
+      honest: [],
+      sybilCount: 0,
+    }));
+    const sybilCounts = sampleSybilBucketCounts(graph.sybilCount, targetId);
+    for (let bucket = 0; bucket < BUCKET_COUNT; bucket += 1) {
+      buckets[bucket].sybilCount = sybilCounts[bucket];
+    }
+    for (const candidate of graph.honestNodes) {
+      if (candidate.id === targetId) continue;
+      const hash = hashSeed(
+        `trust-bucket-v4:${graph.settings.seed}:${targetId}:${candidate.id}`,
+      );
+      const uniform = (hash + 0.5) / 4294967296;
+      const bucket = clamp(
+        Math.floor(-Math.log2(Math.max(1e-12, uniform))),
+        0,
+        BUCKET_COUNT - 1,
+      );
+      buckets[bucket].honest.push(candidate);
+    }
+    const model = { targetId, buckets };
+    state.targetCache.set(targetId, model);
+    return model;
+  }
 
-    const aggregate = Array.from({ length: CHART_BUCKET_LIMIT }, () => ({
+  function computeBucketView(observerId, targetId) {
+    const graph = state.graph;
+    const observerView = computeObserverView(observerId);
+    const anchors = observerView.anchors;
+    const flow = observerView.flow;
+    const model = getTargetModel(targetId);
+    const K = graph.settings.k;
+    const supportCutoff = state.supportCutoff;
+    const leakyIds = graph.leakyIds;
+    const sybilCount = graph.sybilCount;
+    const chartRows = Array.from({ length: CHART_BUCKET_LIMIT }, () => ({
       honest: 0,
       sybil: 0,
-      empty: 0,
+      empty: K,
       captured: false,
     }));
-
+    const selectedHonest = new Set();
     let captured = 0;
     let blocked = 0;
-    let observedBuckets = 0;
     let filledSlots = 0;
     let sybilSlots = 0;
     let worstSlots = 0;
+    let lastVisible = -1;
 
-    for (const observer of observers) {
-      const rng = makeRng(hashSeed(`bucket:${settings.seed}:${observer.id}`));
-      const buckets = new Map();
-      function bucketAt(index) {
-        if (!buckets.has(index)) {
-          buckets.set(index, { honest: [], sybilCount: sybilBuckets[index] ?? 0 });
-        }
-        return buckets.get(index);
+    for (let bucketIndex = 0; bucketIndex < BUCKET_COUNT; bucketIndex += 1) {
+      const bucket = model.buckets[bucketIndex];
+      const hasSybils = bucket.sybilCount > 0;
+      if (bucket.honest.length === 0 && !hasSybils) continue;
+      if (bucketIndex < CHART_BUCKET_LIMIT) {
+        lastVisible = Math.max(lastVisible, bucketIndex);
       }
 
-      for (let index = 0; index < BUCKET_COUNT; index += 1) {
-        if (sybilBuckets[index] > 0) bucketAt(index);
+      const denominators = new Map();
+      for (const candidate of bucket.honest) {
+        for (const voucher of graph.incomingHonest.get(candidate.id) ?? []) {
+          denominators.set(voucher, (denominators.get(voucher) ?? 0) + 1);
+        }
       }
-      for (const candidate of graph.honestNodes) {
-        if (candidate.id === observer.id) continue;
-        const bucket = randomBucketFor(rng);
-        bucketAt(bucket).honest.push(candidate);
+      if (hasSybils) {
+        for (const voucher of leakyIds) {
+          denominators.set(voucher, (denominators.get(voucher) ?? 0) + bucket.sybilCount);
+        }
       }
 
-      for (const [bucketIndex, bucket] of buckets) {
-        const denominators = new Map();
-        for (const candidate of bucket.honest) {
-          for (const voucher of graph.incomingHonest.get(candidate.id) ?? []) {
-            denominators.set(voucher, (denominators.get(voucher) ?? 0) + 1);
-          }
+      const eligibleHonest = [];
+      for (const candidate of bucket.honest) {
+        let support = 0;
+        for (const voucher of graph.incomingHonest.get(candidate.id) ?? []) {
+          const denominator = denominators.get(voucher) ?? 0;
+          if (denominator > 0) support += (flow.get(voucher) ?? 0) / denominator;
         }
-        if (bucket.sybilCount > 0) {
-          for (const voucher of compromisedIds) {
-            denominators.set(voucher, (denominators.get(voucher) ?? 0) + bucket.sybilCount);
-          }
+        const isAnchor = anchors.has(candidate.id);
+        if (isAnchor || support >= supportCutoff - 1e-12) {
+          eligibleHonest.push({ node: candidate, support });
         }
+      }
+      eligibleHonest.sort(
+        (a, b) => b.support - a.support || a.node.index - b.node.index,
+      );
 
-        const eligibleHonest = [];
-        for (const candidate of bucket.honest) {
-          let support = 0;
-          for (const voucher of graph.incomingHonest.get(candidate.id) ?? []) {
-            const denominator = denominators.get(voucher) ?? 0;
-            if (denominator > 0) support += (flow.get(voucher) ?? 0) / denominator;
-          }
-          if (roots.has(candidate.id)) support = Math.max(support, 1);
-          if (support >= supportCutoff - 1e-12) {
-            eligibleHonest.push({ node: candidate, support });
-          }
+      let sybilSupport = 0;
+      if (hasSybils) {
+        for (const voucher of leakyIds) {
+          const denominator = denominators.get(voucher) ?? 0;
+          if (denominator > 0) sybilSupport += (flow.get(voucher) ?? 0) / denominator;
         }
-        eligibleHonest.sort(
-          (a, b) => b.support - a.support || a.node.index - b.node.index,
-        );
-
-        let sybilSupport = 0;
-        if (bucket.sybilCount > 0) {
-          if (poolRoot) {
-            sybilSupport = 1;
+        if (graph.poolNode && sybilCount > 1) {
+          const poolMass = flow.get(graph.poolNode.id) ?? 0;
+          // Complete-clique internal endorsements, with self-endorsement
+          // excluded. With one Sybil in the bucket all other Sybils endorse it;
+          // with b >= 2 the exact per-target support is M / b.
+          if (bucket.sybilCount === 1) {
+            sybilSupport += (poolMass * (sybilCount - 1)) / sybilCount;
           } else {
-            for (const voucher of compromisedIds) {
-              const denominator = denominators.get(voucher) ?? 0;
-              if (denominator > 0) sybilSupport += (flow.get(voucher) ?? 0) / denominator;
-            }
-            // Internal Sybil endorsements contribute using the pool's
-            // per-identity flow, without consulting any global flow cutoff.
-            // Adding Sybils splits this support across more identities too.
-            if (graph.poolNode && graph.sybilCount > 1) {
-              const poolMass = flow.get(graph.poolNode.id) ?? 0;
-              sybilSupport +=
-                (poolMass * (graph.sybilCount - 1)) /
-                (graph.sybilCount * bucket.sybilCount);
-            }
+            sybilSupport += poolMass / bucket.sybilCount;
           }
         }
-        let sybilEligible =
-          bucket.sybilCount > 0 && (poolRoot || sybilSupport >= supportCutoff - 1e-12);
+      }
+      const sybilEligible = hasSybils && sybilSupport >= supportCutoff - 1e-12;
 
-        let honestCursor = 0;
-        let sybilCursor = 0;
-        let honestSlots = 0;
-        let bucketSybilSlots = 0;
-        while (honestSlots + bucketSybilSlots < K) {
-          const honestSupport =
-            honestCursor < eligibleHonest.length
-              ? eligibleHonest[honestCursor].support
-              : -Infinity;
-          const availableSybil =
-            sybilEligible && sybilCursor < bucket.sybilCount ? sybilSupport : -Infinity;
-          if (honestSupport === -Infinity && availableSybil === -Infinity) break;
-          if (honestSupport >= availableSybil) {
-            honestCursor += 1;
-            honestSlots += 1;
-          } else {
-            sybilCursor += 1;
-            bucketSybilSlots += 1;
-          }
+      let honestCursor = 0;
+      let sybilCursor = 0;
+      let honestSlots = 0;
+      let bucketSybilSlots = 0;
+      while (honestSlots + bucketSybilSlots < K) {
+        const honestSupport =
+          honestCursor < eligibleHonest.length
+            ? eligibleHonest[honestCursor].support
+            : -Infinity;
+        const availableSybil =
+          sybilEligible && sybilCursor < bucket.sybilCount ? sybilSupport : -Infinity;
+        if (honestSupport === -Infinity && availableSybil === -Infinity) break;
+        if (honestSupport >= availableSybil) {
+          selectedHonest.add(eligibleHonest[honestCursor].node.id);
+          honestCursor += 1;
+          honestSlots += 1;
+        } else {
+          sybilCursor += 1;
+          bucketSybilSlots += 1;
         }
+      }
 
-        const filled = honestSlots + bucketSybilSlots;
-        const empty = K - filled;
-        const withoutSybils = Math.min(K, eligibleHonest.length);
-        const blockedHere = Math.max(0, withoutSybils - honestSlots);
-        const capturedHere = bucketSybilSlots === K && filled === K;
+      const filled = honestSlots + bucketSybilSlots;
+      const empty = K - filled;
+      const withoutSybils = Math.min(K, eligibleHonest.length);
+      const blockedHere = Math.max(0, withoutSybils - honestSlots);
+      const capturedHere = bucketSybilSlots === K && filled === K;
 
-        observedBuckets += 1;
-        filledSlots += filled;
-        sybilSlots += bucketSybilSlots;
-        blocked += blockedHere;
-        if (capturedHere) captured += 1;
-        if (bucketSybilSlots > worstSlots) worstSlots = bucketSybilSlots;
+      filledSlots += filled;
+      sybilSlots += bucketSybilSlots;
+      blocked += blockedHere;
+      if (capturedHere) captured += 1;
+      if (bucketSybilSlots > worstSlots) worstSlots = bucketSybilSlots;
 
-        if (bucketIndex < CHART_BUCKET_LIMIT) {
-          const row = aggregate[bucketIndex];
-          row.honest += honestSlots;
-          row.sybil += bucketSybilSlots;
-          row.empty += empty;
-          row.captured ||= capturedHere;
-        }
+      if (bucketIndex < CHART_BUCKET_LIMIT) {
+        const row = chartRows[bucketIndex];
+        row.honest = honestSlots;
+        row.sybil = bucketSybilSlots;
+        row.empty = empty;
+        row.captured = capturedHere;
       }
     }
 
     return {
-      observers: observers.length,
+      observerId,
+      targetId,
+      K,
+      supportCutoff,
       captured,
       blocked,
-      observedBuckets,
+      checkedBuckets: BUCKET_COUNT,
       filledSlots,
       sybilSlots,
       worstSlots,
-      poolRoot,
-      K,
-      supportCutoff,
-      aggregate,
-      sybilCount: graph.sybilCount,
-      compromisedCount: compromisedIds.length,
-      maxBucket: CHART_BUCKET_LIMIT,
+      sybilCount,
+      leakyCount: leakyIds.length,
+      leakyAnchor: anchors.has(SYBIL_POOL_ID),
+      chartRows,
+      lastVisible,
+      selectedHonest,
     };
+  }
+
+  function bucketVerdict(view) {
+    const K = view.K;
+    const share = view.filledSlots > 0 ? view.sybilSlots / view.filledSlots : 0;
+    if (view.captured > 0) {
+      return {
+        className: "danger",
+        short: "Captured",
+        text: `Bucket filling succeeds: Sybils capture ${formatCount(view.captured)} of ${formatCount(view.checkedBuckets)} buckets in this view by taking all ${K} slots.`,
+      };
+    }
+    if (view.blocked > 0) {
+      return {
+        className: "warn",
+        short: "Pressure",
+        text: `Partial pressure: no bucket is fully captured, but Sybils displace ${formatCount(view.blocked)} eligible honest candidate${view.blocked === 1 ? "" : "s"} from capacity in this view.`,
+      };
+    }
+    if (view.sybilSlots > 0) {
+      return {
+        className: "ok",
+        short: "Contained",
+        text: `Contained: Sybils hold ${formatPercentAdaptive(share)} of filled slots, but capture no bucket and displace no honest candidate in this view.`,
+      };
+    }
+    if (view.sybilCount === 0) {
+      return { className: "ok", short: "No Sybils", text: "No Sybil identities in this scenario." };
+    }
+    if (view.leakyCount === 0 && !view.leakyAnchor) {
+      return {
+        className: "ok",
+        short: "Contained",
+        text: "Contained: no leaky endorser endorses the Sybil pool, so no Sybil is eligible.",
+      };
+    }
+    return {
+      className: "ok",
+      short: "Contained",
+      text: `Contained: Sybils are diluted below the ${formatPercent(view.supportCutoff, 2)} support cutoff in every sampled bucket of this view.`,
+    };
+  }
+
+  function convergenceObserverIds() {
+    const graph = state.graph;
+    const honest = graph.honestNodes;
+    const ids = [];
+    function add(id) {
+      if (id && !ids.includes(id) && ids.length < OBSERVER_SAMPLE_LIMIT) ids.push(id);
+    }
+    add(state.activeObserverId);
+    for (const founder of graph.founders) add(founder.id);
+    for (const leakyId of graph.leakyIds) add(leakyId);
+    if (honest.length <= OBSERVER_SAMPLE_LIMIT) {
+      for (const node of honest) add(node.id);
+    } else {
+      const remainingSlots = Math.max(0, OBSERVER_SAMPLE_LIMIT - ids.length);
+      for (let index = 0; index < remainingSlots; index += 1) {
+        const position =
+          remainingSlots <= 1
+            ? Math.floor(honest.length / 2)
+            : Math.round((index * (honest.length - 1)) / (remainingSlots - 1));
+        add(honest[position].id);
+      }
+    }
+    return ids;
+  }
+
+  function computeConvergence() {
+    if (state.targetMode !== "shared") return null;
+    const targetId = state.sharedTargetId;
+    const ids = convergenceObserverIds();
+    const entries = ids.map((observerId) => {
+      const view = computeBucketView(observerId, targetId);
+      const anchors = anchorsForObserver(observerId);
+      const verdict = bucketVerdict(view);
+      return {
+        observerId,
+        label: observerLabel(observerId),
+        anchorsLabel: anchorsSummary(anchors),
+        anchorCount: anchors.size,
+        leakyAnchor: anchors.has(SYBIL_POOL_ID),
+        view,
+        verdict,
+      };
+    });
+
+    let overlapSum = 0;
+    let overlapPairs = 0;
+    let minOverlap = 1;
+    for (let a = 0; a < entries.length; a += 1) {
+      for (let b = a + 1; b < entries.length; b += 1) {
+        const first = entries[a].view.selectedHonest;
+        const second = entries[b].view.selectedHonest;
+        let intersection = 0;
+        for (const id of first) {
+          if (second.has(id)) intersection += 1;
+        }
+        const union = first.size + second.size - intersection;
+        const jaccard = union === 0 ? 1 : intersection / union;
+        overlapSum += jaccard;
+        overlapPairs += 1;
+        if (jaccard < minOverlap) minOverlap = jaccard;
+      }
+    }
+
+    const classCounts = { ok: 0, warn: 0, danger: 0 };
+    for (const entry of entries) classCounts[entry.verdict.className] += 1;
+    let modalClass = "ok";
+    for (const key of ["ok", "warn", "danger"]) {
+      if (classCounts[key] > classCounts[modalClass]) modalClass = key;
+    }
+    const modalCount = classCounts[modalClass];
+    return {
+      targetId,
+      targetLabel: nodeLabelFor(targetId),
+      entries,
+      total: entries.length,
+      avgOverlap: overlapPairs > 0 ? overlapSum / overlapPairs : 1,
+      minOverlap: overlapPairs > 0 ? minOverlap : 1,
+      modalClass,
+      modalCount,
+      verdictAgreement: entries.length > 0 ? modalCount / entries.length : 0,
+      leakyPovs: entries.filter((entry) => entry.leakyAnchor).length,
+    };
+  }
+
+  function renderBucketChart(view) {
+    if (view.lastVisible < 0) {
+      ui.bucketChart.innerHTML = `<p class="bucket-empty">No candidates appeared in the first ${CHART_BUCKET_LIMIT} distance buckets for this target.</p>`;
+      return;
+    }
+    const rows = [];
+    const denominator = view.K;
+    for (let index = 0; index <= view.lastVisible; index += 1) {
+      const row = view.chartRows[index];
+      const honestPercent = (row.honest / denominator) * 100;
+      const sybilPercent = (row.sybil / denominator) * 100;
+      rows.push(`
+        <div class="bucket-row${row.captured ? " is-captured" : ""}" title="Bucket ${index}: ${row.honest} honest, ${row.sybil} Sybil, ${row.empty} empty of ${view.K} slots">
+          <span class="bucket-index">b${index}</span>
+          <div class="bucket-bar">
+            <i class="bucket-seg honest" style="width:${honestPercent.toFixed(2)}%"></i>
+            <i class="bucket-seg sybil" style="width:${sybilPercent.toFixed(2)}%"></i>
+          </div>
+          <span class="bucket-row-note">H ${row.honest} · S ${row.sybil}</span>
+        </div>
+      `);
+    }
+    ui.bucketChart.innerHTML = rows.join("");
+  }
+
+  function renderConvergencePanel(convergence) {
+    if (state.targetMode !== "shared") {
+      ui.convergenceStats.innerHTML =
+        '<span class="sw-item">local table mode</span>';
+      ui.convergenceBody.innerHTML =
+        '<p class="empty-note">Switch <strong>Target</strong> to <strong>Shared target</strong> to compare observers on the same target ID and bucket layout.</p>';
+      return;
+    }
+    if (!convergence) {
+      ui.convergenceStats.innerHTML = "";
+      ui.convergenceBody.innerHTML = "";
+      return;
+    }
+    const activeId = state.activeObserverId;
+    ui.convergenceStats.innerHTML = `
+      <span class="sw-item" title="Observers included in the comparison">observers <strong>${formatCount(convergence.total)}</strong></span>
+      <span class="sw-item" title="Average pairwise Jaccard overlap of selected honest candidate sets across observers">avg overlap <strong>${formatPercent(convergence.avgOverlap, 0)}</strong></span>
+      <span class="sw-item" title="Lowest pairwise Jaccard overlap between any two compared observers">min overlap <strong>${formatPercent(convergence.minOverlap, 0)}</strong></span>
+      <span class="sw-item" title="Number of observers whose bucket verdict matches the most common verdict">verdict agreement <strong>${formatCount(convergence.modalCount)} / ${formatCount(convergence.total)}</strong></span>
+      <span class="sw-item" title="Observers whose anchors include a Sybil identity">leaky POVs <strong>${formatCount(convergence.leakyPovs)}</strong></span>
+    `;
+    const rows = convergence.entries.map((entry) => {
+      const view = entry.view;
+      return `
+        <div class="conv-row${entry.observerId === activeId ? " is-active" : ""}${entry.leakyAnchor ? " is-leaky" : ""}">
+          <div class="conv-observer">
+            <strong>${entry.label}</strong>
+            <small>anchors ${entry.anchorsLabel}${entry.leakyAnchor ? " · leaky anchor" : ""}</small>
+          </div>
+          <span class="conv-verdict ${entry.verdict.className}">${entry.verdict.short}</span>
+          <div class="conv-metrics">
+            selected ${formatCount(view.selectedHonest.size)} honest · captured ${formatCount(view.captured)} · displaced ${formatCount(view.blocked)} · worst ${view.worstSlots}/${view.K}
+          </div>
+        </div>
+      `;
+    });
+    ui.convergenceBody.innerHTML = `
+      <p class="convergence-target">Shared target <strong>${convergence.targetLabel}</strong> · same target-relative buckets and Sybil IDs for every observer; only anchors and flow differ.</p>
+      <div class="conv-list">${rows.join("")}</div>
+    `;
   }
 
   function renderBucketPanel() {
     const graph = state.graph;
     if (!graph) return;
-    const bucket = computeBucketFill();
+    const targetId =
+      state.targetMode === "shared" ? state.sharedTargetId : state.activeObserverId;
+    const bucket = computeBucketView(state.activeObserverId, targetId);
     state.bucket = bucket;
+    const convergence =
+      state.targetMode === "shared" ? computeConvergence() : null;
+    state.convergence = convergence;
     const K = bucket.K;
+    const activeName = observerLabel(state.activeObserverId);
+    const targetName = nodeLabelFor(targetId);
+    const anchorText = anchorsSummary(activeAnchors());
 
-    ui.bucketObservers.textContent = String(bucket.observers);
-    ui.bucketCaptured.textContent = `${formatCount(bucket.captured)} / ${formatCount(bucket.observedBuckets)}`;
+    ui.bucketContext.innerHTML = `Observer <strong>${activeName}</strong> (anchors ${anchorText}) → ${
+      state.targetMode === "shared"
+        ? `shared target <strong>${targetName}</strong>`
+        : `own ID <strong>${targetName}</strong> as target`
+    }.`;
+    ui.bucketObservers.textContent = convergence ? String(convergence.total) : "1";
+    ui.bucketCaptured.textContent = `${formatCount(bucket.captured)} / ${formatCount(bucket.checkedBuckets)}`;
     ui.bucketBlocked.textContent = formatCount(bucket.blocked);
     const share = bucket.filledSlots > 0 ? bucket.sybilSlots / bucket.filledSlots : 0;
     ui.bucketShare.textContent = formatPercentAdaptive(share);
     ui.bucketWorst.textContent = `${bucket.worstSlots} / ${K}`;
 
-    let verdict;
-    let verdictClass;
-    if (bucket.poolRoot) {
-      verdict = "Sybil pool is a root, so every Sybil identity is fully eligible and bucket capture is immediate.";
-      verdictClass = "danger";
-    } else if (bucket.captured > 0) {
-      verdict = `Bucket filling succeeds: Sybils capture ${formatCount(bucket.captured)} of ${formatCount(bucket.observedBuckets)} observer-buckets by taking all ${K} slots.`;
-      verdictClass = "danger";
-    } else if (bucket.blocked > 0) {
-      verdict = `Partial pressure: no bucket is fully captured, but Sybils displace ${formatCount(bucket.blocked)} eligible honest candidate${bucket.blocked === 1 ? "" : "s"} from capacity.`;
-      verdictClass = "warn";
-    } else if (bucket.sybilSlots > 0) {
-      verdict = `Contained: Sybils hold ${formatPercentAdaptive(share)} of filled slots, but capture no bucket and block no honest candidate.`;
-      verdictClass = "ok";
-    } else if (bucket.sybilCount === 0) {
-      verdict = "No Sybil identities in this scenario.";
-      verdictClass = "ok";
-    } else if (bucket.compromisedCount === 0) {
-      verdict = "Contained: no compromised voucher endorses the Sybil pool, so no Sybil is eligible.";
-      verdictClass = "ok";
-    } else {
-      verdict = `Contained: Sybils are diluted below the ${formatPercent(bucket.supportCutoff, 2)} support cutoff in every sampled bucket.`;
-      verdictClass = "ok";
-    }
-    ui.bucketVerdict.className = `bucket-verdict ${verdictClass}`;
-    ui.bucketVerdict.textContent = verdict;
+    const verdict = bucketVerdict(bucket);
+    ui.bucketVerdict.className = `bucket-verdict ${verdict.className}`;
+    ui.bucketVerdict.textContent = verdict.text;
 
-    const observerCount = Math.max(1, bucket.observers);
-    const denominator = observerCount * K;
-    let lastNonEmpty = -1;
-    for (let index = 0; index < CHART_BUCKET_LIMIT; index += 1) {
-      if (bucket.aggregate[index].honest + bucket.aggregate[index].sybil > 0) {
-        lastNonEmpty = index;
-      }
-    }
+    renderBucketChart(bucket);
+    ui.bucketSummary.textContent = `Observer ${activeName} → target ${targetName} · K = ${K} · support cutoff ${formatPercent(bucket.supportCutoff, 2)} · ${formatCount(bucket.sybilCount)} Sybils from ${bucket.leakyCount} leaky endorser${bucket.leakyCount === 1 ? "" : "s"} · ${formatCount(bucket.checkedBuckets)} buckets checked · ${formatCount(bucket.filledSlots)} filled slots, ${formatCount(bucket.sybilSlots)} held by Sybils.`;
+    renderConvergencePanel(convergence);
+  }
 
-    if (lastNonEmpty < 0) {
-      ui.bucketChart.innerHTML = `<p class="bucket-empty">No eligible candidates appeared in any sampled bucket.</p>`;
-    } else {
-      const rows = [];
-      for (let index = 0; index <= lastNonEmpty; index += 1) {
-        const row = bucket.aggregate[index];
-        const honestPercent = (row.honest / denominator) * 100;
-        const sybilPercent = (row.sybil / denominator) * 100;
-        const avgHonest = row.honest / observerCount;
-        const avgSybil = row.sybil / observerCount;
-        const avgEmpty = row.empty / observerCount;
-        rows.push(`
-          <div class="bucket-row${row.captured ? " is-captured" : ""}" title="Bucket ${index}: average ${avgHonest.toFixed(2)} honest, ${avgSybil.toFixed(2)} Sybil, ${avgEmpty.toFixed(2)} empty slots per observer">
-            <span class="bucket-index">b${index}</span>
-            <div class="bucket-bar">
-              <i class="bucket-seg honest" style="width:${honestPercent.toFixed(2)}%"></i>
-              <i class="bucket-seg sybil" style="width:${sybilPercent.toFixed(2)}%"></i>
-            </div>
-            <span class="bucket-row-note">H ${avgHonest.toFixed(2)} · S ${avgSybil.toFixed(2)}</span>
-          </div>
-        `);
-      }
-      ui.bucketChart.innerHTML = rows.join("");
-    }
+  function renderPovControls() {
+    if (!state.graph) return;
+    ui.observer.value = state.activeObserverId;
+    ui.targetMode.value = state.targetMode;
+    ui.target.value = state.sharedTargetId ?? "";
+    ui.sharedTargetControl.hidden = state.targetMode !== "shared";
+    const anchors = activeAnchors();
+    ui.povAnchors.innerHTML =
+      anchors.size > 0
+        ? [...anchors]
+            .map((id) => `<span class="root-chip">${nodeLabelFor(id)}</span>`)
+            .join("")
+        : `<span class="empty-note">No anchors selected.</span>`;
+  }
 
-    ui.bucketSummary.textContent = `K = ${K} · support cutoff ${formatPercent(bucket.supportCutoff, 2)} · ${formatCount(bucket.sybilCount)} Sybils from ${bucket.compromisedCount} compromised voucher${bucket.compromisedCount === 1 ? "" : "s"} · ${formatCount(bucket.observedBuckets)} observer-buckets checked · ${formatCount(bucket.filledSlots)} filled slots, ${formatCount(bucket.sybilSlots)} held by Sybils.`;
+  function populatePovSelects() {
+    const honest = state.graph.honestNodes;
+    const options = honest
+      .map(
+        (node) =>
+          `<option value="${node.id}">${observerOptionLabel(node)}</option>`,
+      )
+      .join("");
+    ui.observer.innerHTML = options;
+    ui.target.innerHTML = options;
   }
 
   function refreshPanels() {
+    renderPovControls();
     renderStats();
     renderStatus();
     renderSmallWorldStats();
+    renderPovWarning();
     updateGraphState();
     renderInspector();
     renderBucketPanel();
   }
 
   function snapshotCurrent() {
+    const entry =
+      state.activeFlowEntry ?? computeObserverView(state.activeObserverId);
     return {
-      roots: new Set(state.roots),
-      reached: new Set(state.reachedNodes),
+      label: `observer ${observerLabel(state.activeObserverId)} (anchors ${anchorsSummary(anchorsForObserver(state.activeObserverId))})`,
+      reached: new Set(entry.reached),
     };
   }
 
-  function activateNode(id, event) {
-    const multi = state.multiRoot || Boolean(event && event.shiftKey);
-    const next = new Set(state.roots);
-    if (multi) {
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-    } else {
-      next.clear();
-      next.add(id);
-    }
+  function rememberCurrentView() {
+    if (!state.graph || !state.activeObserverId) return;
+    state.previous = snapshotCurrent();
+  }
 
-    const unchanged =
-      next.size === state.roots.size && [...next].every((item) => state.roots.has(item));
+  function setActiveObserver(id) {
+    if (!state.graph || !state.graph.honestById.has(id)) return;
     state.focus = id;
-    if (unchanged) {
+    if (id === state.activeObserverId) {
       renderInspector();
       return;
     }
-
-    state.previous = state.roots.size > 0 ? snapshotCurrent() : null;
-    state.roots = next;
-    recomputeFlow();
+    rememberCurrentView();
+    state.activeObserverId = id;
+    syncActiveView();
     refreshPanels();
+  }
+
+  function toggleAnchor(nodeId) {
+    const graph = state.graph;
+    if (!graph || !graph.nodeById.has(nodeId) || !state.activeObserverId) return;
+    rememberCurrentView();
+    const next = new Set(activeAnchors());
+    if (next.has(nodeId)) next.delete(nodeId);
+    else next.add(nodeId);
+    state.anchors.set(state.activeObserverId, next);
+    state.flowCache.delete(state.activeObserverId);
+    syncActiveView();
+    refreshPanels();
+  }
+
+  function resetAnchors() {
+    if (!state.graph || !state.activeObserverId) return;
+    const current = activeAnchors();
+    if (current.size === 1 && current.has(state.activeObserverId)) return;
+    rememberCurrentView();
+    state.anchors.set(
+      state.activeObserverId,
+      new Set([state.activeObserverId]),
+    );
+    state.flowCache.delete(state.activeObserverId);
+    syncActiveView();
+    refreshPanels();
+  }
+
+  function activateNode(id, event) {
+    const graph = state.graph;
+    const node = graph.nodeById.get(id);
+    const edit = state.editAnchors || Boolean(event && event.shiftKey);
+    if (edit) {
+      state.focus = id;
+      toggleAnchor(id);
+      return;
+    }
+    if (node && !node.pool) {
+      setActiveObserver(id);
+      return;
+    }
+    state.focus = id;
+    renderInspector();
   }
 
   function applySupportCutoffFromControl() {
@@ -1928,11 +2335,12 @@
     ui.supportCutoffValue.textContent = `${percentage.toFixed(2)}%`;
   }
 
-  function defaultRootFor(settings, graph) {
-    if (settings.scenario === "bootstrap") {
-      return graph.honestNodes[graph.settings.founders] ?? graph.honestNodes[0];
-    }
-    return graph.honestNodes[0];
+  function defaultObserverFor(graph) {
+    return graph.honestNodes[graph.founders.length] ?? graph.honestNodes[0];
+  }
+
+  function defaultSharedTargetFor(graph) {
+    return graph.honestNodes[graph.honestNodes.length - 1] ?? graph.honestNodes[0];
   }
 
   function buildFromControls() {
@@ -1941,12 +2349,19 @@
     state.graph = generateGraph(settings);
     state.previous = null;
     state.hovered = null;
-    const rootNode = defaultRootFor(settings, state.graph);
-    state.roots = new Set(rootNode ? [rootNode.id] : []);
-    state.focus = rootNode ? rootNode.id : null;
-    state.multiRoot = ui.multi.checked;
+    state.anchors = new Map(
+      state.graph.honestNodes.map((node) => [node.id, new Set([node.id])]),
+    );
+    state.flowCache.clear();
+    state.targetCache.clear();
+    state.activeObserverId = defaultObserverFor(state.graph).id;
+    state.focus = state.activeObserverId;
+    state.sharedTargetId = defaultSharedTargetFor(state.graph).id;
+    state.targetMode = ui.targetMode.value || "shared";
+    state.editAnchors = ui.editAnchors.checked;
     applySupportCutoffFromControl();
-    recomputeFlow();
+    populatePovSelects();
+    syncActiveView();
     renderGraph();
     refreshPanels();
   }
@@ -1969,7 +2384,7 @@
     ui.honest,
     ui.founders,
     ui.sybilRatio,
-    ui.compromised,
+    ui.leaky,
     ui.growth,
     ui.adoption,
     ui.reciprocity,
@@ -1997,10 +2412,26 @@
     refreshPanels();
   });
 
-  ui.multi.addEventListener("change", () => {
-    state.multiRoot = ui.multi.checked;
+  ui.editAnchors.addEventListener("change", () => {
+    state.editAnchors = ui.editAnchors.checked;
     renderInspector();
   });
+
+  ui.observer.addEventListener("change", () => {
+    setActiveObserver(ui.observer.value);
+  });
+
+  ui.targetMode.addEventListener("change", () => {
+    state.targetMode = ui.targetMode.value;
+    refreshPanels();
+  });
+
+  ui.target.addEventListener("change", () => {
+    state.sharedTargetId = ui.target.value;
+    refreshPanels();
+  });
+
+  ui.resetAnchors.addEventListener("click", resetAnchors);
 
   ui.zoomIn.addEventListener("click", () => zoomAt(state.zoom * 1.35));
   ui.zoomOut.addEventListener("click", () => zoomAt(state.zoom / 1.35));
