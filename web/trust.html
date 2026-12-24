@@ -32,7 +32,7 @@
             <option value="flood">Horizontal Sybil flood</option>
           </select>
         </label>
-        <label title="Deterministic seed for the graph, IDs, and trust choices.">
+        <label title="Deterministic seed for the honest graph, IDs, and trust choices. Changing the Sybil multiplier or compromised voucher count keeps the same honest graph and voucher ranking.">
           <span>Seed</span>
           <input id="trust-seed" type="number" min="0" max="99999" step="1" value="7">
         </label>
@@ -51,13 +51,17 @@
             <small id="trust-sybil-count">0 identities</small>
           </span>
         </label>
-        <label title="Existing trusted nodes that turn and endorse the whole Sybil pool. They are chosen from the most-trusted non-founders.">
+        <label title="Existing established nodes that turn and endorse the whole Sybil pool. They are chosen from the most-trusted non-founders.">
           <span>Compromised</span>
           <input id="trust-compromised" type="number" min="0" max="10" step="1" value="0">
         </label>
-        <label title="Probability that an established member trusts a newer social contact. At 0%, newcomers only trust founders and receive no inbound trust from members.">
+        <label title="Probability that an established member trusts a newer local social contact. This is only the ring/small-world channel; use Adoption % for referrals outside local contacts.">
           <span>Growth %</span>
           <input id="trust-growth" type="number" min="0" max="100" step="1" value="0">
+        </label>
+        <label title="Probability that a newcomer receives one limited, one-way referral endorsement from a random older member (founder or established), independent of local social contacts. Each newcomer gets at most one adoption endorsement.">
+          <span>Adoption %</span>
+          <input id="trust-adoption" type="number" min="0" max="100" step="1" value="0">
         </label>
         <label title="Probability that a one-way social endorsement becomes mutual. Founders do not automatically trust a newcomer just because the newcomer trusts them.">
           <span>Reciprocity %</span>
@@ -71,11 +75,11 @@
           <span>K / bucket</span>
           <input id="trust-k" type="number" min="1" max="32" step="1" value="8">
         </label>
-        <label class="cutoff-control" title="Admission threshold as a percentage of total trust mass/support. A root is always trusted; a Sybil pool must meet this threshold per identity.">
-          <span>Trust cutoff</span>
+        <label class="cutoff-control" title="Admission threshold for per-bucket endorsement support. It decides which candidates are eligible in a target bucket; it does not classify graph nodes as trusted or untrusted. Flow mass is shown separately as a neutral gradient.">
+          <span>Support cutoff</span>
           <span class="range-wrap">
-            <input id="trust-cutoff" type="range" min="0.05" max="5" step="0.05" value="1.5">
-            <output id="trust-cutoff-value" for="trust-cutoff">1.50%</output>
+            <input id="trust-support-cutoff" type="range" min="0.05" max="5" step="0.05" value="1.5">
+            <output id="trust-support-cutoff-value" for="trust-support-cutoff">1.50%</output>
           </span>
         </label>
         <label class="toggle" title="When enabled, clicking nodes toggles them in the root set. Shift-click also adds or removes roots without changing this setting.">
@@ -88,26 +92,26 @@
 
     <div id="trust-status" class="status" role="status" aria-live="polite">Generating graph…</div>
 
-    <section class="stats" aria-label="Trust assessment summary">
+    <section class="stats" aria-label="Flow and growth summary">
       <article class="stat">
         <span class="stat-label">Roots</span>
         <strong id="stat-roots">–</strong>
       </article>
-      <article class="stat" title="Honest and Sybil identities at or above the flow cutoff, plus roots">
-        <span class="stat-label">Trusted identities</span>
-        <strong id="stat-trusted">–</strong>
+      <article class="stat" title="Honest identities receiving any trust flow. Flow is a neutral diagnostic, not a routing admission decision.">
+        <span class="stat-label">Honest with flow</span>
+        <strong id="stat-honest-flow">–</strong>
       </article>
-      <article class="stat">
-        <span class="stat-label">Honest trusted</span>
-        <strong id="stat-honest">–</strong>
+      <article class="stat" title="Newcomers with at least one incoming trust edge from an honest member, through either local growth or an adoption referral.">
+        <span class="stat-label">Inbound coverage</span>
+        <strong id="stat-inbound">–</strong>
       </article>
-      <article class="stat" title="Sybil identities at or above the flow cutoff. A pool counts all its identities if its per-identity mass reaches the cutoff.">
-        <span class="stat-label">Sybils trusted</span>
-        <strong id="stat-sybils">–</strong>
+      <article class="stat" title="Total trust mass sitting on the Sybil pool. This can stay the same or rise when more Sybils are added.">
+        <span class="stat-label">Sybil pool mass</span>
+        <strong id="stat-pool-mass">–</strong>
       </article>
-      <article class="stat" title="Total trust mass sitting on the Sybil pool, whether or not individual Sybils pass the cutoff">
-        <span class="stat-label">Sybil mass</span>
-        <strong id="stat-sybil-mass">–</strong>
+      <article class="stat" title="Pool mass divided by the number of Sybil identities. Adding Sybils lowers this even when total pool mass does not fall.">
+        <span class="stat-label">Per-Sybil mass</span>
+        <strong id="stat-per-sybil">–</strong>
       </article>
     </section>
 
@@ -116,14 +120,14 @@
         <div class="panel-heading">
           <div>
             <h2>Directed trust graph</h2>
-            <p class="hint">Click a node or the Sybil pool to make it the root. Shift-click, or enable <strong>Add roots</strong>, to toggle several roots. Arrows point from the endorser to the trusted identity.</p>
+            <p class="hint">Click a node or the Sybil pool to make it the root. Shift-click, or enable <strong>Add roots</strong>, to toggle several roots. Arrows point from the endorser to the endorsed identity.</p>
           </div>
           <div class="legend" aria-label="Legend">
             <span><i class="legend-node founder"></i>founder</span>
             <span><i class="legend-node honest"></i>honest</span>
             <span><i class="legend-node compromised"></i>compromised</span>
             <span><i class="legend-node sybil-pool"></i>Sybil pool</span>
-            <span><i class="legend-node untrusted"></i>below cutoff</span>
+            <span><i class="legend-node no-flow"></i>no flow</span>
             <span><i class="legend-ring root"></i>root</span>
             <span><i class="legend-line honest"></i>one-way trust →</span>
             <span><i class="legend-line mutual"></i>mutual trust ↔</span>
@@ -140,7 +144,7 @@
           <div id="trust-graph" class="trust-graph"></div>
         </div>
         <div class="graph-foot">
-          <span>Filled nodes are above the flow cutoff; faded dashed nodes are below it. The gold ring marks roots. Hold <kbd>Ctrl</kbd>/<kbd>⌘</kbd> and scroll over the graph to zoom, or drag when zoomed to pan.</span>
+          <span>Fill strength shows neutral trust-flow mass; faded dashed nodes receive no flow. Flow does not classify eligibility — the support cutoff is applied per target bucket below. The gold ring marks roots. Hold <kbd>Ctrl</kbd>/<kbd>⌘</kbd> and scroll over the graph to zoom, or drag when zoomed to pan.</span>
         </div>
       </section>
 
@@ -151,7 +155,7 @@
       <div class="panel-heading">
         <div>
           <h2>Horizontal bucket fill</h2>
-          <p class="hint">Uniform random IDs, no grinding. Sybils occupy slots only through endorsement support. Captured means Sybils take all <strong>K</strong> slots in a bucket.</p>
+          <p class="hint">Uniform random IDs, no grinding. This is the only red/amber/green verdict. Sybils occupy slots only through endorsement support; captured means Sybils take all <strong>K</strong> slots in a bucket.</p>
         </div>
         <div id="smallworld-stats" class="smallworld-stats" aria-label="Small-world substrate statistics"></div>
       </div>
@@ -160,7 +164,7 @@
           <span>Observers checked</span>
           <strong id="bucket-observers">–</strong>
         </article>
-        <article class="bucket-metric" title="Buckets where all K slots are Sybil in the top-K trusted candidates">
+        <article class="bucket-metric" title="Buckets where all K slots are Sybil in the top-K admitted candidates">
           <span>Captured buckets</span>
           <strong id="bucket-captured">–</strong>
         </article>
@@ -168,7 +172,7 @@
           <span>Honest blocked</span>
           <strong id="bucket-blocked">–</strong>
         </article>
-        <article class="bucket-metric" title="Symmetrical Sybil share of all filled trusted table slots across sampled buckets">
+        <article class="bucket-metric" title="Sybil share of all filled table slots across sampled buckets">
           <span>Sybil slot share</span>
           <strong id="bucket-share">–</strong>
         </article>
@@ -182,12 +186,12 @@
         <div id="bucket-chart" class="bucket-chart" aria-label="Bucket composition chart"></div>
         <div class="bucket-side">
           <div class="bucket-legend">
-            <span><i class="bucket-swatch honest"></i>honest trusted slots</span>
-            <span><i class="bucket-swatch sybil"></i>Sybil trusted slots</span>
+            <span><i class="bucket-swatch honest"></i>honest eligible slots</span>
+            <span><i class="bucket-swatch sybil"></i>Sybil eligible slots</span>
             <span><i class="bucket-swatch empty"></i>unfilled / ineligible</span>
           </div>
           <p id="bucket-summary" class="bucket-summary"></p>
-          <p class="bucket-note">IDs are treated as uniformly random relative to each sampled observer. A voucher's support is diluted across every identity it endorses in that bucket, including all Sybils in the pool. Internal Sybil endorsements add support only when the pool itself is trusted. The current roots are treated as fully trusted candidates; rooting at the Sybil pool therefore captures buckets immediately.</p>
+          <p class="bucket-note">IDs are treated as uniformly random relative to each sampled observer. A voucher's support is diluted across every identity it endorses in that bucket, including all Sybils in the pool. Internal Sybil endorsements contribute using the pool's per-identity flow, so adding Sybils splits that support too. The current roots are fully eligible candidates; rooting at the Sybil pool therefore captures buckets immediately. Flow mass is never used as an admission cutoff here — only per-bucket support is compared with the support cutoff.</p>
         </div>
       </div>
     </section>
@@ -196,17 +200,17 @@
       <article>
         <span class="note-kicker">Flow</span>
         <h3>Who trusts whom?</h3>
-        <p>An arrow <code>A → B</code> means A endorses B. Trust mass starts at the current roots and follows outgoing endorsements, restarting at the roots with probability 1 − λ (λ = 0.85). The Sybil pool circulates its own internal endorsements. A pool counts as trusted when its per-identity mass meets the cutoff.</p>
+        <p>An arrow <code>A → B</code> means A endorses B. Trust mass starts at the current roots and follows outgoing endorsements, restarting at the roots with probability 1 − λ (λ = 0.85). Fill strength is a neutral flow gradient, not a trust verdict. Pool total mass and per-Sybil mass are reported separately: adding Sybils lowers per-Sybil mass even when total pool mass does not fall. Admission is decided only in each target bucket using support, not global flow mass.</p>
       </article>
       <article>
         <span class="note-kicker">Small-world growth</span>
-        <h3>Founders, shortcuts, and one-way trust</h3>
-        <p>The honest substrate is a ring lattice of local contacts with a small fraction of long-range shortcuts. Founders trust each other mutually. Newcomers trust one or more founders immediately; established members extend trust to newer contacts only through the growth rule. Reciprocity can make a member's endorsement mutual, but never makes a founder auto-trust a newcomer.</p>
+        <h3>Founders, shortcuts, referrals, and one-way trust</h3>
+        <p>The honest substrate is a ring lattice of local contacts with a small fraction of long-range shortcuts. Founders trust each other mutually. Newcomers trust one or more founders immediately. Established members extend trust to newer local contacts through Growth %, and Adoption % adds one limited one-way referral endorsement from an older member to a newcomer, independent of local contacts. Reciprocity can make an endorsement mutual, but never makes a founder auto-trust a newcomer. Inbound coverage counts newcomers with at least one incoming honest trust edge.</p>
       </article>
       <article>
         <span class="note-kicker">Horizontal attack</span>
         <h3>Too many uniform Sybils</h3>
-        <p>Free Sybils get uniform IDs, so their bucket occupancy follows bucket size. More identities dilute each Sybil's support in a bucket. The attack question is not whether any Sybil is trusted, but whether Sybils can take all K slots in any bucket, or block honest candidates by filling slots.</p>
+        <p>Free Sybils get uniform IDs, so their bucket occupancy follows bucket size. More identities dilute each Sybil's support in a bucket. The attack question is not whether any Sybil receives flow, but whether Sybils can take all K slots in any bucket, or block honest candidates by filling slots. The support cutoff controls eligibility; only the bucket outcome is red, amber, or green.</p>
       </article>
     </section>
   </div>

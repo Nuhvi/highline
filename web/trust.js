@@ -13,19 +13,20 @@
     sybilCount: $("trust-sybil-count"),
     compromised: $("trust-compromised"),
     growth: $("trust-growth"),
+    adoption: $("trust-adoption"),
     reciprocity: $("trust-reciprocity"),
     shortcut: $("trust-shortcut"),
     k: $("trust-k"),
-    cutoff: $("trust-cutoff"),
-    cutoffValue: $("trust-cutoff-value"),
+    supportCutoff: $("trust-support-cutoff"),
+    supportCutoffValue: $("trust-support-cutoff-value"),
     multi: $("trust-multi"),
     regenerate: $("trust-regenerate"),
     status: $("trust-status"),
     statRoots: $("stat-roots"),
-    statTrusted: $("stat-trusted"),
-    statHonest: $("stat-honest"),
-    statSybils: $("stat-sybils"),
-    statSybilMass: $("stat-sybil-mass"),
+    statHonestFlow: $("stat-honest-flow"),
+    statInbound: $("stat-inbound"),
+    statPoolMass: $("stat-pool-mass"),
+    statPerSybil: $("stat-per-sybil"),
     graph: $("trust-graph"),
     inspector: $("trust-inspector"),
     zoomIn: $("zoom-in"),
@@ -52,6 +53,7 @@
   const CHART_BUCKET_LIMIT = 20;
   const OBSERVER_SAMPLE_LIMIT = 24;
   const MAX_ZOOM = 12;
+  const FLOW_EPSILON = 1e-12;
 
   const SCENARIOS = {
     bootstrap: {
@@ -60,10 +62,11 @@
       sybilRatio: 0,
       compromised: 0,
       growth: 0,
+      adoption: 0,
       reciprocity: 50,
       shortcut: 10,
       k: 8,
-      cutoff: 1.5,
+      supportCutoff: 1.5,
     },
     growing: {
       honest: 60,
@@ -71,10 +74,11 @@
       sybilRatio: 0,
       compromised: 0,
       growth: 35,
+      adoption: 25,
       reciprocity: 55,
       shortcut: 10,
       k: 8,
-      cutoff: 1.0,
+      supportCutoff: 1.0,
     },
     compromised: {
       honest: 60,
@@ -82,10 +86,11 @@
       sybilRatio: 5,
       compromised: 1,
       growth: 30,
+      adoption: 20,
       reciprocity: 55,
       shortcut: 10,
       k: 8,
-      cutoff: 1.0,
+      supportCutoff: 1.0,
     },
     flood: {
       honest: 60,
@@ -93,10 +98,11 @@
       sybilRatio: 100,
       compromised: 1,
       growth: 30,
+      adoption: 20,
       reciprocity: 55,
       shortcut: 10,
       k: 8,
-      cutoff: 1.0,
+      supportCutoff: 1.0,
     },
   };
 
@@ -106,9 +112,8 @@
     focus: null,
     hovered: null,
     flow: new Map(),
-    cutoff: 0.015,
-    trustedNodes: new Set(),
-    poolTrusted: false,
+    supportCutoff: 0.015,
+    reachedNodes: new Set(),
     previous: null,
     multiRoot: false,
     nodeEls: new Map(),
@@ -176,6 +181,15 @@
     return numberFormatter.format(Math.round(value));
   }
 
+  function formatCompactCount(value) {
+    if (value >= 1000) {
+      const thousands = value / 1000;
+      const rounded = Number.isInteger(thousands) ? String(thousands) : thousands.toFixed(1);
+      return `${rounded}k`;
+    }
+    return formatCount(value);
+  }
+
   function formatPercent(value, digits = 1) {
     return `${(value * 100).toFixed(digits)}%`;
   }
@@ -206,6 +220,7 @@
         ? clampInt(ui.compromised.value, 0, Math.min(10, honest - founders), 0)
         : 0;
     const growth = clampInt(ui.growth.value, 0, 100, 0);
+    const adoption = clampInt(ui.adoption.value, 0, 100, 0);
     const reciprocity = clampInt(ui.reciprocity.value, 0, 100, 50);
     const shortcut = clampInt(ui.shortcut.value, 0, 50, 10);
     const k = clampInt(ui.k.value, 1, 32, 8);
@@ -219,6 +234,7 @@
       sybilCount,
       compromised,
       growth,
+      adoption,
       reciprocity,
       shortcut,
       k,
@@ -232,10 +248,12 @@
     ui.sybilRatio.value = String(settings.sybilRatio);
     ui.compromised.value = String(settings.compromised);
     ui.growth.value = String(settings.growth);
+    ui.adoption.value = String(settings.adoption);
     ui.reciprocity.value = String(settings.reciprocity);
     ui.shortcut.value = String(settings.shortcut);
     ui.k.value = String(settings.k);
-    ui.sybilCount.textContent = `${formatCount(settings.sybilCount)} identities`;
+    ui.sybilCount.textContent = `${formatCompactCount(settings.sybilCount)} identities`;
+    ui.sybilCount.title = `${formatCount(settings.sybilCount)} Sybil identities in the pool`;
     ui.compromised.disabled = settings.sybilCount === 0;
     ui.compromised.max = String(Math.min(10, settings.honest - settings.founders));
   }
@@ -248,11 +266,12 @@
     ui.sybilRatio.value = String(preset.sybilRatio);
     ui.compromised.value = String(preset.compromised);
     ui.growth.value = String(preset.growth);
+    ui.adoption.value = String(preset.adoption);
     ui.reciprocity.value = String(preset.reciprocity);
     ui.shortcut.value = String(preset.shortcut);
     ui.k.value = String(preset.k);
-    ui.cutoff.value = String(preset.cutoff);
-    ui.cutoffValue.textContent = `${preset.cutoff.toFixed(2)}%`;
+    ui.supportCutoff.value = String(preset.supportCutoff);
+    ui.supportCutoffValue.textContent = `${preset.supportCutoff.toFixed(2)}%`;
     if (rebuild) buildFromControls();
   }
 
@@ -378,20 +397,27 @@
   }
 
   function addTrustEdge(set, from, to) {
-    if (from === to) return;
-    set.add(`${from}>${to}`);
+    if (from === to) return false;
+    const key = `${from}>${to}`;
+    if (set.has(key)) return false;
+    set.add(key);
+    return true;
   }
 
   function generateGraph(settings) {
+    // Sybil count and compromised voucher count are deliberately excluded:
+    // the same seed and honest settings must keep the same honest graph and
+    // voucher ranking while only the Sybil pool changes.
     const rng = makeRng(
       hashSeed(
-        `highline-trust-v2:${settings.seed}:${settings.honest}:${settings.founders}:${settings.sybilCount}:${settings.compromised}:${settings.growth}:${settings.reciprocity}:${settings.shortcut}`,
+        `highline-trust-v3:${settings.seed}:${settings.honest}:${settings.founders}:${settings.growth}:${settings.adoption}:${settings.reciprocity}:${settings.shortcut}`,
       ),
     );
     const honestCount = settings.honest;
     const founders = settings.founders;
     const sybilCount = settings.sybilCount;
     const growth = settings.growth / 100;
+    const adoption = settings.adoption / 100;
     const reciprocity = settings.reciprocity / 100;
     const shortcut = settings.shortcut / 100;
 
@@ -449,6 +475,27 @@
       if (newerTrustsOlder) addTrustEdge(trust, `h${newer}`, `h${older}`);
     }
 
+    // Adoption is a limited referral channel outside the local social ring.
+    // Each willing newcomer receives at most one one-way endorsement from an
+    // older member (founder or established), so founders still do not
+    // auto-trust a newcomer merely because the newcomer trusts them.
+    if (adoption > 0) {
+      for (let newer = founders; newer < honestCount; newer += 1) {
+        if (rng() >= adoption) continue;
+        const socialContacts = smallWorld.adjacency[newer];
+        const nonLocal = [];
+        const olderMembers = [];
+        for (let older = 0; older < newer; older += 1) {
+          olderMembers.push(older);
+          if (!socialContacts.has(older)) nonLocal.push(older);
+        }
+        const candidates = nonLocal.length > 0 ? nonLocal : olderMembers;
+        if (candidates.length === 0) continue;
+        const referrer = pick(candidates, rng);
+        addTrustEdge(trust, `h${referrer}`, `h${newer}`);
+      }
+    }
+
     const incomingHonest = new Map(honestNodes.map((node) => [node.id, []]));
     const outgoingHonest = new Map(honestNodes.map((node) => [node.id, []]));
     const trustEdges = [...trust].map((key) => {
@@ -465,6 +512,16 @@
       incomingHonest.get(edge.to).push(edge.from);
       outgoingHonest.get(edge.from).push(edge.to);
     }
+
+    const newcomerNodes = honestNodes.filter((node) => node.role !== "founder");
+    const coveredNewcomers = newcomerNodes.filter(
+      (node) => (incomingHonest.get(node.id) ?? []).length > 0,
+    ).length;
+    const inboundCoverage = {
+      covered: coveredNewcomers,
+      total: newcomerNodes.length,
+      rate: newcomerNodes.length > 0 ? coveredNewcomers / newcomerNodes.length : 0,
+    };
 
     // Choose the most-trusted non-founders to turn into compromised vouchers.
     const compromisedCandidates = honestNodes
@@ -542,6 +599,7 @@
       trustEdges,
       incomingHonest,
       outgoingHonest,
+      inboundCoverage,
       honestRenderEdges,
       attackEdges,
       compromisedIds,
@@ -846,25 +904,32 @@
     return new Map(graph.nodes.map((node, index) => [node.id, current[index]]));
   }
 
-  function recomputeTrust() {
+  function recomputeFlow() {
     const graph = state.graph;
     state.flow = computeFlow(graph, state.roots);
-    const trusted = new Set();
-    for (const node of graph.honestNodes) {
-      const mass = state.flow.get(node.id) ?? 0;
-      if (state.roots.has(node.id) || mass >= state.cutoff - 1e-12) {
-        trusted.add(node.id);
-      }
+    const reached = new Set();
+    for (const node of graph.nodes) {
+      if ((state.flow.get(node.id) ?? 0) > FLOW_EPSILON) reached.add(node.id);
     }
-    let poolTrusted = false;
-    if (graph.poolNode) {
-      const poolMass = state.flow.get(graph.poolNode.id) ?? 0;
-      const perIdentity = poolMass / graph.sybilCount;
-      poolTrusted = state.roots.has(graph.poolNode.id) || perIdentity >= state.cutoff - 1e-12;
-      if (poolTrusted) trusted.add(graph.poolNode.id);
+    state.reachedNodes = reached;
+  }
+
+  function maxFlowMass() {
+    let max = 0;
+    for (const mass of state.flow.values()) {
+      if (mass > max) max = mass;
     }
-    state.trustedNodes = trusted;
-    state.poolTrusted = poolTrusted;
+    return max;
+  }
+
+  function flowLevel(mass, maxMass) {
+    if (mass <= FLOW_EPSILON) return 0;
+    if (maxMass <= 0) return 1;
+    const ratio = clamp(mass / maxMass, 0, 1);
+    // A logarithmic gradient keeps small but nonzero flow visible alongside
+    // the root's much larger mass. This is descriptive, not a cutoff.
+    const scaled = Math.log10(1 + ratio * 999) / 3;
+    return 1 + Math.min(3, Math.floor(scaled * 4));
   }
 
   function nodeSeeds() {
@@ -892,19 +957,19 @@
     return "newcomer / member";
   }
 
-  function trustedStats() {
+  function flowStats() {
     const graph = state.graph;
-    let honestTrusted = 0;
+    let honestFlow = 0;
     for (const node of graph.honestNodes) {
-      if (state.trustedNodes.has(node.id)) honestTrusted += 1;
+      if ((state.flow.get(node.id) ?? 0) > FLOW_EPSILON) honestFlow += 1;
     }
-    const sybilTrusted = state.poolTrusted && graph.poolNode ? graph.sybilCount : 0;
-    const sybilMass = graph.poolNode ? state.flow.get(graph.poolNode.id) ?? 0 : 0;
+    const poolMass = graph.poolNode ? state.flow.get(graph.poolNode.id) ?? 0 : 0;
+    const perSybilMass =
+      graph.poolNode && graph.sybilCount > 0 ? poolMass / graph.sybilCount : 0;
     return {
-      honestTrusted,
-      sybilTrusted,
-      trustedTotal: honestTrusted + sybilTrusted,
-      sybilMass,
+      honestFlow,
+      poolMass,
+      perSybilMass,
     };
   }
 
@@ -912,37 +977,38 @@
     const graph = state.graph;
     if (state.roots.size === 0) {
       return {
-        className: "status warn",
+        className: "status",
         text: "No root selected — trust flow is zero. Click any node or the Sybil pool to choose one.",
       };
     }
-    const stats = trustedStats();
+    const stats = flowStats();
     const rootPhrase = state.roots.size === 1 ? `Root ${rootSummaryText()}` : `Roots ${rootSummaryText()}`;
-    const base = `${rootPhrase} · ${formatCount(stats.trustedTotal)} of ${formatCount(graph.totalIdentities)} identities trusted (${formatCount(stats.honestTrusted)} honest, ${formatCount(stats.sybilTrusted)} Sybils) · Sybil pool holds ${formatPercentAdaptive(stats.sybilMass)} of total trust mass`;
-    const sybilRoot = graph.poolNode && state.roots.has(graph.poolNode.id);
-    if (sybilRoot) {
-      return {
-        className: "status warn",
-        text: `${base} · the Sybil pool is a root, so every Sybil identity is trusted`,
-      };
-    }
-    if (stats.sybilTrusted > 0) {
-      return {
-        className: "status warn",
-        text: `${base} · per-Sybil flow mass reached the cutoff`,
-      };
-    }
-    return { className: "status ok", text: base };
+    const sybilText = graph.poolNode
+      ? `Sybil pool holds ${formatPercentAdaptive(stats.poolMass)} total (${formatPercentAdaptive(stats.perSybilMass)} per Sybil)`
+      : "No Sybil identities in this scenario";
+    const poolRoot = graph.poolNode && state.roots.has(graph.poolNode.id);
+    return {
+      className: "status",
+      text: `${rootPhrase} · ${formatCount(stats.honestFlow)} of ${formatCount(graph.honestCount)} honest nodes receive flow · ${sybilText}${poolRoot ? " · Sybil pool is a root" : ""}`,
+    };
   }
 
   function renderStats() {
     const graph = state.graph;
-    const stats = trustedStats();
+    const stats = flowStats();
+    const coverage = graph.inboundCoverage;
     ui.statRoots.textContent = String(state.roots.size);
-    ui.statTrusted.textContent = `${formatCount(stats.trustedTotal)} / ${formatCount(graph.totalIdentities)}`;
-    ui.statHonest.textContent = `${formatCount(stats.honestTrusted)} / ${formatCount(graph.honestCount)}`;
-    ui.statSybils.textContent = `${formatCount(stats.sybilTrusted)} / ${formatCount(graph.sybilCount)}`;
-    ui.statSybilMass.textContent = formatPercentAdaptive(stats.sybilMass);
+    ui.statHonestFlow.textContent = `${formatCount(stats.honestFlow)} / ${formatCount(graph.honestCount)}`;
+    ui.statInbound.textContent =
+      coverage.total > 0
+        ? `${formatCount(coverage.covered)} / ${formatCount(coverage.total)} (${formatPercent(coverage.rate, 0)})`
+        : "—";
+    ui.statPoolMass.textContent = graph.poolNode
+      ? formatPercentAdaptive(stats.poolMass)
+      : "—";
+    ui.statPerSybil.textContent = graph.poolNode
+      ? formatPercentAdaptive(stats.perSybilMass)
+      : "—";
   }
 
   function renderStatus() {
@@ -1151,7 +1217,7 @@
       const isPool = Boolean(node.pool);
       const nodeRadius = isPool ? poolRadius : radius;
       const group = document.createElementNS(SVG_NS, "g");
-      group.setAttribute("class", `node is-${node.role} is-untrusted${node.compromised ? " is-compromised" : ""}${isPool ? " is-pool" : ""}`);
+      group.setAttribute("class", `node is-${node.role} is-flow-0${node.compromised ? " is-compromised" : ""}${isPool ? " is-pool" : ""}`);
       group.setAttribute("transform", `translate(${node.x.toFixed(2)} ${node.y.toFixed(2)})`);
       group.setAttribute("tabindex", "0");
       group.setAttribute("role", "button");
@@ -1301,28 +1367,31 @@
   function updateGraphState() {
     const graph = state.graph;
     if (!graph) return;
+    const maxMass = maxFlowMass();
 
     for (const node of graph.nodes) {
       const entry = state.nodeEls.get(node.id);
       if (!entry) continue;
       const root = state.roots.has(node.id);
-      const trusted = state.trustedNodes.has(node.id);
       const mass = state.flow.get(node.id) ?? 0;
+      const hasFlow = mass > FLOW_EPSILON;
+      const level = flowLevel(mass, maxMass);
       const perIdentity = node.pool ? mass / node.count : mass;
-      entry.el.classList.toggle("is-trusted", trusted);
-      entry.el.classList.toggle("is-untrusted", !trusted);
+      for (let step = 0; step <= 4; step += 1) {
+        entry.el.classList.toggle(`is-flow-${step}`, level === step);
+      }
       entry.el.classList.toggle("is-root", root);
       entry.el.classList.toggle("is-compromised", Boolean(node.compromised));
       entry.el.setAttribute("aria-pressed", root ? "true" : "false");
       entry.el.setAttribute(
         "aria-label",
         node.pool
-          ? `Sybil pool of ${formatCount(node.count)} identities, ${root ? "root, " : ""}${trusted ? "trusted" : "below cutoff"}, total mass ${formatPercentAdaptive(mass)}, per identity ${formatPercentAdaptive(perIdentity)}`
-          : `${node.label}, ${roleLabel(node)}, ${root ? "root, " : ""}${trusted ? "trusted" : "below cutoff"}, trust mass ${formatPercentAdaptive(mass)}`,
+          ? `Sybil pool of ${formatCount(node.count)} identities, ${root ? "root, " : ""}${hasFlow ? "receives flow" : "no flow"}, total mass ${formatPercentAdaptive(mass)}, per identity ${formatPercentAdaptive(perIdentity)}`
+          : `${node.label}, ${roleLabel(node)}, ${root ? "root, " : ""}${hasFlow ? "receives flow" : "no flow"}, trust mass ${formatPercentAdaptive(mass)}`,
       );
       entry.title.textContent = node.pool
-        ? `${node.label} · ${formatCount(node.count)} identities · ${trusted ? "trusted" : "below cutoff"}${root ? " · root" : ""} · total ${formatPercentAdaptive(mass)} · per identity ${formatPercentAdaptive(perIdentity)}`
-        : `${node.label} · ${roleLabel(node)} · ${trusted ? "trusted" : "below cutoff"}${root ? " · root" : ""} · ${formatPercentAdaptive(mass)}`;
+        ? `${node.label} · ${formatCount(node.count)} identities · ${root ? "root · " : ""}${hasFlow ? "receives flow" : "no flow"} · total ${formatPercentAdaptive(mass)} · per identity ${formatPercentAdaptive(perIdentity)}`
+        : `${node.label} · ${roleLabel(node)} · ${root ? "root · " : ""}${hasFlow ? "receives flow" : "no flow"} · ${formatPercentAdaptive(mass)}`;
     }
   }
 
@@ -1332,8 +1401,8 @@
     const gained = [];
     const lost = [];
     for (const node of state.graph.nodes) {
-      const now = state.trustedNodes.has(node.id);
-      const before = previous.trusted.has(node.id);
+      const now = state.reachedNodes.has(node.id);
+      const before = previous.reached.has(node.id);
       if (now && !before) gained.push(node);
       if (!now && before) lost.push(node);
     }
@@ -1393,35 +1462,33 @@
     const focusId = state.hovered ?? state.focus;
     const node = graph.nodeById.get(focusId);
     const root = state.roots.has(focusId);
-    const trusted = state.trustedNodes.has(focusId);
     const mass = state.flow.get(focusId) ?? 0;
+    const hasFlow = mass > FLOW_EPSILON;
     let focusHtml = "";
 
     if (node) {
       const badge = root
         ? `<span class="badge root">Root</span>`
-        : trusted
-          ? `<span class="badge trusted">Trusted</span>`
-          : `<span class="badge">Below cutoff</span>`;
+        : hasFlow
+          ? `<span class="badge reached">Receives flow</span>`
+          : `<span class="badge">No flow</span>`;
       const neighbors = neighborCounts(node);
       let explanation;
       if (node.pool) {
         const perIdentity = mass / node.count;
         if (root) {
           explanation =
-            "The whole Sybil pool is pinned as a root, so every identity in it is treated as fully trusted. The bucket test marks all its identities eligible.";
-        } else if (trusted) {
-          explanation = `Per-identity flow mass is at or above the ${formatPercent(state.cutoff, 2)} cutoff, so the pool counts all ${formatCount(node.count)} identities as trusted.`;
-        } else if (mass > 0) {
-          explanation = `The pool receives ${formatPercentAdaptive(mass)} of total flow, but each Sybil gets only ${formatPercentAdaptive(perIdentity)} — below the ${formatPercent(state.cutoff, 2)} cutoff. More identities split the pool further.`;
+            "The whole Sybil pool is pinned as a root, so every identity in it is fully eligible in the bucket test. That is a bucket verdict, not a property of the flow gradient.";
+        } else if (hasFlow) {
+          explanation = `The pool receives ${formatPercentAdaptive(mass)} of total flow, and each of its ${formatCount(node.count)} identities receives ${formatPercentAdaptive(perIdentity)}. Flow is a neutral diagnostic: adding Sybils splits the pool mass across more identities, while total pool mass can stay the same or rise. Bucket admission is tested separately with per-bucket support.`;
         } else {
-          explanation = `No trust reaches this pool. Each of the ${formatCount(node.count)} identities has zero flow mass.`;
+          explanation = `No trust flow reaches this pool. Each of the ${formatCount(node.count)} identities has zero flow mass.`;
         }
         focusHtml = `
           <section class="inspector-section">
             <span class="kicker">${state.hovered ? "Hovered pool" : "Current focus"}</span>
             <div class="focus-head">
-              <div class="focus-node pool ${trusted ? "" : "untrusted"}">S×</div>
+              <div class="focus-node pool ${hasFlow ? "" : "no-flow"}">S×</div>
               <div class="focus-title">
                 <h2>Sybil pool</h2>
                 <p>${formatCount(node.count)} identities · one aggregate node</p>
@@ -1430,10 +1497,11 @@
             </div>
             <div class="focus-mass">
               <strong>${formatPercentAdaptive(mass)}</strong>
-              <span>total pool mass · ${formatPercentAdaptive(perIdentity)} per identity · cutoff ${formatPercent(state.cutoff, 2)}</span>
+              <span>total pool mass</span>
             </div>
             <p>${explanation}</p>
             <div class="assessment-list compact">
+              <div class="assessment-row"><span>Per-Sybil mass</span><strong>${formatPercentAdaptive(perIdentity)}</strong></div>
               <div class="assessment-row"><span>Attack endorsements in</span><strong>${neighbors.trustedBy} compromised voucher${neighbors.trustedBy === 1 ? "" : "s"}</strong></div>
               <div class="assessment-row"><span>Internal endorsements</span><strong>mutual within pool</strong></div>
             </div>
@@ -1444,16 +1512,16 @@
         if (root) {
           explanationParts.push(
             state.roots.size === 1
-              ? "This is the only root, so every restart begins here. A root is always marked trusted."
-              : `This is one of ${state.roots.size} equal roots, so each restart weight is ${formatPercent(1 / state.roots.size, 1)}. Roots are always marked trusted.`,
+              ? "This is the only root, so every restart begins here. A root seeds flow and is always a fully eligible bucket candidate."
+              : `This is one of ${state.roots.size} equal roots, so each restart weight is ${formatPercent(1 / state.roots.size, 1)}. Roots seed flow and are always fully eligible bucket candidates.`,
           );
-        } else if (trusted) {
+        } else if (hasFlow) {
           explanationParts.push(
-            `Its flow mass is at or above the ${formatPercent(state.cutoff, 2)} cutoff. Mass is an output of graph position, not a rating assigned by the root.`,
+            `This node receives ${formatPercentAdaptive(mass)} of the restart mass. Fill strength is a neutral flow gradient, not an admission decision; bucket eligibility is tested separately with per-bucket support.`,
           );
         } else {
           explanationParts.push(
-            `Its flow mass is below the ${formatPercent(state.cutoff, 2)} cutoff. It can still receive some flow without being counted as trusted.`,
+            "No trust flow reaches this node under the current root set. It can still be checked in a target bucket using per-bucket support.",
           );
         }
         if (node.compromised) {
@@ -1465,7 +1533,7 @@
           <section class="inspector-section">
             <span class="kicker">${state.hovered ? "Hovered node" : "Current focus"}</span>
             <div class="focus-head">
-              <div class="focus-node ${trusted ? "" : "untrusted"}${node.compromised ? " compromised" : ""}">${node.label}</div>
+              <div class="focus-node ${hasFlow ? "" : "no-flow"}${node.compromised ? " compromised" : ""}">${node.label}</div>
               <div class="focus-title">
                 <h2>${roleLabel(node)}</h2>
                 <p>${clusterLabel(node)} · click to ${state.multiRoot ? "toggle as root" : "make root"}</p>
@@ -1474,7 +1542,7 @@
             </div>
             <div class="focus-mass">
               <strong>${formatPercentAdaptive(mass)}</strong>
-              <span>of total trust mass · cutoff ${formatPercent(state.cutoff, 2)}</span>
+              <span>of total trust flow · neutral diagnostic</span>
             </div>
             <p>${explanationParts.join(" ")}</p>
             <div class="assessment-list compact">
@@ -1492,26 +1560,32 @@
       roots.length > 0
         ? roots.map((item) => `<span class="root-chip">${item.label}</span>`).join("")
         : `<span class="empty-note">No roots selected.</span>`;
-    const stats = trustedStats();
+    const stats = flowStats();
+    const coverage = graph.inboundCoverage;
     const diff = diffForCurrent();
     let diffHtml;
 
     if (!diff) {
-      diffHtml = `<p class="empty-note">Choose a different root to compare which identities are trusted under each root set.</p>`;
+      diffHtml = `<p class="empty-note">Choose a different root to compare which nodes receive flow under each root set.</p>`;
     } else {
       const previousLabels = diff.previousRoots.map((item) => item.label);
       const previousText = previousLabels.length > 0 ? previousLabels.join(", ") : "no root";
       const gainedChips = diffChips(diff.gained, "+", "gained");
       const lostChips = diffChips(diff.lost, "−", "lost");
       if (diff.gained.length === 0 && diff.lost.length === 0) {
-        diffHtml = `<p class="diff-copy">Compared with ${previousText}: <strong>the trusted set is unchanged</strong>. Individual flow masses can still differ.</p>`;
+        diffHtml = `<p class="diff-copy">Compared with ${previousText}: <strong>the flow-reached set is unchanged</strong>. Individual flow masses can still differ.</p>`;
       } else {
         diffHtml = `
-          <p class="diff-copy">Compared with ${previousText}: <strong>+${diff.gained.length}</strong> nodes gained, <strong>−${diff.lost.length}</strong> lost${graph.poolNode ? ` · identity total ${stats.trustedTotal >= diff.previous.trustedTotal ? "+" : "−"}${formatCount(Math.abs(stats.trustedTotal - diff.previous.trustedTotal))}` : ""}.</p>
+          <p class="diff-copy">Compared with ${previousText}: <strong>+${diff.gained.length}</strong> nodes gained flow, <strong>−${diff.lost.length}</strong> lost flow.</p>
           <div class="diff-list">${gainedChips}${lostChips}</div>
         `;
       }
     }
+
+    const coverageText =
+      coverage.total > 0
+        ? `${formatCount(coverage.covered)} / ${formatCount(coverage.total)} (${formatPercent(coverage.rate, 0)})`
+        : "—";
 
     ui.inspector.innerHTML = `
       ${focusHtml}
@@ -1519,10 +1593,10 @@
         <span class="kicker">Root assessment</span>
         <div class="root-chips">${rootChips}</div>
         <div class="assessment-list">
-          <div class="assessment-row"><span>Trusted identities</span><strong>${formatCount(stats.trustedTotal)} / ${formatCount(graph.totalIdentities)}</strong></div>
-          <div class="assessment-row"><span>Honest trusted</span><strong>${formatCount(stats.honestTrusted)} / ${formatCount(graph.honestCount)}</strong></div>
-          <div class="assessment-row ${stats.sybilTrusted > 0 ? "warn" : ""}"><span>Sybils trusted</span><strong>${formatCount(stats.sybilTrusted)} / ${formatCount(graph.sybilCount)}</strong></div>
-          <div class="assessment-row ${stats.sybilMass > 0 ? "warn" : ""}"><span>Sybil pool mass</span><strong>${formatPercentAdaptive(stats.sybilMass)}</strong></div>
+          <div class="assessment-row"><span>Honest with flow</span><strong>${formatCount(stats.honestFlow)} / ${formatCount(graph.honestCount)}</strong></div>
+          <div class="assessment-row"><span>Inbound coverage</span><strong>${coverageText}</strong></div>
+          <div class="assessment-row"><span>Sybil pool mass</span><strong>${graph.poolNode ? formatPercentAdaptive(stats.poolMass) : "—"}</strong></div>
+          <div class="assessment-row"><span>Per-Sybil mass</span><strong>${graph.poolNode ? formatPercentAdaptive(stats.perSybilMass) : "—"}</strong></div>
         </div>
         <p>${graph.compromisedIds.length} compromised voucher${graph.compromisedIds.length === 1 ? "" : "s"}${graph.poolNode ? ` endorse all ${formatCount(graph.sybilCount)} identities in the pool` : ""}. Shift-click any node to add it to the root set without leaving this assessment.</p>
       </section>
@@ -1574,7 +1648,7 @@
     const graph = state.graph;
     const settings = graph.settings;
     const K = settings.k;
-    const cutoff = state.cutoff;
+    const supportCutoff = state.supportCutoff;
     const observers = sampleObservers(graph.honestNodes);
     const sybilBuckets = expectedSybilBuckets(graph.sybilCount);
     const poolRoot = graph.poolNode ? state.roots.has(graph.poolNode.id) : false;
@@ -1636,7 +1710,7 @@
             if (denominator > 0) support += (flow.get(voucher) ?? 0) / denominator;
           }
           if (roots.has(candidate.id)) support = Math.max(support, 1);
-          if (support >= cutoff - 1e-12) {
+          if (support >= supportCutoff - 1e-12) {
             eligibleHonest.push({ node: candidate, support });
           }
         }
@@ -1653,10 +1727,10 @@
               const denominator = denominators.get(voucher) ?? 0;
               if (denominator > 0) sybilSupport += (flow.get(voucher) ?? 0) / denominator;
             }
-            // Internal Sybil endorsements count only when the pool itself is
-            // already trusted. Each pool member then vouches for the others
-            // with its per-identity mass.
-            if (state.poolTrusted && graph.poolNode && graph.sybilCount > 1) {
+            // Internal Sybil endorsements contribute using the pool's
+            // per-identity flow, without consulting any global flow cutoff.
+            // Adding Sybils splits this support across more identities too.
+            if (graph.poolNode && graph.sybilCount > 1) {
               const poolMass = flow.get(graph.poolNode.id) ?? 0;
               sybilSupport +=
                 (poolMass * (graph.sybilCount - 1)) /
@@ -1665,7 +1739,7 @@
           }
         }
         let sybilEligible =
-          bucket.sybilCount > 0 && (poolRoot || sybilSupport >= cutoff - 1e-12);
+          bucket.sybilCount > 0 && (poolRoot || sybilSupport >= supportCutoff - 1e-12);
 
         let honestCursor = 0;
         let sybilCursor = 0;
@@ -1721,7 +1795,7 @@
       worstSlots,
       poolRoot,
       K,
-      cutoff,
+      supportCutoff,
       aggregate,
       sybilCount: graph.sybilCount,
       compromisedCount: compromisedIds.length,
@@ -1764,7 +1838,7 @@
       verdict = "Contained: no compromised voucher endorses the Sybil pool, so no Sybil is eligible.";
       verdictClass = "ok";
     } else {
-      verdict = `Contained: Sybils are diluted below the ${formatPercent(bucket.cutoff, 2)} cutoff in every sampled bucket.`;
+      verdict = `Contained: Sybils are diluted below the ${formatPercent(bucket.supportCutoff, 2)} support cutoff in every sampled bucket.`;
       verdictClass = "ok";
     }
     ui.bucketVerdict.className = `bucket-verdict ${verdictClass}`;
@@ -1780,7 +1854,7 @@
     }
 
     if (lastNonEmpty < 0) {
-      ui.bucketChart.innerHTML = `<p class="bucket-empty">No eligible trusted candidates appeared in any sampled bucket.</p>`;
+      ui.bucketChart.innerHTML = `<p class="bucket-empty">No eligible candidates appeared in any sampled bucket.</p>`;
     } else {
       const rows = [];
       for (let index = 0; index <= lastNonEmpty; index += 1) {
@@ -1804,7 +1878,7 @@
       ui.bucketChart.innerHTML = rows.join("");
     }
 
-    ui.bucketSummary.textContent = `K = ${K} · cutoff ${formatPercent(bucket.cutoff, 2)} · ${formatCount(bucket.sybilCount)} Sybils from ${bucket.compromisedCount} compromised voucher${bucket.compromisedCount === 1 ? "" : "s"} · ${formatCount(bucket.observedBuckets)} observer-buckets checked · ${formatCount(bucket.filledSlots)} filled slots, ${formatCount(bucket.sybilSlots)} held by Sybils.`;
+    ui.bucketSummary.textContent = `K = ${K} · support cutoff ${formatPercent(bucket.supportCutoff, 2)} · ${formatCount(bucket.sybilCount)} Sybils from ${bucket.compromisedCount} compromised voucher${bucket.compromisedCount === 1 ? "" : "s"} · ${formatCount(bucket.observedBuckets)} observer-buckets checked · ${formatCount(bucket.filledSlots)} filled slots, ${formatCount(bucket.sybilSlots)} held by Sybils.`;
   }
 
   function refreshPanels() {
@@ -1817,11 +1891,9 @@
   }
 
   function snapshotCurrent() {
-    const stats = trustedStats();
     return {
       roots: new Set(state.roots),
-      trusted: new Set(state.trustedNodes),
-      trustedTotal: stats.trustedTotal,
+      reached: new Set(state.reachedNodes),
     };
   }
 
@@ -1846,14 +1918,14 @@
 
     state.previous = state.roots.size > 0 ? snapshotCurrent() : null;
     state.roots = next;
-    recomputeTrust();
+    recomputeFlow();
     refreshPanels();
   }
 
-  function applyCutoffFromControl() {
-    const percentage = Number(ui.cutoff.value);
-    state.cutoff = percentage / 100;
-    ui.cutoffValue.textContent = `${percentage.toFixed(2)}%`;
+  function applySupportCutoffFromControl() {
+    const percentage = Number(ui.supportCutoff.value);
+    state.supportCutoff = percentage / 100;
+    ui.supportCutoffValue.textContent = `${percentage.toFixed(2)}%`;
   }
 
   function defaultRootFor(settings, graph) {
@@ -1873,8 +1945,8 @@
     state.roots = new Set(rootNode ? [rootNode.id] : []);
     state.focus = rootNode ? rootNode.id : null;
     state.multiRoot = ui.multi.checked;
-    applyCutoffFromControl();
-    recomputeTrust();
+    applySupportCutoffFromControl();
+    recomputeFlow();
     renderGraph();
     refreshPanels();
   }
@@ -1899,6 +1971,7 @@
     ui.sybilRatio,
     ui.compromised,
     ui.growth,
+    ui.adoption,
     ui.reciprocity,
     ui.shortcut,
     ui.k,
@@ -1919,10 +1992,8 @@
     buildFromControls();
   });
 
-  ui.cutoff.addEventListener("input", () => {
-    state.previous = null;
-    applyCutoffFromControl();
-    recomputeTrust();
+  ui.supportCutoff.addEventListener("input", () => {
+    applySupportCutoffFromControl();
     refreshPanels();
   });
 

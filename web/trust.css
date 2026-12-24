@@ -370,7 +370,7 @@ button {
   background: var(--danger);
 }
 
-.legend-node.untrusted {
+.legend-node.no-flow {
   border: 1px dashed var(--line-strong);
   background: var(--surface-2);
 }
@@ -462,26 +462,56 @@ button {
   transition: fill 150ms ease, stroke 150ms ease, opacity 150ms ease;
 }
 
-.node.is-honest.is-trusted .node-circle {
+.node.is-honest.is-flow-0 .node-circle {
+  fill: #eef2f6;
+  stroke: #9eb0bd;
+  stroke-dasharray: 3 2;
+}
+
+.node.is-honest.is-flow-1 .node-circle {
+  fill: #dbe6ee;
+  stroke: #92adc0;
+}
+
+.node.is-honest.is-flow-2 .node-circle {
+  fill: #b3cbdc;
+  stroke: #7195ae;
+}
+
+.node.is-honest.is-flow-3 .node-circle {
+  fill: #7da4bf;
+  stroke: #4f7d9b;
+}
+
+.node.is-honest.is-flow-4 .node-circle {
   fill: var(--blue);
   stroke: var(--blue);
 }
 
-.node.is-honest.is-untrusted .node-circle {
-  fill: #e8eef3;
-  stroke: #8fa7bb;
-  stroke-dasharray: 3 2;
-}
-
-.node.is-sybil.is-trusted .node-circle {
-  fill: var(--danger);
-  stroke: var(--danger);
-}
-
-.node.is-sybil.is-untrusted .node-circle {
-  fill: #f7e7e5;
+.node.is-sybil.is-flow-0 .node-circle {
+  fill: #f8eceb;
   stroke: #c98783;
   stroke-dasharray: 3 2;
+}
+
+.node.is-sybil.is-flow-1 .node-circle {
+  fill: #f2d6d3;
+  stroke: #d4938e;
+}
+
+.node.is-sybil.is-flow-2 .node-circle {
+  fill: #e5aca7;
+  stroke: #c9746d;
+}
+
+.node.is-sybil.is-flow-3 .node-circle {
+  fill: #d26a63;
+  stroke: #b6413b;
+}
+
+.node.is-sybil.is-flow-4 .node-circle {
+  fill: var(--danger);
+  stroke: var(--danger);
 }
 
 .node .node-label {
@@ -495,13 +525,18 @@ button {
   transition: fill 150ms ease, opacity 150ms ease;
 }
 
-.node.is-untrusted .node-label {
-  fill: #5d6a73;
-  opacity: 0.82;
+.node.is-honest.is-flow-0 .node-label,
+.node.is-honest.is-flow-1 .node-label,
+.node.is-honest.is-flow-2 .node-label {
+  fill: #27485d;
+  opacity: 0.92;
 }
 
-.node.is-sybil.is-untrusted .node-label {
-  fill: #8e4b47;
+.node.is-sybil.is-flow-0 .node-label,
+.node.is-sybil.is-flow-1 .node-label,
+.node.is-sybil.is-flow-2 .node-label {
+  fill: #7a2f2b;
+  opacity: 0.94;
 }
 
 .node .node-ring {
@@ -565,8 +600,8 @@ button {
   filter: brightness(0.96) drop-shadow(0 2px 2px rgba(23, 23, 19, 0.16));
 }
 
-.node.is-untrusted:hover .node-circle,
-.node.is-untrusted:focus-visible .node-circle {
+.node.is-flow-0:hover .node-circle,
+.node.is-flow-0:focus-visible .node-circle {
   opacity: 0.92;
 }
 
@@ -629,7 +664,7 @@ button {
   background: var(--danger);
 }
 
-.focus-node.untrusted {
+.focus-node.no-flow {
   border-style: dashed;
   color: var(--muted);
   background: var(--surface-2);
@@ -667,10 +702,10 @@ button {
   white-space: nowrap;
 }
 
-.badge.trusted {
-  color: var(--green);
-  border-color: rgba(47, 125, 79, 0.35);
-  background: var(--green-soft);
+.badge.reached {
+  color: var(--blue);
+  border-color: rgba(45, 95, 139, 0.35);
+  background: var(--blue-soft);
 }
 
 .badge.root {
@@ -948,7 +983,7 @@ button {
 }
 
 .trust-controls select {
-  width: 194px;
+  width: 208px;
   padding: 7px 8px;
   color: var(--ink);
   background: var(--surface);
@@ -995,7 +1030,10 @@ button {
 }
 
 #trust-sybil-count {
-  min-width: 65px;
+  width: 88px;
+  min-width: 88px;
+  overflow: hidden;
+  text-overflow: ellipsis;
   color: var(--muted);
   font-size: 0.57rem;
   font-weight: 500;
@@ -1096,19 +1134,37 @@ button {
   border-top-color: var(--blue);
 }
 
-.node.is-founder.is-trusted .node-circle {
+.node.is-founder.is-flow-0 .node-circle {
+  fill: #e6eef5;
+  stroke: #7e9ab0;
+  stroke-dasharray: 3 2;
+}
+
+.node.is-founder.is-flow-1 .node-circle {
+  fill: #cfdeea;
+  stroke: #7895ad;
+}
+
+.node.is-founder.is-flow-2 .node-circle {
+  fill: #aac4d8;
+  stroke: #5e829d;
+}
+
+.node.is-founder.is-flow-3 .node-circle {
+  fill: #6f95b2;
+  stroke: #39698b;
+}
+
+.node.is-founder.is-flow-4 .node-circle {
   fill: #174d73;
   stroke: #174d73;
 }
 
-.node.is-founder.is-untrusted .node-circle {
-  fill: #e2edf5;
-  stroke: #5f809a;
-  stroke-dasharray: 3 2;
-}
-
-.node.is-founder.is-untrusted .node-label {
-  fill: #405e75;
+.node.is-founder.is-flow-0 .node-label,
+.node.is-founder.is-flow-1 .node-label,
+.node.is-founder.is-flow-2 .node-label {
+  fill: #274b64;
+  opacity: 0.94;
 }
 
 .node.is-compromised .node-circle {
@@ -1116,11 +1172,7 @@ button {
   stroke-width: 2.5;
 }
 
-.node.is-compromised.is-trusted .node-circle {
-  stroke: var(--yellow);
-}
-
-.node.is-compromised.is-untrusted .node-circle {
+.node.is-compromised.is-flow-0 .node-circle {
   stroke: #b48a44;
 }
 
@@ -1157,9 +1209,11 @@ button {
   letter-spacing: 0.01em;
 }
 
-.node.is-pool.is-untrusted .node-label {
-  fill: #8e4b47;
-  opacity: 0.9;
+.node.is-pool.is-flow-0 .node-label,
+.node.is-pool.is-flow-1 .node-label,
+.node.is-pool.is-flow-2 .node-label {
+  fill: #7a2f2b;
+  opacity: 0.94;
 }
 
 .node .pool-sub {
@@ -1172,8 +1226,10 @@ button {
   opacity: 0.8;
 }
 
-.node.is-pool.is-untrusted .pool-sub {
-  fill: #9d6662;
+.node.is-pool.is-flow-0 .pool-sub,
+.node.is-pool.is-flow-1 .pool-sub,
+.node.is-pool.is-flow-2 .pool-sub {
+  fill: #8e4b47;
   opacity: 0.85;
 }
 
