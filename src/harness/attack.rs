@@ -854,6 +854,182 @@ mod tests {
     }
 
     #[test]
+    fn target_eclipse_survives_routing_maintenance_while_sybils_stay_online() {
+        use super::super::scenario::{ActionKind, ScheduledAction};
+        use crate::core::{Command, Input};
+
+        let config = TargetEclipseConfig::default();
+        let mut scenario = Scenario::build(
+            ScenarioKind::SybilEclipse,
+            target_eclipse_scenario_config(&config),
+        );
+        let AttackPlan::TargetEclipse {
+            target,
+            attack_query_at,
+            ..
+        } = scenario.attack_plan.clone().unwrap()
+        else {
+            panic!("expected target-eclipse plan");
+        };
+        let honest_indices: Vec<usize> = scenario
+            .actors
+            .iter()
+            .filter(|actor| actor.role == ScenarioRole::Member)
+            .map(|actor| actor.index)
+            .collect();
+        let honest = honest_indices.len();
+        let start = attack_query_at.saturating_add(ms(1_000));
+        let period = Duration::from_secs(5 * 60);
+        let cycles = 4u64;
+        for cycle in 1..=cycles {
+            let at = start.saturating_add(period.saturating_mul(cycle as u32));
+            for &actor in &honest_indices {
+                scenario.actions.push(ScheduledAction {
+                    at,
+                    actor,
+                    action: ActionKind::Command(Command::Maintain),
+                });
+            }
+        }
+        let after_maintenance = start.saturating_add(period.saturating_mul(cycles as u32));
+        let late_query_at = after_maintenance
+            .saturating_add(scenario.config.settle_pad())
+            .saturating_add(ms(100));
+        for &actor in &honest_indices {
+            scenario.actions.push(ScheduledAction {
+                at: late_query_at,
+                actor,
+                action: ActionKind::Command(Command::FindNode { target }),
+            });
+        }
+        scenario.actions.sort_by_key(|action| action.at);
+        let run = scenario::run(&scenario).unwrap();
+        let report = analyze_target_eclipse(&run);
+        let maintenance_events = run
+            .world
+            .trace()
+            .iter()
+            .filter(|record| matches!(record.input, Input::Command(Command::Maintain)))
+            .count();
+        assert!(maintenance_events >= honest * cycles as usize);
+        assert_eq!(
+            report.attacked_lookups.len(),
+            honest * 2,
+            "initial and post-maintenance lookups should both be present"
+        );
+        assert_eq!(
+            report.attacked_all_attacker_lookups,
+            honest * 2,
+            "maintenance must not recover any target lookup: {:#?}",
+            report.attacked_lookups
+        );
+        assert!(report.settled);
+        assert_eq!(report.invariant_violations, 0);
+    }
+
+    #[test]
+    fn bucket_flood_survives_routing_maintenance_while_sybils_stay_online() {
+        use super::super::scenario::{ActionKind, ScheduledAction};
+        use crate::core::Command;
+
+        let config = BucketFloodConfig::default();
+        let mut scenario = Scenario::build(
+            ScenarioKind::SybilBucketFlood,
+            bucket_flood_scenario_config(&config),
+        );
+        let (victim, placements) = match scenario.attack_plan.clone().unwrap() {
+            AttackPlan::BucketFlood {
+                victim, placements, ..
+            } => (victim, placements),
+            _ => panic!("expected bucket-flood plan"),
+        };
+        let victim_index = scenario
+            .actors
+            .iter()
+            .find(|actor| actor.role == ScenarioRole::Victim)
+            .expect("victim exists")
+            .index;
+        let newcomer_index = scenario
+            .actors
+            .iter()
+            .find(|actor| actor.role == ScenarioRole::Newcomer)
+            .expect("newcomer exists")
+            .index;
+        let newcomer_identity = scenario.actors[newcomer_index].identity;
+        let last_initial_action = scenario
+            .actions
+            .iter()
+            .map(|action| action.at)
+            .max()
+            .unwrap_or_default();
+        let start = last_initial_action
+            .saturating_add(scenario.config.settle_pad())
+            .saturating_add(ms(1_000));
+        let period = Duration::from_secs(5 * 60);
+        let cycles = 4u64;
+        for cycle in 1..=cycles {
+            let at = start.saturating_add(period.saturating_mul(cycle as u32));
+            scenario.actions.push(ScheduledAction {
+                at,
+                actor: victim_index,
+                action: ActionKind::Command(Command::Maintain),
+            });
+        }
+        let after_maintenance = start.saturating_add(period.saturating_mul(cycles as u32));
+        let probe_at = after_maintenance
+            .saturating_add(scenario.config.settle_pad())
+            .saturating_add(ms(100));
+        scenario.actions.push(ScheduledAction {
+            at: probe_at,
+            actor: newcomer_index,
+            action: ActionKind::Command(Command::Connect {
+                peer: victim.into(),
+            }),
+        });
+        scenario.actions.sort_by_key(|action| action.at);
+        let run = scenario::run(&scenario).unwrap();
+        let victim_actor = run.actor_ids[victim_index];
+        let table = run.world.core(victim_actor).unwrap().routing().snapshot();
+        let entries: Vec<EndpointId> = table
+            .buckets
+            .iter()
+            .flat_map(|bucket| bucket.entries.iter().map(|entry| entry.id()))
+            .collect();
+        let sybil_ids: BTreeSet<EndpointId> = placements
+            .iter()
+            .map(|placement| placement.identity)
+            .collect();
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|identity| sybil_ids.contains(*identity))
+                .count(),
+            placements.len(),
+            "maintenance must keep the victim's buckets filled with Sybils"
+        );
+        assert!(
+            !entries.contains(&newcomer_identity),
+            "a rejected newcomer should remain excluded after maintenance"
+        );
+        let rejected_again = run.world.trace().iter().any(|record| {
+            record.at >= probe_at
+                && record.actor == victim_actor
+                && record.decisions.iter().any(|decision| {
+                    matches!(
+                        decision,
+                        Decision::Routing(RoutingChange::BucketFull { id, .. }) if *id == newcomer_identity
+                    )
+                })
+        });
+        assert!(
+            rejected_again,
+            "victim's full buckets should still reject the newcomer"
+        );
+        assert!(run.world.violations().is_empty());
+        assert!(run.world.is_quiescent());
+    }
+
+    #[test]
     fn bucket_flood_fills_six_buckets_from_one_ip_and_rejects_newcomers() {
         let config = BucketFloodConfig::default();
         let report = run_bucket_flood(&config).unwrap();

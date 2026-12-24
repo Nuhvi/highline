@@ -387,7 +387,8 @@ function targetFromFraction(fraction) {
 }
 
 function targetFractionFromHex(hex) {
-  return parseInt(String(hex).slice(0, 13), 16) / Number(TARGET_SCALE);
+  // Match the 52-bit prefix used for node positions on the ring.
+  return parseInt(String(hex).slice(0, 13), 16) / 0x10000000000000;
 }
 
 function cancelPendingPreview() {
@@ -695,7 +696,7 @@ function renderAttackBrief() {
       </div>
       <span class="attack-tag">no trust plane · no IP limits</span>
     </div>
-    <p class="attack-note">${attack.placements.length} Sybil identities all share ${escapeHtml(attack.sybil_address)}. They only open confirmed sessions and answer normally; no messages are forged. Once the victim’s buckets are full, honest newcomers bootstrap through it and inherit Sybil contacts.</p>
+    <p class="attack-note">${attack.placements.length} Sybil identities all share ${escapeHtml(attack.sybil_address)}. They only open confirmed sessions and answer normally; no messages are forged. Once the buckets of the <span class="node-ref" data-node-ref="V1">victim V1</span> are full, honest newcomers bootstrap through it and inherit Sybil contacts. Hover or click the victim reference to highlight it.</p>
     <div class="attack-metrics">${metrics.join("")}</div>`;
 }
 
@@ -824,6 +825,26 @@ function renderTargetMarker(centerX, centerY) {
       <rect class="query-target-diamond" x="-4.5" y="-4.5" width="9" height="9" transform="rotate(45)"></rect>
       <title>Query target 0x${hex} · click to clear</title>
     </g>`;
+}
+
+function renderVictimPointer(centerX, centerY, active) {
+  const victim = active.find((actor) => actor.role === "victim");
+  if (!victim) return "";
+  const angle = -Math.PI / 2 + ringFraction(victim.identity) * Math.PI * 2;
+  const cos = Math.cos(angle);
+  const sin = Math.sin(angle);
+  const innerX = centerX + cos * (RING_RADIUS + 6);
+  const innerY = centerY + sin * (RING_RADIUS + 6);
+  const outerX = centerX + cos * TARGET_RING_RADIUS;
+  const outerY = centerY + sin * TARGET_RING_RADIUS;
+  const labelX = centerX + cos * (TARGET_RING_RADIUS + 20);
+  const labelY = centerY + sin * (TARGET_RING_RADIUS + 20);
+  const anchor = cos > 0.25 ? "start" : cos < -0.25 ? "end" : "middle";
+  return `<g class="victim-pointer" pointer-events="none">
+    <line class="victim-pointer-stem" x1="${innerX.toFixed(1)}" y1="${innerY.toFixed(1)}" x2="${outerX.toFixed(1)}" y2="${outerY.toFixed(1)}"></line>
+    <circle class="victim-pointer-dot" cx="${outerX.toFixed(1)}" cy="${outerY.toFixed(1)}" r="4.5"></circle>
+    <text class="victim-pointer-label" x="${labelX.toFixed(1)}" y="${labelY.toFixed(1)}" text-anchor="${anchor}" dominant-baseline="middle">victim ${escapeHtml(victim.label)}</text>
+  </g>`;
 }
 
 function updateTargetToolbar() {
@@ -1024,13 +1045,18 @@ function renderGraph() {
         const offset = radius + 15;
         const x = (Math.cos(position.angle) * offset).toFixed(1);
         const y = (Math.sin(position.angle) * offset).toFixed(1);
-        if (isSelected || isCurrent) {
-          const text = isSelected ? `${actor.label} · ${count}` : actor.label;
-          label = `<text class="node-label external" x="${x}" y="${y}" dominant-baseline="middle">${escapeHtml(text)}</text>`;
+        if (isSelected || isCurrent || actor.role === "victim") {
+          const text = isSelected
+            ? `${actor.label} · ${count}`
+            : actor.role === "victim"
+              ? `${actor.label} · victim`
+              : actor.label;
+          const victimClass = actor.role === "victim" && !isSelected ? " victim-label" : "";
+          label = `<text class="node-label external${victimClass}" x="${x}" y="${y}" dominant-baseline="middle">${escapeHtml(text)}</text>`;
         }
-        if (preview && finalActors.has(actor.actor) && !isSelected && !isCurrent) {
+        if (preview && finalActors.has(actor.actor) && !isSelected && !isCurrent && actor.role !== "victim") {
           label += `<text class="node-label external final-label" x="${x}" y="${y}" dominant-baseline="middle">${escapeHtml(actor.label)}</text>`;
-        } else if (preview && pathActors.has(actor.actor) && !isSelected && !isCurrent) {
+        } else if (preview && pathActors.has(actor.actor) && !isSelected && !isCurrent && actor.role !== "victim") {
           label += `<text class="node-label external query-label" x="${x}" y="${y}" dominant-baseline="middle">${escapeHtml(actor.label)}</text>`;
         }
       } else {
@@ -1077,6 +1103,7 @@ function renderGraph() {
       <g class="nodes">${nodes}</g>
       <circle class="target-track-hit" cx="${centerX}" cy="${centerY}" r="${TARGET_RING_RADIUS}"></circle>
       ${renderTargetMarker(centerX, centerY)}
+      ${renderVictimPointer(centerX, centerY, active)}
     </svg>`;
 
   ui.graph.querySelectorAll(".node").forEach((element) => {

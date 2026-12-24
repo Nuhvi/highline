@@ -178,7 +178,7 @@ impl ScenarioConfig {
         }
     }
 
-    fn settle_pad(&self) -> Duration {
+    pub(crate) fn settle_pad(&self) -> Duration {
         self.request_timeout
             .saturating_add(
                 self.latency
