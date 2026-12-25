@@ -36,6 +36,7 @@
     hopWeight: document.getElementById("hop-weight"),
     hopWeightOut: document.getElementById("hop-weight-out"),
     hopWeightControl: document.getElementById("hop-weight-control"),
+    trustViewControls: document.getElementById("trust-view-controls"),
     mutual: document.getElementById("mutual"),
     mutualOut: document.getElementById("mutual-out"),
     hub: document.getElementById("hub"),
@@ -844,7 +845,7 @@
     if (!selected) {
       ui.routingContext.textContent = "";
       ui.routingBody.innerHTML =
-        `<p class="routing-empty">Select any node to build its internal routing table under the current trust view. Each of the ${BUCKET_COUNT} ring buckets holds up to K=${K} nodes. Only nodes with positive trust weight are inserted; the local node is assumed to eventually hear from every such node, and each bucket is ranked by trust weight with ties broken by node ID.</p>`;
+        `<p class="routing-empty">Select any node to build its internal routing table under the current Mode. Each of the ${BUCKET_COUNT} ring buckets holds up to K=${K} nodes. Only nodes with positive trust weight are inserted; the local node is assumed to eventually hear from every such node, and each bucket is ranked by trust weight with ties broken by node ID.</p>`;
       return;
     }
 
@@ -888,7 +889,7 @@
 
     const weightNote =
       settings.trustMode === "extended"
-        ? `Extended weights use ${settings.hopWeightPct}% per hop with a 5% floor; unreached nodes are ignored.`
+        ? `Simple extended trust uses ${settings.hopWeightPct}% per hop with a 5% floor; unreached nodes are ignored.`
         : "Direct weights are 100% for directly trusted nodes and 0% otherwise; zero-weight nodes are ignored.";
 
     const honestSummary =
@@ -942,7 +943,8 @@
       {
         label: "Worst honest node",
         value: pct(agg.worstShare.share),
-        note: `H${padHonest(agg.worstShare.index)} · ${formatCount(agg.worstShare.sybilOnly)} Sybil-only`,
+        noteHtml: `<span class="metric-node">H${padHonest(agg.worstShare.index)}</span> · ${formatCount(agg.worstShare.sybilOnly)} Sybil-only`,
+        selectIndex: agg.worstShare.index,
       },
       {
         label: "Avg Sybil-only buckets",
@@ -952,7 +954,8 @@
       {
         label: "Worst Sybil-only buckets",
         value: `${agg.worstSybilOnly.sybilOnly}`,
-        note: `H${padHonest(agg.worstSybilOnly.index)} · ${agg.worstSybilOnly.populated} populated`,
+        noteHtml: `<span class="metric-node">H${padHonest(agg.worstSybilOnly.index)}</span> · ${agg.worstSybilOnly.populated} populated`,
+        selectIndex: agg.worstSybilOnly.index,
       },
       {
         label: "Honest nodes with Sybil slots",
@@ -961,16 +964,18 @@
       },
     ];
     ui.aggregateGrid.innerHTML = cards
-      .map(
-        (card) => `
-          <div class="metric">
+      .map((card) => {
+        const inner = `
             <span>${card.label}</span>
             <strong>${card.value}</strong>
-            <small>${card.note}</small>
-          </div>`,
-      )
+            <small>${card.noteHtml ?? card.note}</small>`;
+        if (Number.isInteger(card.selectIndex)) {
+          return `<button type="button" class="metric metric-button" data-node-index="${card.selectIndex}" title="Select H${padHonest(card.selectIndex)} and highlight it on the graph">${inner}</button>`;
+        }
+        return `<div class="metric">${inner}</div>`;
+      })
       .join("");
-    ui.aggregateNote.textContent = `Each honest node is treated as the local table under the current Trust view. Only positive-weight nodes are inserted. Sybil control is the Sybil share of filled slots across 256 ring buckets with K=${settings.bucketSize}; the worst node has the highest share.`;
+    ui.aggregateNote.textContent = `Each honest node is treated as the local table under the current Mode. Only positive-weight nodes are inserted. Sybil control is the Sybil share of filled slots across 256 ring buckets with K=${settings.bucketSize}; the worst node has the highest share.`;
   }
 
   // Deterministic Fruchterman-Reingold-style layout inside the normalised
@@ -1884,8 +1889,9 @@
     ui.honestOut.textContent = `${settings.honest} nodes`;
     ui.multOut.textContent = `×${formatMultiplier(settings.mult)} · ${formatCount(settings.sybilCount)} Sybils`;
     const extended = settings.trustMode === "extended";
+    ui.trustViewControls.classList.toggle("is-extended", extended);
+    ui.hopWeightControl.hidden = !extended;
     ui.hopWeight.disabled = !extended;
-    ui.hopWeightControl.classList.toggle("is-disabled", !extended);
     ui.hopWeightOut.textContent = `${settings.hopWeightPct}% per hop`;
     if (Number(ui.bucketK.value) !== settings.bucketSize) {
       ui.bucketK.value = String(settings.bucketSize);
@@ -2032,7 +2038,7 @@
         S === 0
           ? "0 Sybils"
           : `${formatCount(propagation.sybilReached)} of ${formatCount(S)} Sybils`;
-      summary = `Extended trust at ${pct}% per hop (5% floor): reaches ${formatCount(propagation.honestReached)} of ${formatCount(H)} honest nodes and ${sybilPart}.`;
+      summary = `Simple extended trust at ${pct}% per hop (5% floor): reaches ${formatCount(propagation.honestReached)} of ${formatCount(H)} honest nodes and ${sybilPart}.`;
     } else {
       const isCreator = idx === 0;
       const otherWeight = propagation.sybilStar
@@ -2057,7 +2063,7 @@
           ? "S001 is the Sybil creator — the operator behind the whole cluster. "
           : `One of ${formatCount(S)} Sybils controlled by the same entity as creator S001. `;
         summary =
-          `${base}Extended trust at ${pct}% per hop reaches all ${formatCount(S)} Sybils: ` +
+          `${base}Simple extended trust at ${pct}% per hop reaches all ${formatCount(S)} Sybils: ` +
           `the other Sybils arrive at ${formatWeightPercent(otherWeight)} weight. ` +
           "No honest nodes are reached from the Sybil side.";
         if (isCreator) {
@@ -2150,7 +2156,7 @@
       }
     }
 
-    const note = `Extended trust follows outgoing edges only. Weight starts at 100% on the selected node, multiplies by ${pct}% per hop, and nodes below 5% are hidden. Click a chip to inspect that node.`;
+    const note = `Simple extended trust follows outgoing edges only. Weight starts at 100% on the selected node, multiplies by ${pct}% per hop, and nodes below 5% are hidden. Click a chip to inspect that node.`;
 
     return `
       ${head}
@@ -2169,8 +2175,9 @@
         <p class="selection-empty">
           Click any node — or tap on mobile — to highlight trust from it.
           Background links stay faint; selecting a node dims the rest and brightens
-          the trust it reaches. Switch <strong>Trust view</strong> to Extended for
-          weighted transitive reachability. There is no flow or root calculation.
+          the trust it reaches. Change <strong>Mode</strong> to
+          <strong>Simple extended trust</strong> for weighted transitive reachability.
+          There is no flow or root calculation.
         </p>`;
       return;
     }
@@ -2238,7 +2245,7 @@
           chips ||
           '<span class="selection-empty">No outgoing trust edges.</span>'
         }</div>
-        <p class="selection-note">Direct outgoing trust only. Switch Trust view to Extended for weighted transitive reach. Click a chip to inspect that node.</p>`;
+        <p class="selection-note">Direct outgoing trust only. Choose Simple extended trust in Mode for weighted transitive reach. Click a chip to inspect that node.</p>`;
       return;
     }
 
@@ -2325,7 +2332,7 @@
 
     const note = isCreator
       ? "The creator is the operator who generated the Sybil cluster. Honest trust into S001 arrives as one-way green edges. Click a chip to inspect that node."
-      : "Maximally co-trusting strategy: the Sybils form a complete clique where every Sybil trusts every other Sybil. Switch Trust view to Extended for weighted transitive reach.";
+      : "Maximally co-trusting strategy: the Sybils form a complete clique where every Sybil trusts every other Sybil. Choose Simple extended trust in Mode for weighted transitive reach.";
 
     ui.selectionBody.innerHTML = `
       <div class="selection-head">
@@ -2497,6 +2504,18 @@
   });
 
   ui.clearSelection.addEventListener("click", clearSelection);
+
+  ui.aggregateGrid.addEventListener("click", (event) => {
+    const card = event.target.closest(".metric-button");
+    if (!card) return;
+    const index = Number.parseInt(card.dataset.nodeIndex, 10);
+    if (!Number.isFinite(index)) return;
+    selectNode("honest", index);
+    const stage = ui.canvas.closest(".stage-panel");
+    if (stage && typeof stage.scrollIntoView === "function") {
+      stage.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  });
 
   ui.selectionBody.addEventListener("click", (event) => {
     const chip = event.target.closest(".target-chip");

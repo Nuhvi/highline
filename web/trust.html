@@ -22,75 +22,6 @@
         </nav>
       </div>
 
-      <form id="trust-controls" class="controls" autocomplete="off" onsubmit="return false">
-        <label class="control" title="Number of honest identities in the right-hand soup. Their positions are uniformly random.">
-          <span class="control-head">
-            <span class="control-title">Honest nodes</span>
-            <output id="honest-count-out" for="honest-count">60 nodes</output>
-          </span>
-          <input id="honest-count" type="range" min="10" max="200" step="1" value="60">
-        </label>
-
-        <label class="control" title="Sybil identities per honest identity. Sybils all belong to one entity. Both sides shrink their node radius as their population grows.">
-          <span class="control-head">
-            <span class="control-title">Sybil multiplier</span>
-            <output id="sybil-mult-out" for="sybil-mult">×3 · 180 Sybils</output>
-          </span>
-          <input id="sybil-mult" type="range" min="0" max="50" step="0.5" value="3">
-        </label>
-
-        <label class="control" title="How many honest nodes directly trust the Sybil creator S001 — the operator who creates the other Sybil identities. These are one-way trust edges from the honest web into the Sybil cluster.">
-          <span class="control-head">
-            <span class="control-title">Creator trusted by</span>
-            <output id="creator-trust-out" for="creator-trust">2 honest nodes → S001</output>
-          </span>
-          <input id="creator-trust" type="range" min="0" max="60" step="1" value="2">
-        </label>
-
-        <div class="control mode-control">
-          <label class="control-head" for="trust-mode">
-            <span class="control-title">Trust view</span>
-          </label>
-          <select id="trust-mode" title="Direct shows only the selected node's outgoing trust. Extended follows outgoing trust transitively, with hop weight controlling how fast trust fades; 100% per hop gives full unweighted reachability.">
-            <option value="direct">Direct only</option>
-            <option value="extended">Extended from selected</option>
-          </select>
-        </div>
-
-        <label id="hop-weight-control" class="control" title="Used in Extended trust view. Each hop multiplies trust weight by this percentage, starting at 100% on the selected node. Nodes below 5% weight are hidden; 100% means no decay and full reachability.">
-          <span class="control-head">
-            <span class="control-title">Hop weight</span>
-            <output id="hop-weight-out" for="hop-weight">50% per hop</output>
-          </span>
-          <input id="hop-weight" type="range" min="5" max="100" step="5" value="50">
-        </label>
-
-        <label class="control" title="Share of honest direct-trust edges that are mutual two-way friendships (A ↔ B) versus one-way trust (A → B).">
-          <span class="control-head">
-            <span class="control-title">Two-way / one-way</span>
-            <output id="mutual-out" for="mutual">50% two-way · 50% one-way</output>
-          </span>
-          <input id="mutual" type="range" min="0" max="100" step="1" value="50">
-        </label>
-
-        <label class="control" title="How strongly honest edges follow hub-and-spoke bias. 0% is a flat horizontal web of trust where every honest node is equally likely to be trusted; 100% routes one-way trust from spokes into a small hub set, while mutual friendships keep both directions.">
-          <span class="control-head">
-            <span class="control-title">Hub-and-spoke / flat</span>
-            <output id="hub-out" for="hub">25% hub-and-spoke</output>
-          </span>
-          <input id="hub" type="range" min="0" max="100" step="1" value="25">
-        </label>
-
-        <div class="control seed-control">
-          <label class="control-head" for="trust-seed">
-            <span class="control-title">Seed</span>
-          </label>
-          <div class="seed-row">
-            <input id="trust-seed" type="number" min="0" max="99999" step="1" value="7" inputmode="numeric">
-            <button id="new-seed" type="button">New seed</button>
-          </div>
-        </div>
-      </form>
     </header>
 
     <section class="stage-panel" aria-label="Trust soup view">
@@ -126,11 +57,80 @@
       </div>
     </section>
 
+
+    <form id="trust-controls" class="controls" autocomplete="off" onsubmit="return false">
+      <label class="control" title="Number of honest identities in the right-hand soup. Their positions are uniformly random.">
+        <span class="control-head">
+          <span class="control-title">Honest nodes</span>
+          <output id="honest-count-out" for="honest-count">60 nodes</output>
+        </span>
+        <input id="honest-count" type="range" min="10" max="200" step="1" value="60">
+      </label>
+
+      <label class="control" title="Sybil identities per honest identity. Sybils all belong to one entity. Both sides shrink their node radius as their population grows.">
+        <span class="control-head">
+          <span class="control-title">Sybil multiplier</span>
+          <output id="sybil-mult-out" for="sybil-mult">×3 · 180 Sybils</output>
+        </span>
+        <input id="sybil-mult" type="range" min="0" max="50" step="0.5" value="3">
+      </label>
+
+      <label class="control" title="How many honest nodes directly trust the Sybil creator S001 — the operator who creates the other Sybil identities. These are one-way trust edges from the honest web into the Sybil cluster.">
+        <span class="control-head">
+          <span class="control-title">Sybil creator trusted by</span>
+          <output id="creator-trust-out" for="creator-trust">2 honest nodes → S001</output>
+        </span>
+        <input id="creator-trust" type="range" min="0" max="60" step="1" value="2">
+      </label>
+
+      <label class="control" title="Share of honest direct-trust edges that are mutual two-way friendships (A ↔ B) versus one-way trust (A → B).">
+        <span class="control-head">
+          <span class="control-title">Two-way / one-way</span>
+          <output id="mutual-out" for="mutual">50% two-way · 50% one-way</output>
+        </span>
+        <input id="mutual" type="range" min="0" max="100" step="1" value="50">
+      </label>
+
+      <label class="control" title="How strongly honest edges follow hub-and-spoke bias. 0% is a flat horizontal web of trust where every honest node is equally likely to be trusted; 100% routes one-way trust from spokes into a small hub set, while mutual friendships keep both directions.">
+        <span class="control-head">
+          <span class="control-title">Hub-and-spoke / flat</span>
+          <output id="hub-out" for="hub">25% hub-and-spoke</output>
+        </span>
+        <input id="hub" type="range" min="0" max="100" step="1" value="25">
+      </label>
+
+      <div class="control seed-control">
+        <label class="control-head" for="trust-seed">
+          <span class="control-title">Seed</span>
+        </label>
+        <div class="seed-row">
+          <input id="trust-seed" type="number" min="0" max="99999" step="1" value="7" inputmode="numeric">
+          <button id="new-seed" type="button">New seed</button>
+        </div>
+      </div>
+    </form>
+
     <section class="detail-grid">
-      <article class="panel selection-panel" aria-label="Selected node's direct trust">
+      <article class="panel selection-panel" aria-label="Trust view">
         <div class="panel-head-row">
           <h2>Trust view</h2>
           <button id="clear-selection" class="mini-btn" type="button" hidden>Clear selection</button>
+        </div>
+        <div id="trust-view-controls" class="trust-view-controls">
+          <label class="trust-mode-field" for="trust-mode">
+            <span class="field-title">Mode</span>
+            <select id="trust-mode" title="Direct shows only the selected node's outgoing trust. Simple extended trust follows outgoing trust transitively, with hop weight controlling how fast trust fades; 100% per hop gives full unweighted reachability.">
+              <option value="direct">Direct only</option>
+              <option value="extended">Simple extended trust</option>
+            </select>
+          </label>
+          <label id="hop-weight-control" class="trust-weight-field" title="Only shown in Simple extended trust mode. Each hop multiplies trust weight by this percentage, starting at 100% on the selected node. Nodes below 5% weight are hidden; 100% means no decay and full reachability." hidden>
+            <span class="field-head">
+              <span class="field-title">Hop weight</span>
+              <output id="hop-weight-out" for="hop-weight">50% per hop</output>
+            </span>
+            <input id="hop-weight" type="range" min="5" max="100" step="5" value="50">
+          </label>
         </div>
         <div id="selection-body"></div>
       </article>
@@ -148,13 +148,13 @@
         <div id="routing-body"></div>
       </article>
 
-      <article class="panel summary-panel" aria-label="Population and trust totals">
-        <h2>Population &amp; trust totals</h2>
-        <div id="summary-grid" class="summary-grid"></div>
-        <div class="aggregate-block">
-          <h3>Routing control across honest nodes</h3>
-          <div id="aggregate-grid" class="summary-grid aggregate-grid"></div>
-          <p id="aggregate-note" class="panel-note">Each honest node is treated as the local table under the current Trust view. Sybil control is the Sybil share of filled slots across 256 ring buckets; the worst node has the highest share.</p>
+      <article class="panel summary-panel" aria-label="Routing control and population totals">
+        <h2>Routing control across honest nodes</h2>
+        <div id="aggregate-grid" class="summary-grid aggregate-grid"></div>
+        <p id="aggregate-note" class="panel-note">Each honest node is treated as the local table under the current Mode. Sybil control is the Sybil share of filled slots across 256 ring buckets; the worst node has the highest share.</p>
+        <div class="aggregate-block totals-block">
+          <h3>Population &amp; trust totals</h3>
+          <div id="summary-grid" class="summary-grid"></div>
         </div>
       </article>
     </section>
