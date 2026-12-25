@@ -9,6 +9,10 @@
   const SYBIL_MESH_MAX_PAIRS = 30000;
   const EXTENDED_MIN_WEIGHT = 0.05;
   const EXTENDED_EPSILON = 1e-9;
+  const BUCKET_COUNT = 256;
+  const DEFAULT_BUCKET_SIZE = 20;
+  const FULL_RING = 1n << 256n;
+  const HALF_RING = 1n << 255n;
   const TAU = Math.PI * 2;
 
   const HONEST_COLOR = "rgba(45, 95, 139, 0.86)";
@@ -44,7 +48,13 @@
     honestPaneSub: document.getElementById("honest-pane-sub"),
     selectionBody: document.getElementById("selection-body"),
     clearSelection: document.getElementById("clear-selection"),
+    routingBody: document.getElementById("routing-body"),
+    routingContext: document.getElementById("routing-context"),
+    bucketK: document.getElementById("bucket-k"),
+    bucketKOut: document.getElementById("bucket-k-out"),
     summaryGrid: document.getElementById("summary-grid"),
+    aggregateGrid: document.getElementById("aggregate-grid"),
+    aggregateNote: document.getElementById("aggregate-note"),
   };
 
   const ctx = ui.canvas.getContext("2d");
@@ -53,12 +63,17 @@
   let edgeLayerKey = "";
 
   const honestLayoutCache = new Map();
+  let idCache = { key: "", honestIds: [], sybilIds: [] };
+  let bucketRowCache = { key: "", rows: [] };
+  let aggregateCache = { key: "", value: null };
 
   const state = {
     settings: null,
     graph: null,
     honestPositions: [],
     sybilPositions: [],
+    honestIds: [],
+    sybilIds: [],
     creatorTrusters: [],
     creatorTrusterSet: new Set(),
     selected: null,
@@ -550,6 +565,414 @@
     return 0.34 + 0.66 * Math.sqrt(clamp(weight, 0, 1));
   }
 
+  // ---------- node IDs, routing buckets, and table statistics ----------
+
+  function randomBigId(rng) {
+    let value = 0n;
+    for (let i = 0; i < 8; i++) {
+      value = (value << 32n) | BigInt((rng() * 0x100000000) >>> 0);
+    }
+    return value;
+  }
+
+  function ensureIds(settings) {
+    const key = `${settings.seed}|${settings.honest}|${settings.sybilCount}`;
+    if (idCache.key === key) {
+      state.honestIds = idCache.honestIds;
+      state.sybilIds = idCache.sybilIds;
+      return;
+    }
+    const honestRng = makeRng(["honest", "ids", settings.seed]);
+    const honestIds = new Array(settings.honest);
+    for (let i = 0; i < settings.honest; i++) {
+      honestIds[i] = randomBigId(honestRng);
+    }
+    const sybilRng = makeRng(["sybil", "ids", settings.seed]);
+    const sybilIds = new Array(settings.sybilCount);
+    for (let i = 0; i < settings.sybilCount; i++) {
+      sybilIds[i] = randomBigId(sybilRng);
+    }
+    idCache = { key, honestIds, sybilIds };
+    bucketRowCache = { key: "", rows: [] };
+    aggregateCache = { key: "", value: null };
+    state.honestIds = honestIds;
+    state.sybilIds = sybilIds;
+  }
+
+  // Leading zero count of the shorter numeric ring distance, matching the
+  // 256 ring buckets used by the routing table (0..255).
+  function ringBucket(localId, otherId) {
+    if (localId === otherId) return 256;
+    let distance = localId > otherId ? localId - otherId : otherId - localId;
+    if (distance > HALF_RING) distance = FULL_RING - distance;
+    const high = Number(distance >> 224n);
+    if (high !== 0) return Math.clz32(high);
+    const next = Number((distance >> 192n) & 0xffffffffn);
+    if (next !== 0) return 32 + Math.clz32(next);
+    const shifts = [160n, 128n, 96n, 64n, 32n, 0n];
+    for (let i = 0; i < shifts.length; i++) {
+      const part = Number((distance >> shifts[i]) & 0xffffffffn);
+      if (part !== 0) return 64 + i * 32 + Math.clz32(part);
+    }
+    return 256;
+  }
+
+  function honestBucketRows(settings) {
+    ensureIds(settings);
+    const key = `${settings.seed}|${settings.honest}|${settings.sybilCount}`;
+    if (bucketRowCache.key === key) return bucketRowCache.rows;
+    const H = settings.honest;
+    const S = settings.sybilCount;
+    const rows = new Array(H);
+    for (let observer = 0; observer < H; observer++) {
+      const row = new Uint8Array(H - 1 + S);
+      const local = state.honestIds[observer];
+      let p = 0;
+      for (let j = 0; j < H; j++) {
+        if (j === observer) continue;
+        row[p++] = ringBucket(local, state.honestIds[j]);
+      }
+      for (let j = 0; j < S; j++) {
+        row[p++] = ringBucket(local, state.sybilIds[j]);
+      }
+      rows[observer] = row;
+    }
+    bucketRowCache = { key, rows };
+    return rows;
+  }
+
+  function trustWeightsFor(side, index) {
+    if (state.settings.trustMode === "extended") {
+      return computeExtendedTrust({ side, index });
+    }
+    const H = state.settings.honest;
+    const S = state.settings.sybilCount;
+    const honestWeights = new Float64Array(H);
+    const sybilWeights = new Float64Array(S);
+    if (side === "honest") {
+      honestWeights[index] = 1;
+      for (const target of state.graph.outList[index] || []) {
+        honestWeights[target] = 1;
+      }
+      if (S > 0 && state.creatorTrusterSet.has(index)) {
+        sybilWeights[0] = 1;
+      }
+    } else {
+      for (let j = 0; j < S; j++) sybilWeights[j] = 1;
+    }
+    return { honestWeights, sybilWeights };
+  }
+
+  function buildRoutingTable(observerSide, observerIndex, weights, withCells = true) {
+    const settings = state.settings;
+    const H = settings.honest;
+    const S = settings.sybilCount;
+    const K = settings.bucketSize;
+    const buckets = Array.from({ length: BUCKET_COUNT }, () => []);
+
+    // Only nodes with positive trust weight are inserted. Zero-weight nodes
+    // are ignored rather than filling leftover slots by population size.
+    if (observerSide === "honest") {
+      const rows = honestBucketRows(settings);
+      const row = rows[observerIndex];
+      let p = 0;
+      for (let j = 0; j < H; j++) {
+        if (j === observerIndex) continue;
+        const bucket = row[p++];
+        if (weights.honestWeights[j] > 0) buckets[bucket].push(j);
+      }
+      for (let j = 0; j < S; j++) {
+        const bucket = row[p++];
+        if (weights.sybilWeights[j] > 0) buckets[bucket].push(H + j);
+      }
+    } else {
+      const local = state.sybilIds[observerIndex];
+      for (let j = 0; j < H; j++) {
+        if (weights.honestWeights[j] > 0) {
+          buckets[ringBucket(local, state.honestIds[j])].push(j);
+        }
+      }
+      for (let j = 0; j < S; j++) {
+        if (j === observerIndex) continue;
+        if (weights.sybilWeights[j] > 0) {
+          buckets[ringBucket(local, state.sybilIds[j])].push(H + j);
+        }
+      }
+    }
+
+    const weightOf = (global) =>
+      global < H
+        ? weights.honestWeights[global]
+        : weights.sybilWeights[global - H];
+    const idOf = (global) =>
+      global < H ? state.honestIds[global] : state.sybilIds[global - H];
+
+    const cells = withCells ? new Array(BUCKET_COUNT) : null;
+    let filled = 0;
+    let honestSlots = 0;
+    let sybilSlots = 0;
+    let emptyBuckets = 0;
+    let sybilOnlyBuckets = 0;
+    let capturedBuckets = 0;
+    let honestBuckets = 0;
+    let noHonestBuckets = 0;
+
+    for (let bucket = 0; bucket < BUCKET_COUNT; bucket++) {
+      const list = buckets[bucket];
+      if (list.length === 0) {
+        emptyBuckets++;
+        noHonestBuckets++;
+        if (withCells) {
+          cells[bucket] = { bucket, honest: 0, sybil: 0, size: 0 };
+        }
+        continue;
+      }
+      if (list.length > K) {
+        list.sort((a, b) => {
+          const wa = weightOf(a);
+          const wb = weightOf(b);
+          if (wa !== wb) return wb - wa;
+          const ia = idOf(a);
+          const ib = idOf(b);
+          return ia < ib ? -1 : ia > ib ? 1 : 0;
+        });
+      }
+      const take = Math.min(K, list.length);
+      let hSlots = 0;
+      let sSlots = 0;
+      for (let i = 0; i < take; i++) {
+        if (list[i] < H) hSlots++;
+        else sSlots++;
+      }
+      filled += take;
+      honestSlots += hSlots;
+      sybilSlots += sSlots;
+      if (hSlots > 0) honestBuckets++;
+      else {
+        noHonestBuckets++;
+        sybilOnlyBuckets++;
+        if (sSlots === K) capturedBuckets++;
+      }
+      if (withCells) {
+        cells[bucket] = { bucket, honest: hSlots, sybil: sSlots, size: take };
+      }
+    }
+
+    return {
+      cells,
+      filled,
+      honestSlots,
+      sybilSlots,
+      sybilShare: filled > 0 ? sybilSlots / filled : 0,
+      emptyBuckets,
+      sybilOnlyBuckets,
+      capturedBuckets,
+      honestBuckets,
+      noHonestBuckets,
+    };
+  }
+
+  function getAggregateStats() {
+    ensureIds(state.settings);
+    const key = `${state.graphVersion}|${state.settings.trustMode}|${state.settings.hopWeightPct}|${state.settings.bucketSize}`;
+    if (aggregateCache.key === key) return aggregateCache.value;
+    const H = state.settings.honest;
+    const shares = [];
+    let totalShare = 0;
+    let totalSybilOnly = 0;
+    let affectedNodes = 0;
+    let worstShare = { share: -1, index: 0, sybilOnly: 0, populated: 0 };
+    let worstSybilOnly = { sybilOnly: -1, index: 0, populated: 0, share: 0 };
+
+    for (let observer = 0; observer < H; observer++) {
+      const weights = trustWeightsFor("honest", observer);
+      const table = buildRoutingTable("honest", observer, weights, false);
+      const populated = BUCKET_COUNT - table.emptyBuckets;
+      shares.push(table.sybilShare);
+      totalShare += table.sybilShare;
+      totalSybilOnly += table.sybilOnlyBuckets;
+      if (table.sybilSlots > 0) affectedNodes++;
+
+      if (
+        table.sybilShare > worstShare.share + 1e-9 ||
+        (Math.abs(table.sybilShare - worstShare.share) <= 1e-9 &&
+          table.sybilOnlyBuckets > worstShare.sybilOnly)
+      ) {
+        worstShare = {
+          share: table.sybilShare,
+          index: observer,
+          sybilOnly: table.sybilOnlyBuckets,
+          populated,
+        };
+      }
+      if (
+        table.sybilOnlyBuckets > worstSybilOnly.sybilOnly ||
+        (table.sybilOnlyBuckets === worstSybilOnly.sybilOnly &&
+          table.sybilShare > worstSybilOnly.share + 1e-9)
+      ) {
+        worstSybilOnly = {
+          sybilOnly: table.sybilOnlyBuckets,
+          index: observer,
+          populated,
+          share: table.sybilShare,
+        };
+      }
+    }
+
+    shares.sort((a, b) => a - b);
+    const mid = Math.floor(H / 2);
+    const medianShare =
+      H % 2 === 1 ? shares[mid] : (shares[mid - 1] + shares[mid]) / 2;
+
+    const value = {
+      totalHonest: H,
+      avgSybilShare: H > 0 ? totalShare / H : 0,
+      medianSybilShare: medianShare,
+      avgSybilOnlyBuckets: H > 0 ? totalSybilOnly / H : 0,
+      worstShare,
+      worstSybilOnly,
+      affectedNodes,
+    };
+    aggregateCache = { key, value };
+    return value;
+  }
+
+  function renderRoutingPanel() {
+    const selected = state.selected;
+    const settings = state.settings;
+    const K = settings.bucketSize;
+    if (!selected) {
+      ui.routingContext.textContent = "";
+      ui.routingBody.innerHTML =
+        `<p class="routing-empty">Select any node to build its internal routing table under the current trust view. Each of the ${BUCKET_COUNT} ring buckets holds up to K=${K} nodes. Only nodes with positive trust weight are inserted; the local node is assumed to eventually hear from every such node, and each bucket is ranked by trust weight with ties broken by node ID.</p>`;
+      return;
+    }
+
+    const weights = trustWeightsFor(selected.side, selected.index);
+    const table = buildRoutingTable(selected.side, selected.index, weights, true);
+    const label =
+      selected.side === "honest"
+        ? `H${padHonest(selected.index)}`
+        : `S${padSybil(selected.index)}`;
+    const modeLabel =
+      settings.trustMode === "extended"
+        ? `${settings.hopWeightPct}% per hop`
+        : "direct";
+    ui.routingContext.textContent = `local ${label} · ${modeLabel} · K=${K}`;
+
+    const populated = BUCKET_COUNT - table.emptyBuckets;
+    const sybilPct =
+      table.filled > 0 ? Math.round(table.sybilShare * 100) : 0;
+    const cellsHtml = table.cells
+      .map((cell) => {
+        let cls = "bucket-cell";
+        let style = "";
+        if (cell.size === 0) {
+          cls += " empty";
+        } else if (cell.honest === 0) {
+          cls += cell.sybil === K ? " sybil-only captured" : " sybil-only";
+        } else if (cell.sybil === 0) {
+          cls += " honest";
+        } else {
+          cls += " mixed";
+          const share = Math.round((cell.honest / cell.size) * 100);
+          style = ` style="--honest-share:${share}%"`;
+        }
+        const title =
+          cell.size === 0
+            ? `Bucket ${cell.bucket}: empty`
+            : `Bucket ${cell.bucket}: ${cell.honest} honest · ${cell.sybil} Sybil · ${cell.size}/${K} slots`;
+        return `<span class="${cls}" title="${title}"${style}></span>`;
+      })
+      .join("");
+
+    const weightNote =
+      settings.trustMode === "extended"
+        ? `Extended weights use ${settings.hopWeightPct}% per hop with a 5% floor; unreached nodes are ignored.`
+        : "Direct weights are 100% for directly trusted nodes and 0% otherwise; zero-weight nodes are ignored.";
+
+    const honestSummary =
+      populated === 0
+        ? "No positive-weight nodes to place in buckets"
+        : table.honestBuckets === populated
+          ? `All ${populated} populated buckets include honest nodes`
+          : `${table.honestBuckets} of ${populated} populated buckets include honest nodes`;
+
+    ui.routingBody.innerHTML = `
+      <div class="routing-main">
+        <span>Sybil-only buckets (no honest)</span>
+        <strong>${table.sybilOnlyBuckets} / ${populated}</strong>
+        <span class="routing-main-label">${honestSummary}</span>
+        <small>${formatCount(table.capturedBuckets)} captured (all ${K} Sybil) · ${formatCount(table.emptyBuckets)} empty buckets not counted</small>
+      </div>
+      <div class="routing-stats">
+        <div class="routing-stat"><span>Sybil slots</span><strong>${formatCount(table.sybilSlots)} / ${formatCount(table.filled)} (${sybilPct}%)</strong></div>
+        <div class="routing-stat"><span>Populated buckets</span><strong>${formatCount(populated)} / ${BUCKET_COUNT}</strong></div>
+        <div class="routing-stat"><span>Populated with honest</span><strong>${formatCount(table.honestBuckets)} / ${formatCount(populated)}</strong></div>
+        <div class="routing-stat"><span>Captured buckets</span><strong>${formatCount(table.capturedBuckets)}</strong></div>
+      </div>
+      <div class="bucket-grid-wrap">
+        <div class="bucket-grid" role="img" aria-label="${table.sybilOnlyBuckets} of ${populated} populated buckets contain only Sybils; ${table.emptyBuckets} buckets are empty.">${cellsHtml}</div>
+        <div class="bucket-grid-legend">
+          <span><i class="bucket-swatch empty"></i>empty</span>
+          <span><i class="bucket-swatch honest"></i>honest</span>
+          <span><i class="bucket-swatch mixed"></i>mixed</span>
+          <span><i class="bucket-swatch sybil-only"></i>Sybil-only</span>
+          <span><i class="bucket-swatch captured"></i>captured</span>
+        </div>
+      </div>
+      <p class="routing-note">Only positive-weight nodes are inserted. Assumes ${label} eventually hears from every such node and fills each bucket by highest trust weight, ties by node ID. ${weightNote}</p>`;
+  }
+
+  function renderAggregateStats() {
+    const agg = getAggregateStats();
+    const settings = state.settings;
+    const pct = (value) => `${Math.round(value * 100)}%`;
+    const cards = [
+      {
+        label: "Average Sybil control",
+        value: pct(agg.avgSybilShare),
+        note: `mean across ${agg.totalHonest} honest nodes`,
+      },
+      {
+        label: "Median / majority",
+        value: pct(agg.medianSybilShare),
+        note: "typical honest node",
+      },
+      {
+        label: "Worst honest node",
+        value: pct(agg.worstShare.share),
+        note: `H${padHonest(agg.worstShare.index)} · ${formatCount(agg.worstShare.sybilOnly)} Sybil-only`,
+      },
+      {
+        label: "Avg Sybil-only buckets",
+        value: agg.avgSybilOnlyBuckets.toFixed(1),
+        note: "populated buckets with no honest",
+      },
+      {
+        label: "Worst Sybil-only buckets",
+        value: `${agg.worstSybilOnly.sybilOnly}`,
+        note: `H${padHonest(agg.worstSybilOnly.index)} · ${agg.worstSybilOnly.populated} populated`,
+      },
+      {
+        label: "Honest nodes with Sybil slots",
+        value: `${agg.affectedNodes} / ${agg.totalHonest}`,
+        note: "any Sybil in local table",
+      },
+    ];
+    ui.aggregateGrid.innerHTML = cards
+      .map(
+        (card) => `
+          <div class="metric">
+            <span>${card.label}</span>
+            <strong>${card.value}</strong>
+            <small>${card.note}</small>
+          </div>`,
+      )
+      .join("");
+    ui.aggregateNote.textContent = `Each honest node is treated as the local table under the current Trust view. Only positive-weight nodes are inserted. Sybil control is the Sybil share of filled slots across 256 ring buckets with K=${settings.bucketSize}; the worst node has the highest share.`;
+  }
+
   // Deterministic Fruchterman-Reingold-style layout inside the normalised
   // pane (0..1). Trust edges act as springs, every pair of nodes repels, and
   // positions stay inside the right-hand pane.
@@ -712,6 +1135,7 @@
     const smooth = ui.smooth.checked;
     const trustMode = ui.trustMode.value === "extended" ? "extended" : "direct";
     const hopWeightPct = clampInt(ui.hopWeight.value, 5, 100, 50);
+    const bucketSize = clampInt(ui.bucketK.value, 1, 64, DEFAULT_BUCKET_SIZE);
     return {
       seed,
       honest,
@@ -724,6 +1148,7 @@
       smooth,
       trustMode,
       hopWeightPct,
+      bucketSize,
     };
   }
 
@@ -1462,6 +1887,10 @@
     ui.hopWeight.disabled = !extended;
     ui.hopWeightControl.classList.toggle("is-disabled", !extended);
     ui.hopWeightOut.textContent = `${settings.hopWeightPct}% per hop`;
+    if (Number(ui.bucketK.value) !== settings.bucketSize) {
+      ui.bucketK.value = String(settings.bucketSize);
+    }
+    ui.bucketKOut.textContent = String(settings.bucketSize);
     ui.creatorTrust.max = String(settings.honest);
     ui.creatorTrust.disabled = settings.sybilCount === 0;
     if (Number(ui.creatorTrust.value) !== settings.creatorRequested) {
@@ -1557,6 +1986,8 @@
           </div>`,
       )
       .join("");
+
+    renderAggregateStats();
   }
 
   function chipHtml(side, index, kind, symbol, title) {
@@ -1931,6 +2362,7 @@
     state.creatorTrusters = creatorTrusters;
     state.creatorTrusterSet = new Set(creatorTrusters);
     state.graphVersion++;
+    ensureIds(settings);
 
     if (previousSeed !== null && previousSeed !== settings.seed) {
       state.selected = null;
@@ -1949,6 +2381,7 @@
     syncControlOutputs(settings);
     renderStaticInfo();
     renderSelection();
+    renderRoutingPanel();
     draw();
   }
 
@@ -1967,8 +2400,23 @@
     }
     state.settings = { ...state.settings, trustMode, hopWeightPct };
     syncControlOutputs(state.settings);
+    renderStaticInfo();
     renderSelection();
+    renderRoutingPanel();
     draw();
+  }
+
+  function updateBucketK() {
+    if (!state.settings) {
+      rebuild();
+      return;
+    }
+    const bucketSize = clampInt(ui.bucketK.value, 1, 64, DEFAULT_BUCKET_SIZE);
+    if (state.settings.bucketSize === bucketSize) return;
+    state.settings = { ...state.settings, bucketSize };
+    syncControlOutputs(state.settings);
+    renderRoutingPanel();
+    renderAggregateStats();
   }
 
   function selectNode(side, index) {
@@ -1977,6 +2425,7 @@
     if (side === "sybil" && (index < 0 || index >= state.settings.sybilCount)) return;
     state.selected = { side, index };
     renderSelection();
+    renderRoutingPanel();
     draw();
   }
 
@@ -1984,6 +2433,7 @@
     if (!state.selected) return;
     state.selected = null;
     renderSelection();
+    renderRoutingPanel();
     draw();
   }
 
@@ -2031,6 +2481,7 @@
   ui.smooth.addEventListener("change", rebuild);
   ui.trustMode.addEventListener("change", updateTrustView);
   ui.hopWeight.addEventListener("input", updateTrustView);
+  ui.bucketK.addEventListener("input", updateBucketK);
   ui.seed.addEventListener("change", rebuild);
   ui.seed.addEventListener("keydown", (event) => {
     if (event.key === "Enter") {

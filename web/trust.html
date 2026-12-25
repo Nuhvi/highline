@@ -129,16 +129,33 @@
     <section class="detail-grid">
       <article class="panel selection-panel" aria-label="Selected node's direct trust">
         <div class="panel-head-row">
-          <h2>Direct trust</h2>
+          <h2>Trust view</h2>
           <button id="clear-selection" class="mini-btn" type="button" hidden>Clear selection</button>
         </div>
         <div id="selection-body"></div>
       </article>
 
+      <article class="panel routing-panel" aria-label="Selected node routing table">
+        <div class="panel-head-row">
+          <h2>Routing table</h2>
+          <span id="routing-context" class="routing-context"></span>
+        </div>
+        <label class="routing-k-row" title="Bucket capacity K: maximum number of nodes retained in each ring bucket. Changing K re-ranks the selected table and all aggregate statistics without changing the trust graph.">
+          <span>K / bucket</span>
+          <input id="bucket-k" type="range" min="1" max="64" step="1" value="20">
+          <output id="bucket-k-out" for="bucket-k">20</output>
+        </label>
+        <div id="routing-body"></div>
+      </article>
+
       <article class="panel summary-panel" aria-label="Population and trust totals">
         <h2>Population &amp; trust totals</h2>
         <div id="summary-grid" class="summary-grid"></div>
-        <p class="panel-note">Direct trust only. Every honest node trusts at least one other, and S001 is the Sybil creator. No roots, anchors, flow, buckets, or transitive calculations yet.</p>
+        <div class="aggregate-block">
+          <h3>Routing control across honest nodes</h3>
+          <div id="aggregate-grid" class="summary-grid aggregate-grid"></div>
+          <p id="aggregate-note" class="panel-note">Each honest node is treated as the local table under the current Trust view. Sybil control is the Sybil share of filled slots across 256 ring buckets; the worst node has the highest share.</p>
+        </div>
       </article>
     </section>
   </div>
