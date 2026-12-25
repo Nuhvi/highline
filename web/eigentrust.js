@@ -3,7 +3,7 @@
 
   const SEED = 7;
   const HONEST_MIN = 10;
-  const HONEST_MAX = 200;
+  const HONEST_MAX = 2000;
   // Non-linear ladder so the slider stays usable at ×1 while reaching ×1,000
   // (10,000 Sybil identities with 10 honest nodes).
   const MULT_STEPS = [
@@ -190,6 +190,7 @@
     resultCache: new Map(),
     aggregateCache: { key: "", value: null },
     averageWeightsCache: { key: "", weights: null },
+    solveGraph: null,
   };
 
   // ---------- deterministic randomness ----------
@@ -1093,6 +1094,32 @@
     return seeds.length > 0 ? seeds.join(",") : "none";
   }
 
+  function solveGraphFor(graph) {
+    if (state.solveGraph && state.solveGraph.graph === graph) {
+      return state.solveGraph;
+    }
+    const N = graph.N;
+    const offsets = new Int32Array(N + 1);
+    let total = 0;
+    for (let u = 0; u < N; u++) {
+      total += graph.outList[u].length;
+      offsets[u + 1] = total;
+    }
+    const to = new Int32Array(total);
+    const normWeight = new Float64Array(total);
+    for (let u = 0; u < N; u++) {
+      const edges = graph.outList[u];
+      const sum = graph.outSum[u];
+      const base = offsets[u];
+      for (let k = 0; k < edges.length; k++) {
+        to[base + k] = edges[k].to;
+        normWeight[base + k] = sum > 0 ? edges[k].weight / sum : 0;
+      }
+    }
+    state.solveGraph = { graph, offsets, to, normWeight };
+    return state.solveGraph;
+  }
+
   function rawSolveForSeeds(seeds) {
     const key = seedKey(seeds);
     const cached = state.rawSolveCache.get(key);
@@ -1101,6 +1128,11 @@
     const settings = state.settings;
     const N = graph.N;
     const alpha = settings.alphaPct / 100;
+    const oneMinusAlpha = 1 - alpha;
+    const flat = solveGraphFor(graph);
+    const offsets = flat.offsets;
+    const edgeTo = flat.to;
+    const edgeNorm = flat.normWeight;
     const p = new Float64Array(N);
     if (seeds.length === 0) {
       const share = N > 0 ? 1 / N : 0;
@@ -1119,15 +1151,15 @@
       for (let u = 0; u < N; u++) {
         const xu = x[u];
         if (!(xu > 0)) continue;
-        const su = graph.outSum[u];
-        if (su > 0) {
-          const factor = ((1 - alpha) * xu) / su;
-          const edges = graph.outList[u];
-          for (let k = 0; k < edges.length; k++) {
-            nx[edges[k].to] += factor * edges[k].weight;
+        const start = offsets[u];
+        const end = offsets[u + 1];
+        if (end > start) {
+          const factor = oneMinusAlpha * xu;
+          for (let k = start; k < end; k++) {
+            nx[edgeTo[k]] += factor * edgeNorm[k];
           }
         } else {
-          const factor = (1 - alpha) * xu;
+          const factor = oneMinusAlpha * xu;
           for (let j = 0; j < N; j++) nx[j] += factor * p[j];
         }
       }
@@ -1618,30 +1650,44 @@
         }
       }
     }
-    const norms = new Float64Array(H);
+    const viewGroups = new Map();
     for (let i = 0; i < H; i++) {
-      let sumSq = 0;
-      const w = views[i].weights;
-      for (let j = 0; j < N; j++) sumSq += w[j] * w[j];
-      norms[i] = Math.sqrt(sumSq);
+      const view = views[i];
+      let group = viewGroups.get(view);
+      if (!group) {
+        let sumSq = 0;
+        const w = view.weights;
+        for (let j = 0; j < N; j++) sumSq += w[j] * w[j];
+        group = {
+          weights: w,
+          count: 0,
+          norm: Math.sqrt(sumSq),
+        };
+        viewGroups.set(view, group);
+      }
+      group.count++;
     }
+    const groups = Array.from(viewGroups.values());
     let agreementSum = 0;
     let agreementPairs = 0;
-    for (let i = 0; i < H; i++) {
-      for (let j = i + 1; j < H; j++) {
-        const denom = norms[i] * norms[j];
-        if (!(denom > 0)) continue;
-        if (views[i] === views[j]) {
-          agreementSum += 1;
-          agreementPairs++;
-          continue;
-        }
-        const a = views[i].weights;
-        const b = views[j].weights;
+    for (let a = 0; a < groups.length; a++) {
+      const ga = groups[a];
+      if (!(ga.norm > 0)) continue;
+      if (ga.count > 1) {
+        const pairs = (ga.count * (ga.count - 1)) / 2;
+        agreementSum += pairs;
+        agreementPairs += pairs;
+      }
+      for (let b = a + 1; b < groups.length; b++) {
+        const gb = groups[b];
+        if (!(gb.norm > 0)) continue;
+        const pairs = ga.count * gb.count;
+        const aWeights = ga.weights;
+        const bWeights = gb.weights;
         let dot = 0;
-        for (let k = 0; k < N; k++) dot += a[k] * b[k];
-        agreementSum += dot / denom;
-        agreementPairs++;
+        for (let k = 0; k < N; k++) dot += aWeights[k] * bWeights[k];
+        agreementSum += pairs * (dot / (ga.norm * gb.norm));
+        agreementPairs += pairs;
       }
     }
     const worstCurrentTable =
@@ -1932,7 +1978,6 @@
     edgeLayer.height = pixelHeight;
     edgeCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
     edgeCtx.clearRect(0, 0, width, height);
-    if (state.settings.mode === "open") return;
     const graph = state.graph;
     const maxW = Math.max(0.001, graph.maxWeight);
     let edges = [];
@@ -2181,12 +2226,11 @@
       return;
     }
     const global = selectedGlobal;
-    const trustMode = state.settings.mode !== "open";
-    const seeds = trustMode ? state.nodeSeeds[global] || [] : [];
-    if (trustMode) drawSelectedNodeEdges(global, geo);
+    const seeds = state.nodeSeeds[global] || [];
+    drawSelectedNodeEdges(global, geo);
     drawSideNodes("honest", geo, scoreWeights);
     drawSideNodes("sybil", geo, scoreWeights);
-    if (trustMode) drawSeedRings(seeds, geo);
+    drawSeedRings(seeds, geo);
     drawLabelsFor([global, ...seeds], geo);
     drawSelectionOverlay(selected, geo);
   }
@@ -2743,7 +2787,40 @@
         : '<span class="more-note">No protocol seeds</span>';
   }
 
+  let scheduledUpdate = null;
+
+  function cancelScheduledUpdate() {
+    if (scheduledUpdate !== null) {
+      clearTimeout(scheduledUpdate);
+      scheduledUpdate = null;
+    }
+  }
+
+  function scheduleUpdate(fn, delay) {
+    cancelScheduledUpdate();
+    scheduledUpdate = setTimeout(() => {
+      scheduledUpdate = null;
+      fn();
+    }, delay);
+  }
+
+  function previewControlOutputs() {
+    syncControlOutputs(readSettings());
+  }
+
+  function bindLiveRange(input, update) {
+    input.addEventListener("input", () => {
+      previewControlOutputs();
+      scheduleUpdate(update, 140);
+    });
+    input.addEventListener("change", () => {
+      previewControlOutputs();
+      scheduleUpdate(update, 0);
+    });
+  }
+
   function rebuild() {
+    cancelScheduledUpdate();
     const settings = readSettings();
     const protocolSeeds = chooseProtocolSeeds(
       settings.honest,
@@ -2802,6 +2879,7 @@
   }
 
   function updateAlpha() {
+    cancelScheduledUpdate();
     if (!state.settings) return rebuild();
     const alphaPct = clampInt(ui.alpha.value, 1, 100, ALPHA_DEFAULT);
     if (state.settings.alphaPct === alphaPct) return;
@@ -2815,6 +2893,7 @@
   }
 
   function updateMinSupport() {
+    cancelScheduledUpdate();
     if (!state.settings) return rebuild();
     const minSupportPct = clampInt(ui.minSupport.value, 0, 50, 1);
     if (state.settings.minSupportPct === minSupportPct) return;
@@ -2887,12 +2966,12 @@
     ui.pe,
     ui.d,
     ui.n,
+    ui.bucketK,
   ]) {
-    input.addEventListener("input", rebuild);
+    bindLiveRange(input, rebuild);
   }
-  ui.alpha.addEventListener("input", updateAlpha);
-  ui.bucketK.addEventListener("input", rebuild);
-  ui.minSupport.addEventListener("input", updateMinSupport);
+  bindLiveRange(ui.alpha, updateAlpha);
+  bindLiveRange(ui.minSupport, updateMinSupport);
   ui.scoreMode.addEventListener("change", rebuild);
   for (const input of ui.topologyPresetInputs) {
     input.addEventListener("change", () => {
@@ -2908,18 +2987,18 @@
       rebuild();
     });
   }
-  ui.hub.addEventListener("input", rebuild);
-  ui.infiltration.addEventListener("input", rebuild);
-  ui.reciprocity.addEventListener("input", rebuild);
+  bindLiveRange(ui.hub, rebuild);
+  bindLiveRange(ui.infiltration, rebuild);
+  bindLiveRange(ui.reciprocity, rebuild);
   ui.arrivalPreset.addEventListener("change", () => {
     if (ui.arrivalPreset.value === "early") ui.sybilArrival.value = "0";
     else if (ui.arrivalPreset.value === "mixed") ui.sybilArrival.value = "50";
     else if (ui.arrivalPreset.value === "late") ui.sybilArrival.value = "100";
     rebuild();
   });
-  ui.sybilArrival.addEventListener("input", rebuild);
+  bindLiveRange(ui.sybilArrival, rebuild);
   ui.combineMethod.addEventListener("change", rebuild);
-  ui.trustWeight.addEventListener("input", rebuild);
+  bindLiveRange(ui.trustWeight, rebuild);
 
   for (const input of ui.presetInputs) {
     input.addEventListener("change", () => {

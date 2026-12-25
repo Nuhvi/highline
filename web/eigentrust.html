@@ -23,12 +23,12 @@
       </div>
 
       <form id="trust-controls" class="controls" autocomplete="off" onsubmit="return false">
-        <label class="control" title="Number of honest identities in the network.">
+        <label class="control" title="Number of honest identities in the network (up to 2,000; large networks take longer to recompute).">
           <span class="control-head">
             <span class="control-title">Honest nodes</span>
             <output id="honest-count-out" for="honest-count">120 nodes</output>
           </span>
-          <input id="honest-count" type="range" min="10" max="200" step="1" value="120">
+          <input id="honest-count" type="range" min="10" max="2000" step="1" value="120">
         </label>
 
         <label class="control" title="Sybil identities per honest identity — one Sybil entity pretending to be honest. The slider steps up non-linearly from ×0 to ×1,000 (capped at 10,000 Sybil identities). Sybils spend trust only inside their own cluster.">
@@ -294,8 +294,8 @@
             <span><i class="legend-dot sybil"></i>Sybil (pretending honest)</span>
             <span><i class="legend-seed"></i>selected node's seeds</span>
             <span title="Node opacity shows EigenTrust score relative to the strongest node: opaque = strongly trusted, faint = unreached or below the support cutoff. With a node selected, opacity uses that node's personalized view; with none selected, it uses the average across honest observers."><i class="legend-dot opacity-key"></i>opacity = EigenTrust score</span>
-            <span><i class="legend-line one-way"></i>honest local trust</span>
-            <span><i class="legend-line sybil"></i>Sybil local trust</span>
+            <span title="Line width and opacity scale with local edge weight; select a node to see its outgoing weighted edges and exact numbers in the inspector."><i class="legend-line one-way"></i>honest local trust</span>
+            <span title="Line width and opacity scale with local edge weight; select a node to see its outgoing weighted edges and exact numbers in the inspector."><i class="legend-line sybil"></i>Sybil local trust</span>
           </div>
         </div>
 
