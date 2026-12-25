@@ -189,6 +189,7 @@
     rawSolveCache: new Map(),
     resultCache: new Map(),
     aggregateCache: { key: "", value: null },
+    averageWeightsCache: { key: "", weights: null },
   };
 
   // ---------- deterministic randomness ----------
@@ -1207,6 +1208,37 @@
     return resultForNode(global);
   }
 
+  function averageHonestWeights() {
+    const settings = state.settings;
+    const graph = state.graph;
+    const key = `${state.graphVersion}|${settings.mode}|${settings.alphaPct}|${settings.minSupportPct}|${settings.combineMethod}|${settings.trustWeightPct}|${settings.sybilArrivalPct}`;
+    if (
+      state.averageWeightsCache.key === key &&
+      state.averageWeightsCache.weights
+    ) {
+      return state.averageWeightsCache.weights;
+    }
+    const N = graph.N;
+    const H = graph.H;
+    const avg = new Float64Array(N);
+    if (H > 0) {
+      for (let i = 0; i < H; i++) {
+        const w = weightsForNode(i).weights;
+        for (let j = 0; j < N; j++) avg[j] += w[j];
+      }
+      let max = 0;
+      for (let j = 0; j < N; j++) {
+        avg[j] /= H;
+        if (avg[j] > max) max = avg[j];
+      }
+      if (max > 0) {
+        for (let j = 0; j < N; j++) avg[j] /= max;
+      }
+    }
+    state.averageWeightsCache = { key, weights: avg };
+    return avg;
+  }
+
   // ---------- routing table and attack analysis ----------
 
   function bucketSybilCapacity(bucket, K) {
@@ -1477,6 +1509,7 @@
     state.rawSolveCache = new Map();
     state.resultCache = new Map();
     state.aggregateCache = { key: "", value: null };
+    state.averageWeightsCache = { key: "", weights: null };
   }
 
   function getAggregateStats() {
@@ -1988,42 +2021,43 @@
     }
   }
 
-  function drawSideNodes(side, geo, highlight) {
+  function eigenTrustNodeAlpha(weight) {
+    if (!(weight > 0)) return 0.07;
+    return 0.1 + 0.9 * Math.sqrt(Math.min(1, weight));
+  }
+
+  function drawSideNodes(side, geo, weights) {
     const settings = state.settings;
     const count = side === "honest" ? settings.honest : settings.sybilCount;
     if (count === 0) return;
     const positions =
       side === "honest" ? state.honestPositions : state.sybilPositions;
     const radius = side === "honest" ? geo.honestRadius : geo.sybilRadius;
-    const fullColor = side === "honest" ? HONEST_COLOR : SYBIL_COLOR;
-    const fadeColor = side === "honest" ? HONEST_FADE : SYBIL_FADE;
+    const color = side === "honest" ? HONEST_COLOR : SYBIL_COLOR;
     const offset = side === "honest" ? 0 : settings.honest;
-    if (!highlight) {
-      ctx.fillStyle = fullColor;
+    const bins = new Map();
+    for (let i = 0; i < count; i++) {
+      const alpha =
+        Math.round(eigenTrustNodeAlpha(weights[offset + i]) * 50) / 50;
+      let points = bins.get(alpha);
+      if (!points) {
+        points = [];
+        bins.set(alpha, points);
+      }
+      const p = projectPoint(side, positions[i], geo);
+      points.push(p.x, p.y);
+    }
+    ctx.save();
+    ctx.fillStyle = color;
+    for (const [alpha, points] of bins) {
+      ctx.globalAlpha = alpha;
       ctx.beginPath();
-      for (let i = 0; i < count; i++) {
-        const p = projectPoint(side, positions[i], geo);
-        addCircle(ctx, p.x, p.y, radius);
+      for (let k = 0; k < points.length; k += 2) {
+        addCircle(ctx, points[k], points[k + 1], radius);
       }
       ctx.fill();
-      return;
     }
-    ctx.fillStyle = fadeColor;
-    ctx.beginPath();
-    for (let i = 0; i < count; i++) {
-      if (highlight.has(offset + i)) continue;
-      const p = projectPoint(side, positions[i], geo);
-      addCircle(ctx, p.x, p.y, radius);
-    }
-    ctx.fill();
-    ctx.fillStyle = fullColor;
-    ctx.beginPath();
-    for (let i = 0; i < count; i++) {
-      if (!highlight.has(offset + i)) continue;
-      const p = projectPoint(side, positions[i], geo);
-      addCircle(ctx, p.x, p.y, radius);
-    }
-    ctx.fill();
+    ctx.restore();
   }
 
   function drawSeedRings(seeds, geo) {
@@ -2135,18 +2169,23 @@
     ctx.restore();
 
     const selected = state.selected;
+    const selectedGlobal = selected
+      ? globalIndex(selected.side, selected.index)
+      : null;
+    const scoreWeights = selected
+      ? weightsForNode(selectedGlobal).weights
+      : averageHonestWeights();
     if (!selected) {
-      drawSideNodes("honest", geo, null);
-      drawSideNodes("sybil", geo, null);
+      drawSideNodes("honest", geo, scoreWeights);
+      drawSideNodes("sybil", geo, scoreWeights);
       return;
     }
-    const global = globalIndex(selected.side, selected.index);
+    const global = selectedGlobal;
     const trustMode = state.settings.mode !== "open";
     const seeds = trustMode ? state.nodeSeeds[global] || [] : [];
-    const highlight = new Set([global, ...seeds]);
     if (trustMode) drawSelectedNodeEdges(global, geo);
-    drawSideNodes("honest", geo, highlight);
-    drawSideNodes("sybil", geo, highlight);
+    drawSideNodes("honest", geo, scoreWeights);
+    drawSideNodes("sybil", geo, scoreWeights);
     if (trustMode) drawSeedRings(seeds, geo);
     drawLabelsFor([global, ...seeds], geo);
     drawSelectionOverlay(selected, geo);
@@ -2424,10 +2463,12 @@
       ui.selectionBody.innerHTML = `
         <p class="selection-empty">
           Click any node to inspect its seed policy, seed set, local weighted
-          trust edges, and its personalized EigenTrust view. Every mode uses
-          EigenTrust with per-node seeds; Mode only changes how local trust
-          weights are defined (explicit trust, service observations, or a
-          combination).
+          trust edges, and its personalized EigenTrust view. Canvas node opacity
+          shows EigenTrust score: with a node selected it uses that node's
+          personalized view, otherwise it shows the average across honest
+          observers. Every mode uses EigenTrust with per-node seeds; Mode only
+          changes how local trust weights are defined (explicit trust, service
+          observations, or a combination).
         </p>`;
       return;
     }
@@ -2752,7 +2793,7 @@
     }
     ui.canvas.setAttribute(
       "aria-label",
-      `${settings.mode} trust network: ${formatCount(settings.honest)} honest nodes on top and ${formatCount(settings.sybilCount)} Sybil nodes below.`,
+      `${settings.mode} trust network: ${formatCount(settings.honest)} honest nodes on top and ${formatCount(settings.sybilCount)} Sybil nodes below. Node opacity encodes EigenTrust score; select a node to see its personalized view.`,
     );
     renderQualityPanel();
     renderSelection();
@@ -2780,6 +2821,7 @@
     state.settings = { ...state.settings, minSupportPct };
     state.resultCache = new Map();
     state.aggregateCache = { key: "", value: null };
+    state.averageWeightsCache = { key: "", weights: null };
     syncControlOutputs(state.settings);
     renderQualityPanel();
     renderSelection();

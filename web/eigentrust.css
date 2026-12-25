@@ -342,6 +342,10 @@ button {
   background: rgba(45, 95, 139, 0.86);
 }
 
+.legend-dot.opacity-key {
+  background: linear-gradient(90deg, rgba(23, 23, 19, 0.12), rgba(23, 23, 19, 0.9));
+}
+
 .legend-creator {
   display: inline-block;
   width: 9px;
