@@ -44,11 +44,11 @@
       <div class="split-head">
         <div class="pane-head sybil">
           <h2>Sybil cluster</h2>
-          <p id="sybil-pane-sub">180 nodes · one entity · complete mutual trust</p>
+          <p id="sybil-pane-sub">360 nodes · one entity · complete mutual trust</p>
         </div>
         <div class="pane-head honest">
           <h2>Honest web of trust</h2>
-          <p id="honest-pane-sub">60 nodes · 6 hubs · direct trust edges</p>
+          <p id="honest-pane-sub">120 nodes · 12 hubs · direct trust edges</p>
         </div>
       </div>
 
@@ -59,44 +59,57 @@
 
 
     <form id="trust-controls" class="controls" autocomplete="off" onsubmit="return false">
+      <div class="preset-strip">
+        <label class="preset-field" for="scenario-preset">
+          <span class="field-title">Scenario preset</span>
+          <select id="scenario-preset" title="Load a realistic trust-graph scenario. Any manual slider change switches the preset to Custom.">
+            <option value="open">Open community</option>
+            <option value="insular">Insular / reciprocal</option>
+            <option value="hostile">Hostile / naive</option>
+            <option value="custom">Custom</option>
+          </select>
+        </label>
+        <p id="preset-note" class="preset-note"></p>
+      </div>
+
       <label class="control" title="Number of honest identities in the right-hand soup. Their positions are uniformly random.">
         <span class="control-head">
           <span class="control-title">Honest nodes</span>
-          <output id="honest-count-out" for="honest-count">60 nodes</output>
+          <output id="honest-count-out" for="honest-count">120 nodes</output>
         </span>
-        <input id="honest-count" type="range" min="10" max="200" step="1" value="60">
+        <input id="honest-count" type="range" min="10" max="200" step="1" value="120">
       </label>
 
       <label class="control" title="Sybil identities per honest identity. Sybils all belong to one entity. Both sides shrink their node radius as their population grows.">
         <span class="control-head">
           <span class="control-title">Sybil multiplier</span>
-          <output id="sybil-mult-out" for="sybil-mult">×3 · 180 Sybils</output>
+          <output id="sybil-mult-out" for="sybil-mult">×3 · 360 Sybils</output>
         </span>
         <input id="sybil-mult" type="range" min="0" max="50" step="0.5" value="3">
       </label>
 
-      <label class="control" title="How many honest nodes directly trust the Sybil creator S001 — the operator who creates the other Sybil identities. These are one-way trust edges from the honest web into the Sybil cluster.">
+      <label class="control" title="How many honest nodes directly trust the Sybil creator S001 — the operator who creates the other Sybil identities. These are extra one-way trust edges outside the 4-edge honest budget, chosen uniformly at random.">
         <span class="control-head">
           <span class="control-title">Sybil creator trusted by</span>
-          <output id="creator-trust-out" for="creator-trust">2 honest nodes → S001</output>
+          <output id="creator-trust-out" for="creator-trust">3 honest nodes → S001</output>
         </span>
-        <input id="creator-trust" type="range" min="0" max="60" step="1" value="2">
+        <input id="creator-trust" type="range" min="0" max="60" step="1" value="3">
       </label>
 
-      <label class="control" title="Share of honest direct-trust edges that are mutual two-way friendships (A ↔ B) versus one-way trust (A → B).">
+      <label class="control" title="Share of honest DIRECTED trust edges that are mutual two-way friendships (A ↔ B counts as 2 directed edges) versus one-way trust (A → B counts as 1). At 30%, 17.6% of drawn links are mutual.">
         <span class="control-head">
           <span class="control-title">Two-way / one-way</span>
-          <output id="mutual-out" for="mutual">50% two-way · 50% one-way</output>
+          <output id="mutual-out" for="mutual">30% mutual directed · 70% one-way</output>
         </span>
-        <input id="mutual" type="range" min="0" max="100" step="1" value="50">
+        <input id="mutual" type="range" min="0" max="100" step="1" value="30">
       </label>
 
-      <label class="control" title="How strongly honest edges follow hub-and-spoke bias. 0% is a flat horizontal web of trust where every honest node is equally likely to be trusted; 100% routes one-way trust from spokes into a small hub set, while mutual friendships keep both directions.">
+      <label class="control" title="How strongly honest edges follow hub-and-spoke bias. 0% is a flat horizontal web; 100% concentrates both one-way and mutual edges on a fixed hub set (~10% of honest nodes). Spoke→hub one-way trust points into hubs.">
         <span class="control-head">
           <span class="control-title">Hub-and-spoke / flat</span>
-          <output id="hub-out" for="hub">25% hub-and-spoke</output>
+          <output id="hub-out" for="hub">50% hub-and-spoke</output>
         </span>
-        <input id="hub" type="range" min="0" max="100" step="1" value="25">
+        <input id="hub" type="range" min="0" max="100" step="1" value="50">
       </label>
 
       <div class="control seed-control">
@@ -119,9 +132,11 @@
         <div id="trust-view-controls" class="trust-view-controls">
           <label class="trust-mode-field" for="trust-mode">
             <span class="field-title">Mode</span>
-            <select id="trust-mode" title="Direct shows only the selected node's outgoing trust. Simple extended trust follows outgoing trust transitively, with hop weight controlling how fast trust fades; 100% per hop gives full unweighted reachability.">
+            <select id="trust-mode" title="Direct shows only the selected node's outgoing trust. Simple extended trust follows outgoing trust transitively with per-hop decay. Trust flow splits mass across outgoing edges like a random walk with restart at the selected node. EigenTrust computes one global stationary score from uniform honest seeds — the selected node is then only an inspector.">
               <option value="direct">Direct only</option>
               <option value="extended">Simple extended trust</option>
+              <option value="flow">Trust flow (random walk)</option>
+              <option value="eigentrust">EigenTrust (global)</option>
             </select>
           </label>
           <label id="hop-weight-control" class="trust-weight-field" title="Only shown in Simple extended trust mode. Each hop multiplies trust weight by this percentage, starting at 100% on the selected node. Nodes below 5% weight are hidden; 100% means no decay and full reachability." hidden>
@@ -130,6 +145,13 @@
               <output id="hop-weight-out" for="hop-weight">50% per hop</output>
             </span>
             <input id="hop-weight" type="range" min="5" max="100" step="5" value="50">
+          </label>
+          <label id="alpha-control" class="trust-weight-field" title="Restart / damping probability α. In Trust flow, each step restarts at the selected root with probability α. In EigenTrust, α is the damping/teleport probability toward uniform honest seeds." hidden>
+            <span class="field-head">
+              <span class="field-title" id="alpha-title">Restart α</span>
+              <output id="alpha-out" for="alpha-slider">15%</output>
+            </span>
+            <input id="alpha-slider" type="range" min="5" max="50" step="5" value="15">
           </label>
         </div>
         <div id="selection-body"></div>
@@ -145,6 +167,11 @@
           <input id="bucket-k" type="range" min="1" max="64" step="1" value="20">
           <output id="bucket-k-out" for="bucket-k">20</output>
         </label>
+        <label id="min-support-row" class="routing-k-row" title="Minimum support cutoff as a percentage of the strongest node weight. Only shown for Trust flow and EigenTrust, where node weights are continuous mass shares. 1% is the default; 0% keeps every positive-weight node." hidden>
+          <span>Min support</span>
+          <input id="min-support" type="range" min="0" max="50" step="1" value="1">
+          <output id="min-support-out" for="min-support">1% of max</output>
+        </label>
         <div id="routing-body"></div>
       </article>
 
@@ -152,9 +179,18 @@
         <h2>Routing control across honest nodes</h2>
         <div id="aggregate-grid" class="summary-grid aggregate-grid"></div>
         <p id="aggregate-note" class="panel-note">Each honest node is treated as the local table under the current Mode. Sybil control is the Sybil share of filled slots across 256 ring buckets; the worst node has the highest share.</p>
+        <div id="mass-audit-block" class="aggregate-block" hidden>
+          <h3>Trust mass vs per-Sybil score</h3>
+          <div id="mass-audit-grid" class="summary-grid"></div>
+          <p id="mass-audit-note" class="panel-note"></p>
+        </div>
         <div class="aggregate-block totals-block">
           <h3>Population &amp; trust totals</h3>
           <div id="summary-grid" class="summary-grid"></div>
+        </div>
+        <div class="aggregate-block graph-block">
+          <h3>Graph structure</h3>
+          <div id="graph-grid" class="summary-grid"></div>
         </div>
       </article>
     </section>

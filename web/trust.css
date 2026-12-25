@@ -145,6 +145,50 @@ button {
   margin-top: 14px;
 }
 
+.preset-strip {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  padding: 9px 11px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--surface);
+}
+
+.preset-field {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.preset-field select {
+  padding: 5px 7px;
+  border: 1px solid var(--line-strong);
+  border-radius: 3px;
+  color: var(--ink);
+  background: var(--surface);
+  font-family: var(--mono);
+  font-size: 0.68rem;
+  cursor: pointer;
+}
+
+.preset-field select:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.preset-note {
+  flex: 1 1 260px;
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.72rem;
+  line-height: 1.4;
+}
+
 .control {
   display: grid;
   gap: 7px;
@@ -980,10 +1024,12 @@ button {
 }
 
 .routing-k-row output {
+  flex: none;
   min-width: 1.6em;
   color: var(--ink);
   font-size: 0.68rem;
   text-align: right;
+  white-space: nowrap;
 }
 
 
@@ -1001,7 +1047,7 @@ button {
   background: var(--surface-2);
 }
 
-.trust-view-controls:not(.is-extended) {
+.trust-view-controls:not(.has-param) {
   grid-template-columns: 1fr;
 }
 
@@ -1067,7 +1113,7 @@ button {
 
 @media (max-width: 560px) {
   .trust-view-controls,
-  .trust-view-controls.is-extended {
+  .trust-view-controls.has-param {
     grid-template-columns: 1fr;
   }
 }

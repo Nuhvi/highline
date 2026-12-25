@@ -9,6 +9,9 @@
   const SYBIL_MESH_MAX_PAIRS = 30000;
   const EXTENDED_MIN_WEIGHT = 0.05;
   const EXTENDED_EPSILON = 1e-9;
+  const FLOW_TOLERANCE = 1e-9;
+  const FLOW_MAX_ITERATIONS = 600;
+  const MIN_WEIGHT_EPS = 1e-12;
   const BUCKET_COUNT = 256;
   const DEFAULT_BUCKET_SIZE = 20;
   const FULL_RING = 1n << 256n;
@@ -26,6 +29,8 @@
   const INK = "#171713";
 
   const ui = {
+    preset: document.getElementById("scenario-preset"),
+    presetNote: document.getElementById("preset-note"),
     honest: document.getElementById("honest-count"),
     honestOut: document.getElementById("honest-count-out"),
     mult: document.getElementById("sybil-mult"),
@@ -36,6 +41,10 @@
     hopWeight: document.getElementById("hop-weight"),
     hopWeightOut: document.getElementById("hop-weight-out"),
     hopWeightControl: document.getElementById("hop-weight-control"),
+    alphaSlider: document.getElementById("alpha-slider"),
+    alphaOutput: document.getElementById("alpha-out"),
+    alphaTitle: document.getElementById("alpha-title"),
+    alphaControl: document.getElementById("alpha-control"),
     trustViewControls: document.getElementById("trust-view-controls"),
     mutual: document.getElementById("mutual"),
     mutualOut: document.getElementById("mutual-out"),
@@ -53,9 +62,43 @@
     routingContext: document.getElementById("routing-context"),
     bucketK: document.getElementById("bucket-k"),
     bucketKOut: document.getElementById("bucket-k-out"),
+    minSupportRow: document.getElementById("min-support-row"),
+    minSupport: document.getElementById("min-support"),
+    minSupportOut: document.getElementById("min-support-out"),
     summaryGrid: document.getElementById("summary-grid"),
+    graphGrid: document.getElementById("graph-grid"),
     aggregateGrid: document.getElementById("aggregate-grid"),
     aggregateNote: document.getElementById("aggregate-note"),
+    massAuditBlock: document.getElementById("mass-audit-block"),
+    massAuditGrid: document.getElementById("mass-audit-grid"),
+    massAuditNote: document.getElementById("mass-audit-note"),
+  };
+
+  const PRESETS = {
+    open: {
+      honest: 120,
+      mult: 3,
+      creator: 3,
+      mutualPct: 30,
+      hubPct: 50,
+      note: "Open community: asymmetric endorsements with moderate hub concentration, a few honest nodes trusting the Sybil creator, and realistic 30% directed reciprocity.",
+    },
+    insular: {
+      honest: 80,
+      mult: 2,
+      creator: 2,
+      mutualPct: 70,
+      hubPct: 20,
+      note: "Insular / reciprocal community: most trust is mutual friendship, hubs stay weak, and only a small trusted circle would back an outsider.",
+    },
+    hostile: {
+      honest: 100,
+      mult: 10,
+      creator: 10,
+      mutualPct: 10,
+      hubPct: 70,
+      note: "Hostile / naive community: low reciprocity, hub-dominated visibility, and an implausibly trusting population that gives S001 many attack edges.",
+    },
   };
 
   const ctx = ui.canvas.getContext("2d");
@@ -64,6 +107,7 @@
   let edgeLayerKey = "";
 
   const honestLayoutCache = new Map();
+  let trustWeightCache = new Map();
   let idCache = { key: "", honestIds: [], sybilIds: [] };
   let bucketRowCache = { key: "", rows: [] };
   let aggregateCache = { key: "", value: null };
@@ -79,6 +123,7 @@
     creatorTrusterSet: new Set(),
     selected: null,
     graphVersion: 0,
+    graphMetrics: null,
   };
 
   // ---------- deterministic randomness ----------
@@ -426,10 +471,62 @@
     return ids.slice(0, take).sort((a, b) => a - b);
   }
 
+  function supportCutoff() {
+    const mode = state.settings.trustMode;
+    if (mode !== "flow" && mode !== "eigentrust") return MIN_WEIGHT_EPS;
+    const pct = state.settings.minSupportPct;
+    return pct > 0 ? pct / 100 : MIN_WEIGHT_EPS;
+  }
+
+  function applySupportCutoff(honestWeights, sybilWeights, cutoff) {
+    let honestReached = 0;
+    let sybilReached = 0;
+    for (let i = 0; i < honestWeights.length; i++) {
+      if (honestWeights[i] < cutoff) honestWeights[i] = 0;
+      else if (honestWeights[i] > 0) honestReached++;
+    }
+    for (let i = 0; i < sybilWeights.length; i++) {
+      if (sybilWeights[i] < cutoff) sybilWeights[i] = 0;
+      else if (sybilWeights[i] > 0) sybilReached++;
+    }
+    return { honestReached, sybilReached };
+  }
+
+  function computeDirectWeights(selected) {
+    const H = state.settings.honest;
+    const S = state.settings.sybilCount;
+    const honestWeights = new Float64Array(H);
+    const sybilWeights = new Float64Array(S);
+    if (selected.side === "honest") {
+      honestWeights[selected.index] = 1;
+      for (const target of state.graph.outList[selected.index] || []) {
+        honestWeights[target] = 1;
+      }
+      if (S > 0 && state.creatorTrusterSet.has(selected.index)) {
+        sybilWeights[0] = 1;
+      }
+    } else {
+      for (let j = 0; j < S; j++) sybilWeights[j] = 1;
+    }
+    const cutoff = supportCutoff();
+    const { honestReached, sybilReached } = applySupportCutoff(
+      honestWeights,
+      sybilWeights,
+      cutoff,
+    );
+    return {
+      honestWeights,
+      sybilWeights,
+      honestReached,
+      sybilReached,
+      meta: { supportCutoff: cutoff },
+    };
+  }
+
   // Max-product trust propagation from the selected node. At 100% per hop
   // this is ordinary transitive reachability; below 100% weights decay per
   // hop and anything under EXTENDED_MIN_WEIGHT is left out.
-  function computeExtendedTrust(selected) {
+  function computeExtendedWeights(selected) {
     const settings = state.settings;
     const graph = state.graph;
     const H = settings.honest;
@@ -440,9 +537,6 @@
 
     const honestWeights = new Float64Array(H);
     const sybilWeights = new Float64Array(S);
-    const honestEdges = [];
-    const crossEdges = [];
-    let sybilStar = null;
 
     if (selected.side === "honest") {
       honestWeights[selected.index] = 1;
@@ -479,48 +573,15 @@
         }
         if (s001Weight > 0) {
           sybilWeights[0] = s001Weight;
-          for (const h of state.creatorTrusters) {
-            const hw = honestWeights[h];
-            if (hw <= 0) continue;
-            const candidate = hw * w;
-            if (
-              candidate >= cutoff - eps &&
-              candidate >= s001Weight - eps
-            ) {
-              crossEdges.push({ honest: h, weight: candidate });
-            }
-          }
           if (S > 1) {
             const next = s001Weight * w;
             if (next >= cutoff - eps) {
               for (let j = 1; j < S; j++) sybilWeights[j] = next;
-              sybilStar = { from: 0, weight: next };
             }
           }
         }
       }
-
-      for (let u = 0; u < H; u++) {
-        const wu = honestWeights[u];
-        if (wu <= 0) continue;
-        const candidate = wu * w;
-        if (candidate < cutoff - eps) continue;
-        const outs = graph.outList[u] || [];
-        for (const v of outs) {
-          if (
-            honestWeights[v] > 0 &&
-            honestWeights[v] >= candidate - eps
-          ) {
-            honestEdges.push({
-              u,
-              v,
-              weight: candidate,
-              mutual: graph.adj[v][u] === 1,
-            });
-          }
-        }
-      }
-    } else {
+    } else if (S > 0) {
       sybilWeights[selected.index] = 1;
       if (S > 1) {
         const next = w;
@@ -528,29 +589,321 @@
           for (let j = 0; j < S; j++) {
             if (j !== selected.index) sybilWeights[j] = next;
           }
-          sybilStar = { from: selected.index, weight: next };
         }
       }
     }
 
-    let honestReached = 0;
-    for (let i = 0; i < H; i++) {
-      if (honestWeights[i] > 0) honestReached++;
-    }
-    let sybilReached = 0;
-    for (let i = 0; i < S; i++) {
-      if (sybilWeights[i] > 0) sybilReached++;
-    }
-
-    return {
-      hopWeight: w,
+    const support = supportCutoff();
+    const { honestReached, sybilReached } = applySupportCutoff(
       honestWeights,
       sybilWeights,
-      honestEdges,
-      crossEdges,
-      sybilStar,
+      support,
+    );
+    return {
+      honestWeights,
+      sybilWeights,
       honestReached,
       sybilReached,
+      meta: { supportCutoff: support },
+    };
+  }
+
+  function honestOutDegree(settings, graph, u) {
+    return (
+      (graph.outList[u] ? graph.outList[u].length : 0) +
+      (settings.sybilCount > 0 && state.creatorTrusterSet.has(u) ? 1 : 0)
+    );
+  }
+
+  // Root-seeded random walk with restart (personalized PageRank):
+  //   x = alpha * e_root + (1 - alpha) * W^T x
+  // Each honest node splits its mass across its outgoing trust edges (the
+  // extra edge to S001 is included in the denominator). The complete Sybil
+  // clique is collapsed to O(1) states: S001 plus one representative for all
+  // other Sybils. Raw masses sum to 1; displayed weights are normalized so
+  // the strongest node is 1.
+  function computeTrustFlowWeights(selected) {
+    const settings = state.settings;
+    const graph = state.graph;
+    const H = settings.honest;
+    const S = settings.sybilCount;
+    const alpha = settings.alphaPct / 100;
+    const honestWeights = new Float64Array(H);
+    const sybilWeights = new Float64Array(S);
+    const cutoff = supportCutoff();
+
+    if (selected.side === "sybil") {
+      if (S <= 0) {
+        return {
+          honestWeights,
+          sybilWeights,
+          honestReached: 0,
+          sybilReached: 0,
+          meta: {
+            alpha,
+            iterations: 0,
+            residual: 0,
+            rawHonestMass: 0,
+            rawSybilMass: 0,
+            rawS001Mass: 0,
+            rawOtherMass: 0,
+            rawRootMass: 0,
+            admittedHonest: 0,
+            admittedSybil: 0,
+            supportCutoff: cutoff,
+          },
+        };
+      }
+      let xRoot;
+      let xOther = 0;
+      if (S === 1) {
+        xRoot = 1;
+      } else {
+        xRoot = (1 + alpha * (S - 2)) / (S - alpha);
+        xOther = ((1 - alpha) * (1 - xRoot)) / (S - 1);
+      }
+      const maxRaw = Math.max(xRoot, xOther);
+      if (S > 0 && xRoot / maxRaw >= cutoff) {
+        sybilWeights[selected.index] = xRoot / maxRaw;
+      }
+      if (S > 1 && xOther / maxRaw >= cutoff) {
+        const normalizedOther = xOther / maxRaw;
+        for (let j = 0; j < S; j++) {
+          if (j !== selected.index) sybilWeights[j] = normalizedOther;
+        }
+      }
+      const admittedSybil = sybilWeights.reduce(
+        (count, value) => count + (value > 0 ? 1 : 0),
+        0,
+      );
+      const rawS001 =
+        selected.index === 0 ? xRoot : S > 1 ? xOther : 0;
+      const rawOther = S > 1 ? xOther : 0;
+      return {
+        honestWeights,
+        sybilWeights,
+        honestReached: 0,
+        sybilReached: admittedSybil,
+        meta: {
+          alpha,
+          iterations: 0,
+          residual: 0,
+          rawHonestMass: 0,
+          rawSybilMass: 1,
+          rawS001Mass: rawS001,
+          rawOtherMass: rawOther,
+          rawRootMass: xRoot,
+          admittedHonest: 0,
+          admittedSybil,
+          supportCutoff: cutoff,
+        },
+      };
+    }
+
+    const root = selected.index;
+    const outDeg = new Uint16Array(H);
+    for (let u = 0; u < H; u++) outDeg[u] = honestOutDegree(settings, graph, u);
+
+    let xh = new Float64Array(H);
+    let nh = new Float64Array(H);
+    xh[root] = 1;
+    let xS = 0;
+    let xO = 0;
+    let iterations = 0;
+    let residual = 0;
+
+    for (let iter = 1; iter <= FLOW_MAX_ITERATIONS; iter++) {
+      iterations = iter;
+      nh.fill(0);
+      let tS = 0;
+      let tO = 0;
+      for (let u = 0; u < H; u++) {
+        const wu = xh[u];
+        if (wu <= 0) continue;
+        const share = wu / outDeg[u];
+        const outs = graph.outList[u];
+        for (let k = 0; k < outs.length; k++) nh[outs[k]] += share;
+        if (state.creatorTrusterSet.has(u)) tS += share;
+      }
+      if (S > 1) {
+        tS += xO;
+        tO = xS / (S - 1) + ((S - 2) * xO) / (S - 1);
+      } else if (S === 1) {
+        nh[root] += xS;
+      }
+      let delta = 0;
+      for (let u = 0; u < H; u++) {
+        const next = (u === root ? alpha : 0) + (1 - alpha) * nh[u];
+        delta += Math.abs(next - xh[u]);
+        nh[u] = next;
+      }
+      const nextS = (1 - alpha) * tS;
+      const nextO = (1 - alpha) * tO;
+      delta += Math.abs(nextS - xS);
+      if (S > 1) delta += (S - 1) * Math.abs(nextO - xO);
+      xh.set(nh);
+      xS = nextS;
+      xO = nextO;
+      residual = delta;
+      if (delta < FLOW_TOLERANCE) break;
+    }
+
+    let maxRaw = xS;
+    if (xO > maxRaw) maxRaw = xO;
+    for (let u = 0; u < H; u++) if (xh[u] > maxRaw) maxRaw = xh[u];
+    if (maxRaw <= 0) maxRaw = 1;
+
+    for (let u = 0; u < H; u++) {
+      const value = xh[u] / maxRaw;
+      honestWeights[u] = value >= cutoff ? value : 0;
+    }
+    if (S > 0) {
+      const valueS = xS / maxRaw;
+      sybilWeights[0] = valueS >= cutoff ? valueS : 0;
+      if (S > 1) {
+        const valueO = xO / maxRaw;
+        if (valueO >= cutoff) {
+          for (let j = 1; j < S; j++) sybilWeights[j] = valueO;
+        }
+      }
+    }
+
+    let rawHonestMass = 0;
+    for (let u = 0; u < H; u++) rawHonestMass += xh[u];
+    const rawSybilMass = xS + (S > 1 ? (S - 1) * xO : 0);
+    let honestReached = 0;
+    for (let u = 0; u < H; u++) if (honestWeights[u] > 0) honestReached++;
+    let sybilReached = 0;
+    for (let j = 0; j < S; j++) if (sybilWeights[j] > 0) sybilReached++;
+
+    return {
+      honestWeights,
+      sybilWeights,
+      honestReached,
+      sybilReached,
+      meta: {
+        alpha,
+        iterations,
+        residual,
+        rawHonestMass,
+        rawSybilMass,
+        rawS001Mass: xS,
+        rawOtherMass: S > 1 ? xO : 0,
+        rawRootMass: xh[root],
+        admittedHonest: honestReached,
+        admittedSybil: sybilReached,
+        supportCutoff: cutoff,
+      },
+    };
+  }
+
+  // Global EigenTrust diagnostic: the same stationary equation with uniform
+  // seeds over all honest nodes instead of a single root. Every honest
+  // observer sees the same global scores; routing tables still differ by
+  // each observer's local ring bucket IDs.
+  function computeEigenTrustWeights() {
+    const settings = state.settings;
+    const graph = state.graph;
+    const H = settings.honest;
+    const S = settings.sybilCount;
+    const alpha = settings.alphaPct / 100;
+    const honestWeights = new Float64Array(H);
+    const sybilWeights = new Float64Array(S);
+    const cutoff = supportCutoff();
+    const outDeg = new Uint16Array(H);
+    for (let u = 0; u < H; u++) outDeg[u] = honestOutDegree(settings, graph, u);
+    const seed = H > 0 ? 1 / H : 0;
+
+    let xh = new Float64Array(H);
+    let nh = new Float64Array(H);
+    for (let u = 0; u < H; u++) xh[u] = seed;
+    let xS = 0;
+    let xO = 0;
+    let iterations = 0;
+    let residual = 0;
+
+    for (let iter = 1; iter <= FLOW_MAX_ITERATIONS; iter++) {
+      iterations = iter;
+      nh.fill(0);
+      let tS = 0;
+      let tO = 0;
+      for (let u = 0; u < H; u++) {
+        const wu = xh[u];
+        if (wu <= 0) continue;
+        const share = wu / outDeg[u];
+        const outs = graph.outList[u];
+        for (let k = 0; k < outs.length; k++) nh[outs[k]] += share;
+        if (state.creatorTrusterSet.has(u)) tS += share;
+      }
+      if (S > 1) {
+        tS += xO;
+        tO = xS / (S - 1) + ((S - 2) * xO) / (S - 1);
+      } else if (S === 1) {
+        for (let u = 0; u < H; u++) nh[u] += xS * seed;
+      }
+      let delta = 0;
+      for (let u = 0; u < H; u++) {
+        const next = alpha * seed + (1 - alpha) * nh[u];
+        delta += Math.abs(next - xh[u]);
+        nh[u] = next;
+      }
+      const nextS = (1 - alpha) * tS;
+      const nextO = (1 - alpha) * tO;
+      delta += Math.abs(nextS - xS);
+      if (S > 1) delta += (S - 1) * Math.abs(nextO - xO);
+      xh.set(nh);
+      xS = nextS;
+      xO = nextO;
+      residual = delta;
+      if (delta < FLOW_TOLERANCE) break;
+    }
+
+    let maxRaw = xS;
+    if (xO > maxRaw) maxRaw = xO;
+    for (let u = 0; u < H; u++) if (xh[u] > maxRaw) maxRaw = xh[u];
+    if (maxRaw <= 0) maxRaw = 1;
+
+    for (let u = 0; u < H; u++) {
+      const value = xh[u] / maxRaw;
+      honestWeights[u] = value >= cutoff ? value : 0;
+    }
+    if (S > 0) {
+      const valueS = xS / maxRaw;
+      sybilWeights[0] = valueS >= cutoff ? valueS : 0;
+      if (S > 1) {
+        const valueO = xO / maxRaw;
+        if (valueO >= cutoff) {
+          for (let j = 1; j < S; j++) sybilWeights[j] = valueO;
+        }
+      }
+    }
+
+    let rawHonestMass = 0;
+    for (let u = 0; u < H; u++) rawHonestMass += xh[u];
+    const rawSybilMass = xS + (S > 1 ? (S - 1) * xO : 0);
+    let honestReached = 0;
+    for (let u = 0; u < H; u++) if (honestWeights[u] > 0) honestReached++;
+    let sybilReached = 0;
+    for (let j = 0; j < S; j++) if (sybilWeights[j] > 0) sybilReached++;
+
+    return {
+      honestWeights,
+      sybilWeights,
+      honestReached,
+      sybilReached,
+      meta: {
+        alpha,
+        iterations,
+        residual,
+        rawHonestMass,
+        rawSybilMass,
+        rawS001Mass: xS,
+        rawOtherMass: S > 1 ? xO : 0,
+        rawRootMax: maxRaw,
+        admittedHonest: honestReached,
+        admittedSybil: sybilReached,
+        supportCutoff: cutoff,
+      },
     };
   }
 
@@ -643,25 +996,28 @@
   }
 
   function trustWeightsFor(side, index) {
-    if (state.settings.trustMode === "extended") {
-      return computeExtendedTrust({ side, index });
-    }
-    const H = state.settings.honest;
-    const S = state.settings.sybilCount;
-    const honestWeights = new Float64Array(H);
-    const sybilWeights = new Float64Array(S);
-    if (side === "honest") {
-      honestWeights[index] = 1;
-      for (const target of state.graph.outList[index] || []) {
-        honestWeights[target] = 1;
-      }
-      if (S > 0 && state.creatorTrusterSet.has(index)) {
-        sybilWeights[0] = 1;
-      }
+    const settings = state.settings;
+    const mode = settings.trustMode;
+    const key =
+      mode === "eigentrust"
+        ? `${state.graphVersion}|eigen|${settings.alphaPct}|${settings.minSupportPct}`
+        : `${state.graphVersion}|${mode}|${settings.hopWeightPct}|${settings.alphaPct}|${settings.minSupportPct}|${side}|${index}`;
+    const cached = trustWeightCache.get(key);
+    if (cached) return cached;
+
+    let weights;
+    if (mode === "extended") {
+      weights = computeExtendedWeights({ side, index });
+    } else if (mode === "flow") {
+      weights = computeTrustFlowWeights({ side, index });
+    } else if (mode === "eigentrust") {
+      weights = computeEigenTrustWeights();
     } else {
-      for (let j = 0; j < S; j++) sybilWeights[j] = 1;
+      weights = computeDirectWeights({ side, index });
     }
-    return { honestWeights, sybilWeights };
+    if (trustWeightCache.size >= 800) trustWeightCache.clear();
+    trustWeightCache.set(key, weights);
+    return weights;
   }
 
   function buildRoutingTable(observerSide, observerIndex, weights, withCells = true) {
@@ -775,15 +1131,24 @@
 
   function getAggregateStats() {
     ensureIds(state.settings);
-    const key = `${state.graphVersion}|${state.settings.trustMode}|${state.settings.hopWeightPct}|${state.settings.bucketSize}`;
+    const settings = state.settings;
+    const key = `${state.graphVersion}|${settings.trustMode}|${settings.hopWeightPct}|${settings.alphaPct}|${settings.minSupportPct}|${settings.bucketSize}`;
     if (aggregateCache.key === key) return aggregateCache.value;
-    const H = state.settings.honest;
+    const H = settings.honest;
+    const S = settings.sybilCount;
+    const mode = settings.trustMode;
     const shares = [];
     let totalShare = 0;
     let totalSybilOnly = 0;
     let affectedNodes = 0;
     let worstShare = { share: -1, index: 0, sybilOnly: 0, populated: 0 };
     let worstSybilOnly = { sybilOnly: -1, index: 0, populated: 0, share: 0 };
+    let massSybil = 0;
+    let massS001 = 0;
+    let massOther = 0;
+    let admittedSybil = 0;
+    let iterationsSum = 0;
+    let residualMax = 0;
 
     for (let observer = 0; observer < H; observer++) {
       const weights = trustWeightsFor("honest", observer);
@@ -793,6 +1158,14 @@
       totalShare += table.sybilShare;
       totalSybilOnly += table.sybilOnlyBuckets;
       if (table.sybilSlots > 0) affectedNodes++;
+      if (weights.meta && (mode === "flow" || mode === "eigentrust")) {
+        massSybil += weights.meta.rawSybilMass || 0;
+        massS001 += weights.meta.rawS001Mass || 0;
+        massOther += weights.meta.rawOtherMass || 0;
+        admittedSybil += weights.sybilReached || 0;
+        iterationsSum += weights.meta.iterations || 0;
+        residualMax = Math.max(residualMax, weights.meta.residual || 0);
+      }
 
       if (
         table.sybilShare > worstShare.share + 1e-9 ||
@@ -825,6 +1198,17 @@
     const medianShare =
       H % 2 === 1 ? shares[mid] : (shares[mid - 1] + shares[mid]) / 2;
 
+    const massAudit =
+      (mode === "flow" || mode === "eigentrust") && S > 0 && H > 0
+        ? {
+            avgSybilMass: massSybil / H,
+            avgS001Mass: massS001 / H,
+            avgOtherMass: massOther / H,
+            avgAdmittedSybil: admittedSybil / H,
+            avgIterations: iterationsSum / H,
+            residualMax,
+          }
+        : null;
     const value = {
       totalHonest: H,
       avgSybilShare: H > 0 ? totalShare / H : 0,
@@ -833,6 +1217,7 @@
       worstShare,
       worstSybilOnly,
       affectedNodes,
+      massAudit,
     };
     aggregateCache = { key, value };
     return value;
@@ -858,7 +1243,11 @@
     const modeLabel =
       settings.trustMode === "extended"
         ? `${settings.hopWeightPct}% per hop`
-        : "direct";
+        : settings.trustMode === "flow"
+          ? `flow α=${settings.alphaPct}%`
+          : settings.trustMode === "eigentrust"
+            ? `eigen α=${settings.alphaPct}%`
+            : "direct";
     ui.routingContext.textContent = `local ${label} · ${modeLabel} · K=${K}`;
 
     const populated = BUCKET_COUNT - table.emptyBuckets;
@@ -887,10 +1276,19 @@
       })
       .join("");
 
+    const cutoffNote =
+      (settings.trustMode === "flow" || settings.trustMode === "eigentrust") &&
+      settings.minSupportPct > 0
+        ? ` Nodes below ${settings.minSupportPct}% of the strongest weight are excluded.`
+        : "";
     const weightNote =
       settings.trustMode === "extended"
-        ? `Simple extended trust uses ${settings.hopWeightPct}% per hop with a 5% floor; unreached nodes are ignored.`
-        : "Direct weights are 100% for directly trusted nodes and 0% otherwise; zero-weight nodes are ignored.";
+        ? `Simple extended trust uses ${settings.hopWeightPct}% per hop with a 5% floor; unreached nodes are ignored.${cutoffNote}`
+        : settings.trustMode === "flow"
+          ? `Trust flow is a random walk with ${settings.alphaPct}% restart at ${label}; raw mass sums to 100% across all nodes.${cutoffNote}`
+          : settings.trustMode === "eigentrust"
+            ? `Global EigenTrust with ${settings.alphaPct}% damping and uniform honest seeds; the same global scores apply to every observer.${cutoffNote}`
+            : `Direct weights are 100% for directly trusted nodes and 0% otherwise; zero-weight nodes are ignored.${cutoffNote}`;
 
     const honestSummary =
       populated === 0
@@ -975,7 +1373,66 @@
         return `<div class="metric">${inner}</div>`;
       })
       .join("");
-    ui.aggregateNote.textContent = `Each honest node is treated as the local table under the current Mode. Only positive-weight nodes are inserted. Sybil control is the Sybil share of filled slots across 256 ring buckets with K=${settings.bucketSize}; the worst node has the highest share.`;
+    const massMode =
+      settings.trustMode === "flow" || settings.trustMode === "eigentrust";
+    const cutoffText = massMode
+      ? settings.minSupportPct > 0
+        ? `nodes below ${settings.minSupportPct}% of the strongest weight are excluded`
+        : "every positive-weight node is admitted"
+      : "zero-weight nodes are excluded";
+    ui.aggregateNote.textContent = `Each honest node is treated as the local table under the current Mode. Only positive-weight nodes are considered, and ${cutoffText}. Sybil control is the Sybil share of filled slots across 256 ring buckets with K=${settings.bucketSize}; the worst node has the highest share.`;
+
+    const massAudit = agg.massAudit;
+    ui.massAuditBlock.hidden = !massAudit;
+    if (!massAudit) return;
+    const smallPct = (value) => {
+      const p = value * 100;
+      if (p === 0) return "0%";
+      if (p < 0.01) return "<0.01%";
+      if (p < 0.1) return `${p.toFixed(2)}%`;
+      if (p < 1) return `${p.toFixed(1)}%`;
+      return `${Math.round(p)}%`;
+    };
+    const others = Math.max(0, settings.sybilCount - 1);
+    const auditCards = [
+      {
+        label: "Avg Sybil cluster mass",
+        value: smallPct(massAudit.avgSybilMass),
+        note: "raw walk mass across honest observers",
+      },
+      {
+        label: "Avg S001 mass",
+        value: smallPct(massAudit.avgS001Mass),
+        note: "creator captures direct attack inflow",
+      },
+      {
+        label: "Avg mass per other Sybil",
+        value: smallPct(massAudit.avgOtherMass),
+        note: `each of ${formatCount(others)} other Sybils`,
+      },
+      {
+        label: "Avg admitted Sybils",
+        value: `${massAudit.avgAdmittedSybil.toFixed(1)} / ${formatCount(settings.sybilCount)}`,
+        note:
+          settings.minSupportPct > 0
+            ? `above ${settings.minSupportPct}% support cutoff`
+            : "at 0% cutoff · any positive",
+      },
+    ];
+    ui.massAuditGrid.innerHTML = auditCards
+      .map(
+        (card) => `
+          <div class="metric">
+            <span>${card.label}</span>
+            <strong>${card.value}</strong>
+            <small>${card.note}</small>
+          </div>`,
+      )
+      .join("");
+    ui.massAuditNote.textContent =
+      settings.trustMode === "flow"
+        ? `Each honest observer is the restart root. The cluster can retain only mass injected through honest→S001 attack edges; per-Sybil mass is diluted by the ${formatCount(settings.sybilCount)}-node clique. Raising Min support can exclude low-weight Sybils from routing tables without changing this raw mass.`
+        : `Global EigenTrust with uniform honest seeds. The closed Sybil clique retains attack inflow; S001 receives it first while each other Sybil's share shrinks with cluster size. All honest observers see identical global scores. Raising Min support can exclude low-weight Sybils from routing tables without changing this raw mass.`;
   }
 
   // Deterministic Fruchterman-Reingold-style layout inside the normalised
@@ -1116,7 +1573,17 @@
 
   function formatWeightPercent(weight) {
     const pct = Math.round(weight * 1000) / 10;
+    if (weight > 0 && pct < 0.05) return "<0.1%";
     return Number.isInteger(pct) ? `${pct}%` : `${pct.toFixed(1)}%`;
+  }
+
+  function formatMassPercent(value) {
+    const pct = value * 100;
+    if (pct === 0) return "0%";
+    if (pct < 0.01) return "<0.01%";
+    if (pct < 0.1) return `${pct.toFixed(2)}%`;
+    if (pct < 1) return `${pct.toFixed(1)}%`;
+    return `${Math.round(pct * 10) / 10}%`;
   }
 
   function padHonest(index) {
@@ -1129,17 +1596,25 @@
 
   function readSettings() {
     const seed = clampInt(ui.seed.value, 0, 99999, 7);
-    const honest = clampInt(ui.honest.value, HONEST_MIN, HONEST_MAX, 60);
+    const honest = clampInt(ui.honest.value, HONEST_MIN, HONEST_MAX, 120);
     const parsedMult = Number.parseFloat(ui.mult.value);
     const mult = Number.isFinite(parsedMult) ? clamp(parsedMult, 0, MULT_MAX) : 3;
-    const creatorRequested = clampInt(ui.creatorTrust.value, 0, honest, 2);
-    const mutualPct = clampInt(ui.mutual.value, 0, 100, 50);
-    const hubPct = clampInt(ui.hub.value, 0, 100, 25);
+    const creatorRequested = clampInt(ui.creatorTrust.value, 0, honest, 3);
+    const mutualPct = clampInt(ui.mutual.value, 0, 100, 30);
+    const hubPct = clampInt(ui.hub.value, 0, 100, 50);
     const sybilCount = Math.min(MAX_SYBILS, Math.round(honest * mult));
     const creatorTrusters = sybilCount > 0 ? creatorRequested : 0;
     const smooth = ui.smooth.checked;
-    const trustMode = ui.trustMode.value === "extended" ? "extended" : "direct";
+    const modeValue = ui.trustMode.value;
+    const trustMode =
+      modeValue === "extended" ||
+      modeValue === "flow" ||
+      modeValue === "eigentrust"
+        ? modeValue
+        : "direct";
     const hopWeightPct = clampInt(ui.hopWeight.value, 5, 100, 50);
+    const alphaPct = clampInt(ui.alphaSlider.value, 5, 50, 15);
+    const minSupportPct = clampInt(ui.minSupport.value, 0, 50, 1);
     const bucketSize = clampInt(ui.bucketK.value, 1, 64, DEFAULT_BUCKET_SIZE);
     return {
       seed,
@@ -1153,7 +1628,126 @@
       smooth,
       trustMode,
       hopWeightPct,
+      alphaPct,
+      minSupportPct,
       bucketSize,
+    };
+  }
+
+  function computeGraphMetrics(graph) {
+    const H = graph.H;
+    const adj = graph.adj;
+    const inCounts = Array.from(graph.inCounts);
+    const totalIn = graph.directed;
+    const drawnLinks = graph.mutualPairs + graph.oneWayDirected;
+    const pairMutualShare = drawnLinks > 0 ? graph.mutualPairs / drawnLinks : 0;
+
+    const sortedDesc = inCounts.slice().sort((a, b) => b - a);
+    const topCount = Math.max(1, Math.ceil(H * 0.1));
+    let topInSum = 0;
+    for (let i = 0; i < Math.min(topCount, H); i++) topInSum += sortedDesc[i];
+    const topInShare = totalIn > 0 ? topInSum / totalIn : 0;
+
+    const sortedAsc = inCounts.slice().sort((a, b) => a - b);
+    let giniSum = 0;
+    for (let i = 0; i < H; i++) {
+      giniSum += (2 * (i + 1) - H - 1) * sortedAsc[i];
+    }
+    const gini = H > 0 && totalIn > 0 ? giniSum / (H * totalIn) : 0;
+
+    const words = Math.ceil(H / 32);
+    const bits = Array.from({ length: H }, () => new Uint32Array(words));
+    const undirected = Array.from({ length: H }, () => []);
+    for (let u = 0; u < H; u++) {
+      for (let v = u + 1; v < H; v++) {
+        if (!adj[u][v] && !adj[v][u]) continue;
+        bits[u][v >> 5] |= 1 << (v & 31);
+        bits[v][u >> 5] |= 1 << (u & 31);
+        undirected[u].push(v);
+        undirected[v].push(u);
+      }
+    }
+
+    let commonSum = 0;
+    let wedgeSum = 0;
+    for (let u = 0; u < H; u++) {
+      const d = undirected[u].length;
+      wedgeSum += (d * (d - 1)) / 2;
+      for (let k = 0; k < d; k++) {
+        const v = undirected[u][k];
+        if (v <= u) continue;
+        let common = 0;
+        for (let w = 0; w < words; w++) {
+          let x = bits[u][w] & bits[v][w];
+          while (x) {
+            x &= x - 1;
+            common++;
+          }
+        }
+        commonSum += common;
+      }
+    }
+    const transitivity = wedgeSum > 0 ? commonSum / wedgeSum : 0;
+
+    const seen = new Uint8Array(H);
+    let giant = 0;
+    for (let start = 0; start < H; start++) {
+      if (seen[start]) continue;
+      const stack = [start];
+      seen[start] = 1;
+      let size = 0;
+      while (stack.length > 0) {
+        const u = stack.pop();
+        size++;
+        const neighbors = undirected[u];
+        for (let k = 0; k < neighbors.length; k++) {
+          const v = neighbors[k];
+          if (!seen[v]) {
+            seen[v] = 1;
+            stack.push(v);
+          }
+        }
+      }
+      if (size > giant) giant = size;
+    }
+
+    let distanceSum = 0;
+    let distancePairs = 0;
+    const dist = new Int32Array(H);
+    const queue = new Int32Array(H);
+    for (let start = 0; start < H; start++) {
+      dist.fill(-1);
+      dist[start] = 0;
+      let head = 0;
+      let tail = 0;
+      queue[tail++] = start;
+      while (head < tail) {
+        const u = queue[head++];
+        const neighbors = undirected[u];
+        for (let k = 0; k < neighbors.length; k++) {
+          const v = neighbors[k];
+          if (dist[v] >= 0) continue;
+          dist[v] = dist[u] + 1;
+          distanceSum += dist[v];
+          distancePairs++;
+          queue[tail++] = v;
+        }
+      }
+    }
+    const avgShortestPath = distancePairs > 0 ? distanceSum / distancePairs : 0;
+
+    return {
+      pairMutualShare,
+      mutualPairs: graph.mutualPairs,
+      drawnLinks,
+      topInShare,
+      topCount,
+      topInSum,
+      gini,
+      transitivity,
+      giant,
+      avgShortestPath,
+      directed: graph.directed,
     };
   }
 
@@ -1517,6 +2111,104 @@
     }
   }
 
+  function weightedEdgesFor(selected, weights) {
+    const settings = state.settings;
+    const graph = state.graph;
+    const H = settings.honest;
+    const S = settings.sybilCount;
+    const mode = settings.trustMode;
+    const honestEdges = [];
+    const crossEdges = [];
+    let sybilStar = null;
+    const hw = weights.honestWeights;
+    const sw = weights.sybilWeights;
+
+    if (mode === "extended") {
+      const w = settings.hopWeightPct / 100;
+      const floor = EXTENDED_MIN_WEIGHT;
+      const eps = EXTENDED_EPSILON;
+      if (selected.side === "honest") {
+        for (let u = 0; u < H; u++) {
+          if (!(hw[u] > 0)) continue;
+          const candidate = hw[u] * w;
+          if (candidate < floor - eps) continue;
+          const outs = graph.outList[u] || [];
+          for (let k = 0; k < outs.length; k++) {
+            const v = outs[k];
+            if (hw[v] > 0 && hw[v] >= candidate - eps) {
+              honestEdges.push({
+                u,
+                v,
+                weight: candidate,
+                mutual: graph.adj[v][u] === 1,
+              });
+            }
+          }
+        }
+        if (S > 0 && sw[0] > 0) {
+          for (const h of state.creatorTrusters) {
+            if (!(hw[h] > 0)) continue;
+            const candidate = hw[h] * w;
+            if (candidate >= floor - eps && candidate >= sw[0] - eps) {
+              crossEdges.push({ honest: h, weight: candidate });
+            }
+          }
+        }
+        if (S > 1 && sw[1] > 0) {
+          sybilStar = { from: 0, weight: sw[1] };
+        }
+      } else if (S > 1) {
+        const other = selected.index === 0 ? 1 : 0;
+        if (sw[other] > 0) {
+          sybilStar = { from: selected.index, weight: sw[other] };
+        }
+      }
+      return { honestEdges, crossEdges, sybilStar };
+    }
+
+    // Flow and EigenTrust: draw the mass-carrying share of each outgoing edge.
+    if (mode === "flow" || mode === "eigentrust") {
+      const alpha = settings.alphaPct / 100;
+      const outDeg = new Uint16Array(H);
+      for (let u = 0; u < H; u++) {
+        outDeg[u] = honestOutDegree(settings, graph, u);
+      }
+      for (let u = 0; u < H; u++) {
+        if (!(hw[u] > 0)) continue;
+        const share = ((1 - alpha) * hw[u]) / outDeg[u];
+        const outs = graph.outList[u] || [];
+        for (let k = 0; k < outs.length; k++) {
+          const v = outs[k];
+          if (!(hw[v] > 0)) continue;
+          honestEdges.push({
+            u,
+            v,
+            weight: share,
+            mutual: graph.adj[v][u] === 1,
+          });
+        }
+      }
+      if (S > 0 && sw[0] > 0) {
+        for (const h of state.creatorTrusters) {
+          if (!(hw[h] > 0)) continue;
+          const share = ((1 - alpha) * hw[h]) / outDeg[h];
+          crossEdges.push({ honest: h, weight: share });
+        }
+      }
+      if (S > 1) {
+        if (mode === "flow" && selected.side === "sybil") {
+          const other = selected.index === 0 ? 1 : 0;
+          if (sw[other] > 0) {
+            sybilStar = { from: selected.index, weight: sw[other] };
+          }
+        } else if (sw[1] > 0) {
+          sybilStar = { from: 0, weight: sw[1] };
+        }
+      }
+    }
+    return { honestEdges, crossEdges, sybilStar };
+  }
+
   function drawExtendedEdges(propagation, geo) {
     for (const edge of propagation.honestEdges) {
       const from = projectPoint(
@@ -1718,8 +2410,8 @@
 
   function drawSelectionOverlay(selected, geo) {
     const graph = state.graph;
-    const extended = state.settings.trustMode === "extended";
-    if (!extended && selected.side === "honest") {
+    const weightedMode = state.settings.trustMode !== "direct";
+    if (!weightedMode && selected.side === "honest") {
       const radius = geo.honestRadius;
       for (const target of graph.outList[selected.index] || []) {
         const p = projectPoint("honest", state.honestPositions[target], geo);
@@ -1739,7 +2431,7 @@
         ctx.stroke();
       }
     } else if (
-      !extended &&
+      !weightedMode &&
       selected.side === "sybil" &&
       selected.index === 0 &&
       state.creatorTrusters.length > 0
@@ -1834,19 +2526,24 @@
 
     const selected = state.selected;
     const selectionContext = {};
-    const extended =
-      selected && state.settings.trustMode === "extended"
-        ? computeExtendedTrust(selected)
-        : null;
+    const mode = state.settings.trustMode;
+    let weighted = null;
+    if (
+      selected &&
+      (mode === "extended" || mode === "flow" || mode === "eigentrust")
+    ) {
+      const weights = trustWeightsFor(selected.side, selected.index);
+      weighted = { ...weights, ...weightedEdgesFor(selected, weights) };
+    }
 
     if (!selected) {
       selectionContext.honest = "all";
       selectionContext.sybil = "all";
-    } else if (extended) {
+    } else if (weighted) {
       selectionContext.honest = "weights";
-      selectionContext.honestWeights = extended.honestWeights;
+      selectionContext.honestWeights = weighted.honestWeights;
       selectionContext.sybil = "weights";
-      selectionContext.sybilWeights = extended.sybilWeights;
+      selectionContext.sybilWeights = weighted.sybilWeights;
     } else if (selected.side === "honest") {
       const targets = new Set(state.graph.outList[selected.index] || []);
       targets.add(selected.index);
@@ -1872,7 +2569,7 @@
     }
 
     if (selected) {
-      if (extended) drawExtendedEdges(extended, geo);
+      if (weighted) drawExtendedEdges(weighted, geo);
       else drawSelectedEdges(selected, geo);
     }
 
@@ -1885,18 +2582,59 @@
 
   // ---------- controls, summary, and selection UI ----------
 
+  function matchingPreset(settings) {
+    for (const key of Object.keys(PRESETS)) {
+      const preset = PRESETS[key];
+      if (
+        settings.honest === preset.honest &&
+        Math.abs(settings.mult - preset.mult) < 1e-9 &&
+        settings.creatorRequested === preset.creator &&
+        settings.mutualPct === preset.mutualPct &&
+        settings.hubPct === preset.hubPct
+      ) {
+        return key;
+      }
+    }
+    return "custom";
+  }
+
   function syncControlOutputs(settings) {
     ui.honestOut.textContent = `${settings.honest} nodes`;
     ui.multOut.textContent = `×${formatMultiplier(settings.mult)} · ${formatCount(settings.sybilCount)} Sybils`;
     const extended = settings.trustMode === "extended";
-    ui.trustViewControls.classList.toggle("is-extended", extended);
+    const alphaMode =
+      settings.trustMode === "flow" || settings.trustMode === "eigentrust";
+    const hasParam = extended || alphaMode;
+    ui.trustViewControls.classList.toggle("has-param", hasParam);
     ui.hopWeightControl.hidden = !extended;
     ui.hopWeight.disabled = !extended;
     ui.hopWeightOut.textContent = `${settings.hopWeightPct}% per hop`;
+    ui.alphaControl.hidden = !alphaMode;
+    ui.alphaSlider.disabled = !alphaMode;
+    if (alphaMode) {
+      const flow = settings.trustMode === "flow";
+      ui.alphaTitle.textContent = flow ? "Restart α" : "Damping α";
+      ui.alphaOutput.textContent = `${settings.alphaPct}%`;
+      ui.alphaControl.title = flow
+        ? "Restart probability α: each random-walk step restarts at the selected root with this probability. Higher α keeps trust closer to the root."
+        : "Damping factor α: probability of teleporting to the uniform honest seed distribution each EigenTrust step. Higher α makes scores more seed-dominated.";
+      if (Number(ui.alphaSlider.value) !== settings.alphaPct) {
+        ui.alphaSlider.value = String(settings.alphaPct);
+      }
+    }
     if (Number(ui.bucketK.value) !== settings.bucketSize) {
       ui.bucketK.value = String(settings.bucketSize);
     }
     ui.bucketKOut.textContent = String(settings.bucketSize);
+    ui.minSupportRow.hidden = !alphaMode;
+    ui.minSupport.disabled = !alphaMode;
+    if (Number(ui.minSupport.value) !== settings.minSupportPct) {
+      ui.minSupport.value = String(settings.minSupportPct);
+    }
+    ui.minSupportOut.textContent =
+      settings.minSupportPct === 0
+        ? "0% · all positive"
+        : `${settings.minSupportPct}% of max`;
     ui.creatorTrust.max = String(settings.honest);
     ui.creatorTrust.disabled = settings.sybilCount === 0;
     if (Number(ui.creatorTrust.value) !== settings.creatorRequested) {
@@ -1908,7 +2646,7 @@
       const trusters = settings.creatorTrusters;
       ui.creatorTrustOut.textContent = `${trusters} honest ${trusters === 1 ? "node" : "nodes"} → S001`;
     }
-    ui.mutualOut.textContent = `${settings.mutualPct}% two-way · ${100 - settings.mutualPct}% one-way`;
+    ui.mutualOut.textContent = `${settings.mutualPct}% mutual directed · ${100 - settings.mutualPct}% one-way`;
     if (settings.hubPct === 0) {
       ui.hubOut.textContent = "0% · flat horizontal";
     } else if (settings.hubPct === 100) {
@@ -1916,6 +2654,12 @@
     } else {
       ui.hubOut.textContent = `${settings.hubPct}% hub-and-spoke`;
     }
+    const presetKey = matchingPreset(settings);
+    if (ui.preset.value !== presetKey) ui.preset.value = presetKey;
+    ui.presetNote.textContent =
+      presetKey === "custom"
+        ? "Manual settings — adjust any control to explore a custom graph."
+        : PRESETS[presetKey].note;
     if (Number.parseInt(ui.seed.value, 10) !== settings.seed) {
       ui.seed.value = String(settings.seed);
     }
@@ -1993,6 +2737,52 @@
       )
       .join("");
 
+    const m = state.graphMetrics;
+    if (m) {
+      const graphCards = [
+        {
+          label: "Pair-level mutual",
+          value: `${(m.pairMutualShare * 100).toFixed(1)}%`,
+          note: `${formatCount(m.mutualPairs)} mutual of ${formatCount(m.drawnLinks)} drawn links`,
+        },
+        {
+          label: "Top 10% in-degree",
+          value: `${Math.round(m.topInShare * 100)}%`,
+          note: `${formatCount(m.topCount)} hubs receive ${formatCount(m.topInSum)} of ${formatCount(m.directed)} inbound edges`,
+        },
+        {
+          label: "In-degree Gini",
+          value: m.gini.toFixed(2),
+          note: "0 = flat · 1 = concentrated",
+        },
+        {
+          label: "Transitivity",
+          value: m.transitivity.toFixed(3),
+          note: "triangles / connected wedges",
+        },
+        {
+          label: "Giant component",
+          value: `${formatCount(m.giant)} / ${formatCount(H)}`,
+          note: `${Math.round((m.giant / Math.max(1, H)) * 100)}% weakly connected`,
+        },
+        {
+          label: "Avg shortest path",
+          value: m.avgShortestPath > 0 ? m.avgShortestPath.toFixed(2) : "—",
+          note: "undirected, within components",
+        },
+      ];
+      ui.graphGrid.innerHTML = graphCards
+        .map(
+          (card) => `
+            <div class="metric">
+              <span>${card.label}</span>
+              <strong>${card.value}</strong>
+              <small>${card.note}</small>
+            </div>`,
+        )
+        .join("");
+    }
+
     renderAggregateStats();
   }
 
@@ -2014,7 +2804,7 @@
   function extendedSelectionHtml(selected) {
     const settings = state.settings;
     const graph = state.graph;
-    const propagation = computeExtendedTrust(selected);
+    const propagation = trustWeightsFor(selected.side, selected.index);
     const H = settings.honest;
     const S = settings.sybilCount;
     const pct = settings.hopWeightPct;
@@ -2041,9 +2831,8 @@
       summary = `Simple extended trust at ${pct}% per hop (5% floor): reaches ${formatCount(propagation.honestReached)} of ${formatCount(H)} honest nodes and ${sybilPart}.`;
     } else {
       const isCreator = idx === 0;
-      const otherWeight = propagation.sybilStar
-        ? propagation.sybilStar.weight
-        : 0;
+      const otherWeight =
+        S > 1 ? propagation.sybilWeights[idx === 0 ? 1 : 0] : 0;
       head = `
         <div class="selection-head">
           <span class="node-badge sybil">S${padSybil(idx)}</span>
@@ -2166,6 +2955,193 @@
       <p class="selection-note">${note}</p>`;
   }
 
+  function flowSelectionHtml(selected) {
+    const settings = state.settings;
+    const graph = state.graph;
+    const H = settings.honest;
+    const S = settings.sybilCount;
+    const mode = settings.trustMode;
+    const alphaPct = settings.alphaPct;
+    const weights = trustWeightsFor(selected.side, selected.index);
+    const meta = weights.meta;
+    const isHonest = selected.side === "honest";
+    const idx = selected.index;
+    const modeTag = mode === "flow" ? "trust flow" : "global eigen";
+    const isHub = isHonest && settings.hubPct > 0 && graph.hubFlag[idx] === 1;
+
+    let head;
+    if (isHonest) {
+      head = `
+        <div class="selection-head">
+          <span class="node-badge honest">H${padHonest(idx)}</span>
+          <strong>Honest node #${idx + 1}</strong>
+          ${isHub ? '<span class="tag hub">hub</span>' : ""}
+          <span class="tag">honest</span>
+          <span class="tag">${modeTag}</span>
+          ${mode === "eigentrust" ? '<span class="tag">inspector</span>' : ""}
+        </div>`;
+    } else {
+      const isCreator = idx === 0;
+      head = `
+        <div class="selection-head">
+          <span class="node-badge sybil">S${padSybil(idx)}</span>
+          <strong>Sybil node #${idx + 1}</strong>
+          ${isCreator ? '<span class="tag creator">creator</span>' : ""}
+          <span class="tag sybil">sybil</span>
+          <span class="tag">one entity</span>
+          <span class="tag">${modeTag}</span>
+          ${mode === "eigentrust" ? '<span class="tag">inspector</span>' : ""}
+        </div>`;
+    }
+
+    let summary;
+    if (mode === "flow") {
+      if (isHonest) {
+        const sybilText =
+          S > 0
+            ? ` the Sybil cluster retains ${formatMassPercent(meta.rawSybilMass)} of raw mass` +
+              (S > 1
+                ? ` (S001 ${formatMassPercent(meta.rawS001Mass)}, each other Sybil ${formatMassPercent(meta.rawOtherMass)})`
+                : ` (all on S001)`)
+            : "";
+        summary =
+          `Trust flow with ${alphaPct}% restart at H${padHonest(idx)}: the root keeps ${formatMassPercent(meta.rawRootMass)} of raw mass, honest nodes together hold ${formatMassPercent(meta.rawHonestMass)},` +
+          `${sybilText ? `${sybilText}.` : " and there are no Sybils."} Converged in ${formatCount(meta.iterations)} iterations.`;
+      } else if (S <= 1) {
+        summary =
+          "Trust flow from S001: it is the only Sybil and has no outgoing trust to honest nodes, so 100% of the walk mass stays on S001.";
+      } else {
+        const otherWeight =
+          weights.sybilWeights[idx === 0 ? 1 : 0] > 0
+            ? weights.sybilWeights[idx === 0 ? 1 : 0]
+            : 0;
+        summary =
+          `Trust flow from S${padSybil(idx)}: all 100% of the mass stays inside the Sybil clique because Sybils have no outbound trust to honest nodes. ` +
+          `Normalized to the root, each other Sybil sits at ${formatWeightPercent(otherWeight)}.`;
+        if (idx === 0) {
+          const trusters = state.creatorTrusters.length;
+          summary += ` Honest trust into S001 still matters when another node is the root: S001 is trusted directly by ${formatCount(trusters)} honest ${trusters === 1 ? "node" : "nodes"}.`;
+        }
+      }
+    } else {
+      const sybilText =
+        S > 0
+          ? ` the Sybil cluster retains ${formatMassPercent(meta.rawSybilMass)} (S001 ${formatMassPercent(meta.rawS001Mass)}, each other Sybil ${formatMassPercent(meta.rawOtherMass)})`
+          : " there are no Sybils";
+      summary =
+        `Global EigenTrust with ${alphaPct}% damping and uniform honest seeds: honest nodes hold ${formatMassPercent(meta.rawHonestMass)} of global mass and${sybilText}. ` +
+        `Converged in ${formatCount(meta.iterations)} iterations (residual ${meta.residual.toExponential(1)}). ` +
+        "Every honest observer sees these same global scores — the clicked node is only an inspector.";
+    }
+
+    const honestList = [];
+    for (let i = 0; i < H; i++) {
+      if (isHonest && i === idx && mode === "flow") continue;
+      const weight = weights.honestWeights[i];
+      if (weight > 0) honestList.push({ index: i, weight });
+    }
+    honestList.sort((a, b) => b.weight - a.weight || a.index - b.index);
+    const honestChips = honestList
+      .map((item) =>
+        weightedChipHtml(
+          "honest",
+          item.index,
+          item.weight,
+          `H${padHonest(item.index)} has relative weight ${formatWeightPercent(item.weight)}`,
+        ),
+      )
+      .join("");
+    const honestBlock =
+      honestList.length > 0
+        ? `<span class="chip-label">${mode === "flow" ? "Other reached" : "Scored"} honest nodes (${formatCount(honestList.length)} of ${formatCount(H)})</span>
+           <div class="target-chips">${honestChips}</div>`
+        : "";
+
+    let sybilBlock = "";
+    if (S > 0) {
+      let sybilChips = "";
+      const positiveSybilCount = weights.sybilReached;
+      if (positiveSybilCount > 0) {
+        if (isHonest) {
+          if (weights.sybilWeights[0] > 0) {
+            sybilChips += weightedChipHtml(
+              "sybil",
+              0,
+              weights.sybilWeights[0],
+              `Sybil creator S001 has relative weight ${formatWeightPercent(weights.sybilWeights[0])}`,
+            );
+          }
+          if (S > 1) {
+            const otherWeight = weights.sybilWeights[1];
+            if (otherWeight > 0) {
+              sybilChips += `<span class="more-note">+${formatCount(S - 1)} other ${S - 1 === 1 ? "Sybil" : "Sybils"} at ${formatWeightPercent(otherWeight)}</span>`;
+            } else {
+              sybilChips +=
+                '<span class="more-note">Other Sybils are below the support cutoff</span>';
+            }
+          }
+        } else {
+          const others = [];
+          for (let j = 0; j < S; j++) {
+            if (j === idx) continue;
+            if (weights.sybilWeights[j] > 0) {
+              others.push({ index: j, weight: weights.sybilWeights[j] });
+            }
+          }
+          if (others.length <= 20) {
+            others.sort((a, b) => a.index - b.index);
+            sybilChips = others
+              .map((item) =>
+                weightedChipHtml(
+                  "sybil",
+                  item.index,
+                  item.weight,
+                  `S${padSybil(item.index)} has relative weight ${formatWeightPercent(item.weight)}`,
+                ),
+              )
+              .join("");
+          } else {
+            if (idx !== 0 && weights.sybilWeights[0] > 0) {
+              sybilChips += weightedChipHtml(
+                "sybil",
+                0,
+                weights.sybilWeights[0],
+                `Sybil creator S001 has relative weight ${formatWeightPercent(weights.sybilWeights[0])}`,
+              );
+            }
+            const rest =
+              others.length - (idx !== 0 && weights.sybilWeights[0] > 0 ? 1 : 0);
+            const repWeight =
+              weights.sybilWeights[1] > 0
+                ? weights.sybilWeights[1]
+                : weights.sybilWeights[0];
+            sybilChips += `<span class="more-note">+${formatCount(rest)} more Sybils at ${formatWeightPercent(repWeight)}</span>`;
+          }
+        }
+      }
+      if (sybilChips) {
+        sybilBlock = `<span class="chip-label">Sybils above support cutoff (${formatCount(positiveSybilCount)} of ${formatCount(S)})</span>
+          <div class="target-chips">${sybilChips}</div>`;
+      }
+    }
+
+    const cutoffNote =
+      settings.minSupportPct > 0
+        ? `Nodes below ${settings.minSupportPct}% of the strongest weight are hidden.`
+        : "Minimum support is 0%, so every positive-weight node is included.";
+    const note =
+      mode === "flow"
+        ? `Trust flow splits each node's weight across its outgoing trust edges and restarts at the root with probability ${alphaPct}%. Raw mass sums to 100% across all nodes; chip weights are relative to the strongest node (100%). ${cutoffNote} Click a chip to inspect that node.`
+        : `Global EigenTrust uses ${alphaPct}% damping with uniform seeds over honest nodes. Scores are global and seed-dependent; the selected node is only an inspector. Chip weights are relative to the highest-scoring node (100%). ${cutoffNote}`;
+
+    return `
+      ${head}
+      <p class="selection-summary">${summary}</p>
+      ${honestBlock}
+      ${sybilBlock}
+      <p class="selection-note">${note}</p>`;
+  }
+
   function renderSelection() {
     const selected = state.selected;
     ui.clearSelection.hidden = !selected;
@@ -2176,14 +3152,22 @@
           Click any node — or tap on mobile — to highlight trust from it.
           Background links stay faint; selecting a node dims the rest and brightens
           the trust it reaches. Change <strong>Mode</strong> to
-          <strong>Simple extended trust</strong> for weighted transitive reachability.
-          There is no flow or root calculation.
+          <strong>Simple extended trust</strong>, <strong>Trust flow</strong> for
+          a random walk with restart, or <strong>EigenTrust</strong> for a global
+          seed-dependent diagnostic.
         </p>`;
       return;
     }
 
-    if (state.settings.trustMode === "extended") {
-      ui.selectionBody.innerHTML = extendedSelectionHtml(selected);
+    if (
+      state.settings.trustMode === "extended" ||
+      state.settings.trustMode === "flow" ||
+      state.settings.trustMode === "eigentrust"
+    ) {
+      ui.selectionBody.innerHTML =
+        state.settings.trustMode === "extended"
+          ? extendedSelectionHtml(selected)
+          : flowSelectionHtml(selected);
       return;
     }
 
@@ -2245,7 +3229,7 @@
           chips ||
           '<span class="selection-empty">No outgoing trust edges.</span>'
         }</div>
-        <p class="selection-note">Direct outgoing trust only. Choose Simple extended trust in Mode for weighted transitive reach. Click a chip to inspect that node.</p>`;
+        <p class="selection-note">Direct outgoing trust only. Choose another Mode for extended trust, trust flow, or EigenTrust. Click a chip to inspect that node.</p>`;
       return;
     }
 
@@ -2332,7 +3316,7 @@
 
     const note = isCreator
       ? "The creator is the operator who generated the Sybil cluster. Honest trust into S001 arrives as one-way green edges. Click a chip to inspect that node."
-      : "Maximally co-trusting strategy: the Sybils form a complete clique where every Sybil trusts every other Sybil. Choose Simple extended trust in Mode for weighted transitive reach.";
+      : "Maximally co-trusting strategy: the Sybils form a complete clique where every Sybil trusts every other Sybil. Choose another Mode for extended trust, trust flow, or EigenTrust.";
 
     ui.selectionBody.innerHTML = `
       <div class="selection-head">
@@ -2351,6 +3335,7 @@
     const settings = readSettings();
     const previousSeed = state.settings ? state.settings.seed : null;
     const graph = generateHonestGraph(settings);
+    const graphMetrics = computeGraphMetrics(graph);
     const honestPositions = honestPositionsFor(settings, graph);
     const sybilPositions = makeLayout(settings.sybilCount, settings.seed, "sybil");
     const creatorTrusters =
@@ -2364,11 +3349,13 @@
 
     state.settings = settings;
     state.graph = graph;
+    state.graphMetrics = graphMetrics;
     state.honestPositions = honestPositions;
     state.sybilPositions = sybilPositions;
     state.creatorTrusters = creatorTrusters;
     state.creatorTrusterSet = new Set(creatorTrusters);
     state.graphVersion++;
+    trustWeightCache = new Map();
     ensureIds(settings);
 
     if (previousSeed !== null && previousSeed !== settings.seed) {
@@ -2397,15 +3384,43 @@
       rebuild();
       return;
     }
-    const trustMode = ui.trustMode.value === "extended" ? "extended" : "direct";
+    const modeValue = ui.trustMode.value;
+    const trustMode =
+      modeValue === "extended" ||
+      modeValue === "flow" ||
+      modeValue === "eigentrust"
+        ? modeValue
+        : "direct";
     const hopWeightPct = clampInt(ui.hopWeight.value, 5, 100, 50);
+    const alphaPct = clampInt(ui.alphaSlider.value, 5, 50, 15);
     if (
       state.settings.trustMode === trustMode &&
-      state.settings.hopWeightPct === hopWeightPct
+      state.settings.hopWeightPct === hopWeightPct &&
+      state.settings.alphaPct === alphaPct
     ) {
       return;
     }
-    state.settings = { ...state.settings, trustMode, hopWeightPct };
+    state.settings = {
+      ...state.settings,
+      trustMode,
+      hopWeightPct,
+      alphaPct,
+    };
+    syncControlOutputs(state.settings);
+    renderStaticInfo();
+    renderSelection();
+    renderRoutingPanel();
+    draw();
+  }
+
+  function updateMinSupport() {
+    if (!state.settings) {
+      rebuild();
+      return;
+    }
+    const minSupportPct = clampInt(ui.minSupport.value, 0, 50, 1);
+    if (state.settings.minSupportPct === minSupportPct) return;
+    state.settings = { ...state.settings, minSupportPct };
     syncControlOutputs(state.settings);
     renderStaticInfo();
     renderSelection();
@@ -2485,9 +3500,24 @@
     input.addEventListener("input", rebuild);
   }
 
+  ui.preset.addEventListener("change", () => {
+    const preset = PRESETS[ui.preset.value];
+    if (!preset) {
+      rebuild();
+      return;
+    }
+    ui.honest.value = String(preset.honest);
+    ui.mult.value = String(preset.mult);
+    ui.creatorTrust.value = String(preset.creator);
+    ui.mutual.value = String(preset.mutualPct);
+    ui.hub.value = String(preset.hubPct);
+    rebuild();
+  });
   ui.smooth.addEventListener("change", rebuild);
   ui.trustMode.addEventListener("change", updateTrustView);
   ui.hopWeight.addEventListener("input", updateTrustView);
+  ui.alphaSlider.addEventListener("input", updateTrustView);
+  ui.minSupport.addEventListener("input", updateMinSupport);
   ui.bucketK.addEventListener("input", updateBucketK);
   ui.seed.addEventListener("change", rebuild);
   ui.seed.addEventListener("keydown", (event) => {
