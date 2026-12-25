@@ -6,18 +6,20 @@
 //! cargo run --example web_sim --features harness
 //! ```
 //!
-//! Then open <http://127.0.0.1:8080>. The server serves a self-contained HTML,
-//! CSS, and JavaScript frontend and computes simulations on demand. No external
-//! web framework or CDN is used.
+//! Then open <http://127.0.0.1:8080>. The server serves the HTML, CSS, and
+//! JavaScript frontend from `web/`, reloads it in open tabs when those files
+//! change, and computes simulations on demand. No external web framework or
+//! CDN is used.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::error::Error;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use highline::core::{CoreSnapshot, DEFAULT_ALPHA};
 use highline::harness::attack;
@@ -30,12 +32,14 @@ use highline::harness::sim::{ActorId, TraceRecord};
 use highline::{EndpointId, Target};
 use serde::Serialize;
 
-const INDEX_HTML: &str = include_str!("../web/index.html");
-const APP_JS: &str = include_str!("../web/app.js");
-const STYLE_CSS: &str = include_str!("../web/style.css");
-const TRUST_HTML: &str = include_str!("../web/trust.html");
-const TRUST_JS: &str = include_str!("../web/trust.js");
-const TRUST_CSS: &str = include_str!("../web/trust.css");
+const WEB_ASSET_FILES: [&str; 6] = [
+    "index.html",
+    "app.js",
+    "style.css",
+    "trust.html",
+    "trust.js",
+    "trust.css",
+];
 
 const DEFAULT_PORT: u16 = 8080;
 const MIN_NODES: usize = 2;
@@ -301,48 +305,22 @@ fn handle_connection(
 
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     match path {
-        "/" => respond(
-            &mut stream,
-            200,
-            "OK",
-            "text/html; charset=utf-8",
-            INDEX_HTML.as_bytes(),
-        ),
-        "/app.js" => respond(
-            &mut stream,
-            200,
-            "OK",
-            "text/javascript; charset=utf-8",
-            APP_JS.as_bytes(),
-        ),
-        "/style.css" => respond(
-            &mut stream,
-            200,
-            "OK",
-            "text/css; charset=utf-8",
-            STYLE_CSS.as_bytes(),
-        ),
-        "/trust" | "/trust/" => respond(
-            &mut stream,
-            200,
-            "OK",
-            "text/html; charset=utf-8",
-            TRUST_HTML.as_bytes(),
-        ),
-        "/trust.js" => respond(
-            &mut stream,
-            200,
-            "OK",
-            "text/javascript; charset=utf-8",
-            TRUST_JS.as_bytes(),
-        ),
-        "/trust.css" => respond(
-            &mut stream,
-            200,
-            "OK",
-            "text/css; charset=utf-8",
-            TRUST_CSS.as_bytes(),
-        ),
+        "/" => serve_web_html(&mut stream, "index.html"),
+        "/app.js" => serve_web_asset(&mut stream, "app.js", "text/javascript; charset=utf-8"),
+        "/style.css" => serve_web_asset(&mut stream, "style.css", "text/css; charset=utf-8"),
+        "/trust" | "/trust/" => serve_web_html(&mut stream, "trust.html"),
+        "/trust.js" => serve_web_asset(&mut stream, "trust.js", "text/javascript; charset=utf-8"),
+        "/trust.css" => serve_web_asset(&mut stream, "trust.css", "text/css; charset=utf-8"),
+        "/__web-version" => {
+            let version = web_version();
+            respond(
+                &mut stream,
+                200,
+                "OK",
+                "text/plain; charset=utf-8",
+                version.as_bytes(),
+            )
+        }
         "/api/simulate" => match simulation_from_query(query, store) {
             Ok(response) => respond_json(&mut stream, 200, "OK", &response),
             Err(message) => {
@@ -376,6 +354,99 @@ fn handle_connection(
             "text/plain; charset=utf-8",
             b"not found",
         ),
+    }
+}
+
+fn web_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("web")
+}
+
+fn web_version() -> String {
+    let mut version = String::new();
+    for filename in WEB_ASSET_FILES {
+        let path = web_root().join(filename);
+        match std::fs::metadata(&path) {
+            Ok(metadata) => {
+                let modified_nanos = metadata
+                    .modified()
+                    .ok()
+                    .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+                    .map(|duration| duration.as_nanos())
+                    .unwrap_or(0);
+                version.push_str(&format!("{filename}:{modified_nanos}:{};", metadata.len()));
+            }
+            Err(_) => {
+                version.push_str(filename);
+                version.push_str(":missing;");
+            }
+        }
+    }
+    version
+}
+
+fn serve_web_asset(
+    stream: &mut TcpStream,
+    filename: &str,
+    content_type: &str,
+) -> Result<(), Box<dyn Error>> {
+    match std::fs::read(web_root().join(filename)) {
+        Ok(body) => respond(stream, 200, "OK", content_type, &body),
+        Err(error) => respond_web_error(stream, filename, &error),
+    }
+}
+
+fn serve_web_html(stream: &mut TcpStream, filename: &str) -> Result<(), Box<dyn Error>> {
+    match std::fs::read_to_string(web_root().join(filename)) {
+        Ok(html) => {
+            let body = inject_live_reload(&html, &web_version());
+            respond(
+                stream,
+                200,
+                "OK",
+                "text/html; charset=utf-8",
+                body.as_bytes(),
+            )
+        }
+        Err(error) => respond_web_error(stream, filename, &error),
+    }
+}
+
+fn respond_web_error(
+    stream: &mut TcpStream,
+    filename: &str,
+    error: &std::io::Error,
+) -> Result<(), Box<dyn Error>> {
+    let message = format!("failed to read web/{filename}: {error}");
+    respond(
+        stream,
+        500,
+        "Internal Server Error",
+        "text/plain; charset=utf-8",
+        message.as_bytes(),
+    )
+}
+
+fn inject_live_reload(html: &str, version: &str) -> String {
+    let script = format!(
+        r#"<script>
+(() => {{
+  const initial = "{version}";
+  async function poll() {{
+    try {{
+      const response = await fetch("/__web-version", {{ cache: "no-store" }});
+      if (!response.ok) return;
+      if ((await response.text()) !== initial) location.reload();
+    }} catch (_) {{}}
+  }}
+  poll();
+  setInterval(poll, 350);
+}})();
+</script>
+"#
+    );
+    match html.rfind("</body>") {
+        Some(index) => format!("{}{}{}", &html[..index], script, &html[index..]),
+        None => format!("{html}{script}"),
     }
 }
 
