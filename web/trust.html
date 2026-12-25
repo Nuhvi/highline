@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Highline — Trust-flow explorer</title>
+  <title>Highline — Trust soup</title>
   <link rel="stylesheet" href="trust.css">
 </head>
 <body>
@@ -14,7 +14,7 @@
           <div class="brand-mark" aria-hidden="true">H</div>
           <div>
             <h1>Highline</h1>
-            <p>Directed trust, per-observer POV &amp; bucket fill</p>
+            <p>Trust soup · honest web vs one Sybil entity</p>
           </div>
         </div>
         <nav class="view-nav" aria-label="Other simulations">
@@ -22,231 +22,105 @@
         </nav>
       </div>
 
-      <form id="trust-controls" class="controls trust-controls" novalidate>
-        <label title="Typical starting point for the trust scenario. Changing the preset resets the other controls; tweak them afterwards to explore.">
-          <span>Scenario</span>
-          <select id="trust-scenario">
-            <option value="bootstrap">Founders &amp; newcomers</option>
-            <option value="growing">Growing community</option>
-            <option value="compromised">Leaky endorser</option>
-            <option value="flood">Horizontal Sybil flood</option>
-          </select>
-        </label>
-        <label title="Deterministic seed for the honest graph, identities, and trust choices. Changing the Sybil multiplier, leaky endorser count, or trust-policy percentages keeps the same substrate and rerolls only the affected choices.">
-          <span>Seed</span>
-          <input id="trust-seed" type="number" min="0" max="99999" step="1" value="7">
-        </label>
-        <label title="Number of honest identities, including founders, 12 to 500. They form a small-world social substrate split into layout groups of 12.">
-          <span>Honest</span>
-          <input id="trust-honest" type="number" min="12" max="500" step="1" value="36">
-        </label>
-        <label title="Founders are the initial mutually trusting core. Newcomers start by trusting a subset of founders one-way.">
-          <span>Founders</span>
-          <input id="trust-founders" type="number" min="2" max="6" step="1" value="3">
-        </label>
-        <label class="ratio-control" title="Sybil identities per honest identity. Sybils are free, so the multiplier can be 0, 10, 100, or higher. Large populations are computed as a Sybil pool instead of drawing every identity.">
-          <span>Sybils × honest</span>
-          <span class="control-pair">
-            <input id="trust-sybil-ratio" type="number" min="0" max="1000" step="0.1" value="0">
-            <small id="trust-sybil-count">0 identities</small>
+      <form id="trust-controls" class="controls" autocomplete="off" onsubmit="return false">
+        <label class="control" title="Number of honest identities in the right-hand soup. Their positions are uniformly random.">
+          <span class="control-head">
+            <span class="control-title">Honest nodes</span>
+            <output id="honest-count-out" for="honest-count">60 nodes</output>
           </span>
+          <input id="honest-count" type="range" min="10" max="200" step="1" value="60">
         </label>
-        <label title="Honest identities whose endorsement list leaks to the whole Sybil pool. They remain honest candidates and observers; only their outgoing endorsement to the pool is malicious. They are chosen from high-in-degree non-founders.">
-          <span>Leaky endorsers</span>
-          <input id="trust-leaky" type="number" min="0" max="10" step="1" value="0">
-        </label>
-        <label title="Probability that an established member trusts a newer local social contact. This is only the ring/small-world channel; Adoption % adds referrals beyond local contacts.">
-          <span>Growth %</span>
-          <input id="trust-growth" type="number" min="0" max="100" step="1" value="0">
-        </label>
-        <label title="Probability that a newcomer receives one limited, one-way referral endorsement from a founder-reachable older member, preferring members outside its local social contacts. Each newcomer gets at most one adoption endorsement.">
-          <span>Adoption %</span>
-          <input id="trust-adoption" type="number" min="0" max="100" step="1" value="0">
-        </label>
-        <label title="Probability that an older-to-newer social endorsement is mirrored back by the newer member. It never makes a founder auto-trust a newcomer merely because the newcomer trusts the founder.">
-          <span>Reciprocity %</span>
-          <input id="trust-reciprocity" type="number" min="0" max="100" step="1" value="50">
-        </label>
-        <label title="Small-world shortcut probability: fraction of local social edges rewired to long-range contacts. Higher values shorten paths but reduce clustering.">
-          <span>Shortcut %</span>
-          <input id="trust-shortcut" type="number" min="0" max="50" step="1" value="10">
-        </label>
-        <label title="Routing table capacity per bucket. A bucket is captured when all K slots are Sybil.">
-          <span>K / bucket</span>
-          <input id="trust-k" type="number" min="1" max="32" step="1" value="8">
-        </label>
-        <label class="cutoff-control" title="Admission threshold for per-region endorsement support. It decides which candidates are eligible in a target region; it does not classify graph nodes as trusted. Flow mass is shown separately as a neutral gradient.">
-          <span>Support cutoff</span>
-          <span class="range-wrap">
-            <input id="trust-support-cutoff" type="range" min="0.05" max="5" step="0.05" value="1.5">
-            <output id="trust-support-cutoff-value" for="trust-support-cutoff">1.50%</output>
+
+        <label class="control" title="Sybil identities per honest identity. Sybils all belong to one entity. Both sides shrink their node radius as their population grows.">
+          <span class="control-head">
+            <span class="control-title">Sybil multiplier</span>
+            <output id="sybil-mult-out" for="sybil-mult">×3 · 180 Sybils</output>
           </span>
+          <input id="sybil-mult" type="range" min="0" max="50" step="0.5" value="3">
         </label>
-        <label class="toggle" title="When enabled, clicking a node toggles it in the active observer's anchor set. Shift-click does the same without changing this setting.">
-          <span>Edit anchors</span>
-          <input id="trust-edit-anchors" type="checkbox">
+
+        <label class="control" title="How many honest nodes directly trust the Sybil creator S001 — the operator who creates the other Sybil identities. These are one-way trust edges from the honest web into the Sybil cluster.">
+          <span class="control-head">
+            <span class="control-title">Creator trusted by</span>
+            <output id="creator-trust-out" for="creator-trust">2 honest nodes → S001</output>
+          </span>
+          <input id="creator-trust" type="range" min="0" max="60" step="1" value="2">
         </label>
-        <button id="trust-regenerate" type="button">New graph</button>
+
+        <label class="control" title="Share of honest direct-trust edges that are mutual two-way friendships (A ↔ B) versus one-way trust (A → B).">
+          <span class="control-head">
+            <span class="control-title">Two-way / one-way</span>
+            <output id="mutual-out" for="mutual">50% two-way · 50% one-way</output>
+          </span>
+          <input id="mutual" type="range" min="0" max="100" step="1" value="50">
+        </label>
+
+        <label class="control" title="How strongly honest edges follow hub-and-spoke bias. 0% is a flat horizontal web of trust where every honest node is equally likely to be trusted; 100% routes one-way trust from spokes into a small hub set, while mutual friendships keep both directions.">
+          <span class="control-head">
+            <span class="control-title">Hub-and-spoke / flat</span>
+            <output id="hub-out" for="hub">25% hub-and-spoke</output>
+          </span>
+          <input id="hub" type="range" min="0" max="100" step="1" value="25">
+        </label>
+
+        <div class="control seed-control">
+          <label class="control-head" for="trust-seed">
+            <span class="control-title">Seed</span>
+          </label>
+          <div class="seed-row">
+            <input id="trust-seed" type="number" min="0" max="99999" step="1" value="7" inputmode="numeric">
+            <button id="new-seed" type="button">New seed</button>
+          </div>
+        </div>
       </form>
     </header>
 
-    <div id="trust-status" class="status" role="status" aria-live="polite">Generating graph…</div>
-
-    <section class="stats" aria-label="Active observer POV summary">
-      <article class="stat">
-        <span class="stat-label">Anchors</span>
-        <strong id="stat-anchors">–</strong>
-      </article>
-      <article class="stat" title="Honest identities receiving any trust flow in the active observer's POV. Flow is a neutral diagnostic, not a routing admission decision.">
-        <span class="stat-label">Honest with flow</span>
-        <strong id="stat-honest-flow">–</strong>
-      </article>
-      <article class="stat" title="Newcomers with at least one incoming honest endorsement from a voucher that carries flow in the active POV. Structural inbound coverage is shown in the observer assessment.">
-        <span class="stat-label">Reachable inbound</span>
-        <strong id="stat-inbound">–</strong>
-      </article>
-      <article class="stat" title="Total trust mass sitting on the Sybil pool in the active POV. This can stay the same or rise when more Sybils are added.">
-        <span class="stat-label">Sybil pool mass</span>
-        <strong id="stat-pool-mass">–</strong>
-      </article>
-      <article class="stat" title="Pool mass divided by the number of Sybil identities. Adding Sybils lowers this even when total pool mass does not fall.">
-        <span class="stat-label">Per-Sybil mass</span>
-        <strong id="stat-per-sybil">–</strong>
-      </article>
-    </section>
-
-    <section class="pov-bar" aria-label="Observer point of view">
-      <label class="pov-control">
-        <span>Observer</span>
-        <select id="trust-observer"></select>
-      </label>
-      <label class="pov-control">
-        <span>Target</span>
-        <select id="trust-target-mode">
-          <option value="shared">Shared target (compare POVs)</option>
-          <option value="local">Own ID (local table)</option>
-        </select>
-      </label>
-      <label id="shared-target-control" class="pov-control">
-        <span>Shared target</span>
-        <select id="trust-target"></select>
-      </label>
-      <div class="pov-anchors-wrap">
-        <span class="pov-label">Anchors for this observer</span>
-        <div id="pov-anchors" class="pov-anchors"></div>
-        <button id="reset-anchors" class="mini-btn" type="button" title="Reset this observer's anchors to just itself">Reset to observer</button>
+    <section class="stage-panel" aria-label="Trust soup view">
+      <div class="stage-bar">
+        <div class="legend" aria-label="Legend">
+          <span><i class="legend-dot sybil"></i>Sybil (one entity)</span>
+          <span><i class="legend-creator"></i>Sybil creator S001</span>
+          <span><i class="legend-dot honest"></i>honest</span>
+          <span><i class="legend-hub"></i>honest hub</span>
+          <span><i class="legend-line one-way"></i>one-way trust →</span>
+          <span><i class="legend-line mutual"></i>two-way friendship ↔</span>
+          <span><i class="legend-line sybil"></i>complete Sybil trust ↔</span>
+        </div>
+        <label class="layout-toggle" title="Run a deterministic force-directed pass on the honest web: trust edges pull connected nodes together while nodes repel each other. Turn off for the uniform soup layout.">
+          <input id="smooth-layout" type="checkbox" checked>
+          <span>Smooth layout</span>
+        </label>
       </div>
-    </section>
-    <div id="pov-warning" class="pov-warning" role="status" hidden></div>
 
-    <main class="workspace">
-      <section class="panel graph-panel">
-        <div class="panel-heading">
-          <div>
-            <h2>Directed trust graph</h2>
-            <p class="hint">Click an honest node to view its POV. Shift-click, or enable <strong>Edit anchors</strong>, to toggle nodes — including the Sybil pool — as anchors for the active observer. Clicking the pool alone only focuses it. Arrows point from the endorser to the endorsed identity.</p>
-          </div>
-          <div class="legend" aria-label="Legend">
-            <span><i class="legend-node founder"></i>founder</span>
-            <span><i class="legend-node honest"></i>honest</span>
-            <span><i class="legend-node leaky"></i>leaky endorser</span>
-            <span><i class="legend-node sybil-pool"></i>Sybil pool</span>
-            <span><i class="legend-node no-flow"></i>no flow</span>
-            <span><i class="legend-ring anchor"></i>anchor</span>
-            <span><i class="legend-line honest"></i>one-way trust →</span>
-            <span><i class="legend-line mutual"></i>mutual trust ↔</span>
-            <span><i class="legend-line attack"></i>leaked endorsement →</span>
-          </div>
+      <div class="split-head">
+        <div class="pane-head sybil">
+          <h2>Sybil cluster</h2>
+          <p id="sybil-pane-sub">180 nodes · one entity · complete mutual trust</p>
         </div>
-        <div class="graph-shell">
-          <div class="zoom-controls" role="group" aria-label="Graph zoom and pan">
-            <button id="zoom-out" type="button" title="Zoom out" aria-label="Zoom out">−</button>
-            <span id="zoom-readout" class="zoom-readout">100%</span>
-            <button id="zoom-in" type="button" title="Zoom in" aria-label="Zoom in">+</button>
-            <button id="zoom-reset" type="button" title="Reset zoom and pan">Reset</button>
-          </div>
-          <div id="trust-graph" class="trust-graph"></div>
+        <div class="pane-head honest">
+          <h2>Honest web of trust</h2>
+          <p id="honest-pane-sub">60 nodes · 6 hubs · direct trust edges</p>
         </div>
-        <div class="graph-foot">
-          <span>Fill strength shows neutral trust-flow mass in the active observer's POV; faded dashed nodes receive no flow in that POV. Flow does not classify eligibility — support is tested per target region below. The gold ring marks the active observer's anchors. Hold <kbd>Ctrl</kbd>/<kbd>⌘</kbd> and scroll to zoom, or drag when zoomed to pan.</span>
-        </div>
-      </section>
-
-      <aside id="trust-inspector" class="panel inspector" aria-label="Observer POV details"></aside>
-    </main>
-
-    <section class="panel bucket-panel" aria-label="Horizontal bucket fill test">
-      <div class="panel-heading">
-        <div>
-          <h2>Horizontal bucket fill</h2>
-          <p class="hint">This is the only red/amber/green verdict. IDs are uniformly random with sampled bucket occupancy, no grinding. Sybils occupy slots only through per-region endorsement support; captured means Sybils take all <strong>K</strong> slots in one bucket of the active POV's target view.</p>
-        </div>
-        <div id="smallworld-stats" class="smallworld-stats" aria-label="Small-world substrate statistics"></div>
       </div>
-      <p id="bucket-context" class="bucket-context"></p>
-      <div class="bucket-metrics" aria-label="Bucket fill metrics">
-        <article class="bucket-metric" title="Number of observers included in the convergence comparison. Local table mode evaluates only the active observer.">
-          <span>Observers compared</span>
-          <strong id="bucket-observers">–</strong>
-        </article>
-        <article class="bucket-metric" title="Buckets in the active observer's target view where all K slots are Sybil, out of all 256 distance buckets">
-          <span>Captured buckets</span>
-          <strong id="bucket-captured">–</strong>
-        </article>
-        <article class="bucket-metric" title="Distinct eligible honest candidates in the active observer's target view that would have received a slot without eligible Sybil competition">
-          <span>Honest displaced</span>
-          <strong id="bucket-blocked">–</strong>
-        </article>
-        <article class="bucket-metric" title="Sybil share of all filled table slots in the active observer's target view">
-          <span>Sybil slot share</span>
-          <strong id="bucket-share">–</strong>
-        </article>
-        <article class="bucket-metric" title="Highest Sybil slots / K in any bucket of the active observer's target view">
-          <span>Worst bucket</span>
-          <strong id="bucket-worst">–</strong>
-        </article>
-      </div>
-      <div id="bucket-verdict" class="bucket-verdict" role="status" aria-live="polite"></div>
-      <div class="bucket-body">
-        <div id="bucket-chart" class="bucket-chart" aria-label="Bucket composition chart"></div>
-        <div class="bucket-side">
-          <div class="bucket-legend">
-            <span><i class="bucket-swatch honest"></i>honest selected slots</span>
-            <span><i class="bucket-swatch sybil"></i>Sybil selected slots</span>
-            <span><i class="bucket-swatch empty"></i>unfilled / ineligible</span>
-          </div>
-          <p id="bucket-summary" class="bucket-summary"></p>
-          <p class="bucket-note">Each target ID realizes one deterministic uniform-random occupancy, shared by every observer looking at that target. A voucher's support in a region is its global flow divided by the number of identities it endorses there, including Sybils for a leaky endorser. Internal Sybil endorsements are treated as a complete clique, with the aggregate pool split symmetrically across its identities: a bucket with one Sybil receives almost the whole pool mass from its peers, while a bucket with several splits that support. Flow mass is never used directly as an admission cutoff — only per-region support is compared with the support cutoff. Anchors bypass the cutoff but are ranked by actual support, never an artificial score of 1.</p>
-        </div>
+
+      <div class="canvas-shell">
+        <canvas id="trust-canvas" tabindex="0" aria-label="Trust soup">Your browser does not support canvas.</canvas>
       </div>
     </section>
 
-    <section class="panel convergence-panel" aria-label="Convergence across observer POVs">
-      <div class="panel-heading">
-        <div>
-          <h2>Convergence across POVs</h2>
-          <p class="hint">Same shared target, same IDs and buckets; each observer uses its own anchors and flow. Compare selected honest candidate sets and bucket verdicts.</p>
+    <section class="detail-grid">
+      <article class="panel selection-panel" aria-label="Selected node's direct trust">
+        <div class="panel-head-row">
+          <h2>Direct trust</h2>
+          <button id="clear-selection" class="mini-btn" type="button" hidden>Clear selection</button>
         </div>
-        <div id="convergence-stats" class="convergence-stats" aria-label="Convergence summary"></div>
-      </div>
-      <div id="convergence-body" class="convergence-body"></div>
-    </section>
+        <div id="selection-body"></div>
+      </article>
 
-    <section class="panel notes-panel" aria-label="How to read this simulation">
-      <article>
-        <span class="note-kicker">Flow and POV</span>
-        <h3>One trust view per observer</h3>
-        <p>An arrow <code>A → B</code> means A endorses B. Each observer starts its own random walk at its anchors, follows outgoing endorsements, and restarts at those anchors with probability 1 − λ (λ = 0.85). Fill strength is a neutral flow gradient, not an admission verdict. Pool total mass and per-Sybil mass are separate: adding Sybils lowers per-Sybil mass even when total pool mass does not fall. Anchoring a POV at the Sybil pool means trusting a Sybil identity as an anchor; that POV is marked leaky, seeds flow into the pool, and is still judged by actual bucket outcomes.</p>
-      </article>
-      <article>
-        <span class="note-kicker">Small-world growth</span>
-        <h3>Founders, referrals, leaky endorsers, and one-way trust</h3>
-        <p>The honest substrate is a ring lattice of local contacts with a small fraction of long-range shortcuts. Founders trust each other mutually. Newcomers trust one or more founders immediately. Established members extend trust to newer local contacts through Growth %, and Adoption % adds at most one one-way referral from a founder-reachable older member, preferring contacts outside the local ring. Reciprocity mirrors an older-to-newer endorsement back, but never makes a founder auto-trust a newcomer. A leaky endorser remains an honest identity and candidate; it just adds an endorsement to every Sybil identity in the pool.</p>
-      </article>
-      <article>
-        <span class="note-kicker">Bucket fill and convergence</span>
-        <h3>Same target, different points of view</h3>
-        <p>For a shared target, every observer sees the same target-relative buckets and the same sampled Sybil occupancy, but ranks candidates using its own anchors and flow. Convergence measures how much those observers agree on the selected honest candidate set and bucket outcome. Local table mode instead uses each observer's own ID as the target. Only the bucket panel is red, amber, or green; leaky anchors and per-observer differences are reported separately.</p>
+      <article class="panel summary-panel" aria-label="Population and trust totals">
+        <h2>Population &amp; trust totals</h2>
+        <div id="summary-grid" class="summary-grid"></div>
+        <p class="panel-note">Direct trust only. Every honest node trusts at least one other, and S001 is the Sybil creator. No roots, anchors, flow, buckets, or transitive calculations yet.</p>
       </article>
     </section>
   </div>
