@@ -22,41 +22,6 @@
         </nav>
       </div>
 
-    </header>
-
-    <section class="stage-panel" aria-label="Trust soup view">
-      <div class="stage-bar">
-        <div class="legend" aria-label="Legend">
-          <span><i class="legend-dot sybil"></i>Sybil (one entity)</span>
-          <span><i class="legend-creator"></i>Sybil creator S001</span>
-          <span><i class="legend-dot honest"></i>honest</span>
-          <span><i class="legend-hub"></i>honest hub</span>
-          <span><i class="legend-line one-way"></i>one-way trust →</span>
-          <span><i class="legend-line mutual"></i>two-way friendship ↔</span>
-          <span><i class="legend-line sybil"></i>complete Sybil trust ↔</span>
-        </div>
-        <label class="layout-toggle" title="Run a deterministic force-directed pass on the honest web: trust edges pull connected nodes together while nodes repel each other. Turn off for the uniform soup layout.">
-          <input id="smooth-layout" type="checkbox" checked>
-          <span>Smooth layout</span>
-        </label>
-      </div>
-
-      <div class="split-head">
-        <div class="pane-head sybil">
-          <h2>Sybil cluster</h2>
-          <p id="sybil-pane-sub">360 nodes · one entity · complete mutual trust</p>
-        </div>
-        <div class="pane-head honest">
-          <h2>Honest web of trust</h2>
-          <p id="honest-pane-sub">120 nodes · 12 hubs · direct trust edges</p>
-        </div>
-      </div>
-
-      <div class="canvas-shell">
-        <canvas id="trust-canvas" tabindex="0" aria-label="Trust soup">Your browser does not support canvas.</canvas>
-      </div>
-    </section>
-
 
     <form id="trust-controls" class="controls" autocomplete="off" onsubmit="return false">
       <div class="preset-strip">
@@ -123,7 +88,53 @@
       </div>
     </form>
 
+    </header>
+
+    <main class="workspace">
+
+    <section class="stage-panel" aria-label="Trust soup view">
+      <div class="stage-bar">
+        <div class="legend" aria-label="Legend">
+          <span><i class="legend-dot sybil"></i>Sybil (one entity)</span>
+          <span><i class="legend-creator"></i>Sybil creator S001</span>
+          <span><i class="legend-dot honest"></i>honest</span>
+          <span><i class="legend-hub"></i>honest hub</span>
+          <span><i class="legend-line one-way"></i>one-way trust →</span>
+          <span><i class="legend-line mutual"></i>two-way friendship ↔</span>
+          <span><i class="legend-line sybil"></i>complete Sybil trust ↔</span>
+        </div>
+        <label class="layout-toggle" title="Run a deterministic force-directed pass on the honest web: trust edges pull connected nodes together while nodes repel each other. Turn off for the uniform soup layout.">
+          <input id="smooth-layout" type="checkbox" checked>
+          <span>Smooth layout</span>
+        </label>
+      </div>
+
+      <div class="split-head">
+        <div class="pane-head honest">
+          <h2>Honest web of trust</h2>
+          <p id="honest-pane-sub">120 nodes · 12 hubs · direct trust edges</p>
+        </div>
+        <div class="pane-head sybil">
+          <h2>Sybil cluster</h2>
+          <p id="sybil-pane-sub">360 nodes · one entity · complete mutual trust</p>
+        </div>
+      </div>
+
+      <div class="canvas-shell">
+        <canvas id="trust-canvas" tabindex="0" aria-label="Trust soup">Your browser does not support canvas.</canvas>
+      </div>
+    </section>
+
+
+
+
     <section class="detail-grid">
+      <article class="panel quality-panel" aria-label="Solution quality at a glance">
+        <h2>Solution quality at a glance</h2>
+        <div id="quality-grid" class="summary-grid"></div>
+        <p id="quality-note" class="panel-note"></p>
+      </article>
+
       <article class="panel selection-panel" aria-label="Trust view">
         <div class="panel-head-row">
           <h2>Trust view</h2>
@@ -152,6 +163,7 @@
               <output id="alpha-out" for="alpha-slider">15%</output>
             </span>
             <input id="alpha-slider" type="range" min="5" max="50" step="5" value="15">
+            <span id="alpha-help" class="field-help"></span>
           </label>
         </div>
         <div id="selection-body"></div>
@@ -194,6 +206,7 @@
         </div>
       </article>
     </section>
+    </main>
   </div>
 
   <script src="trust.js"></script>

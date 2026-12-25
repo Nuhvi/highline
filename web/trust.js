@@ -12,6 +12,7 @@
   const FLOW_TOLERANCE = 1e-9;
   const FLOW_MAX_ITERATIONS = 600;
   const MIN_WEIGHT_EPS = 1e-12;
+  const HONEST_PANE_SHARE = 0.68;
   const BUCKET_COUNT = 256;
   const DEFAULT_BUCKET_SIZE = 20;
   const FULL_RING = 1n << 256n;
@@ -44,6 +45,7 @@
     alphaSlider: document.getElementById("alpha-slider"),
     alphaOutput: document.getElementById("alpha-out"),
     alphaTitle: document.getElementById("alpha-title"),
+    alphaHelp: document.getElementById("alpha-help"),
     alphaControl: document.getElementById("alpha-control"),
     trustViewControls: document.getElementById("trust-view-controls"),
     mutual: document.getElementById("mutual"),
@@ -65,6 +67,8 @@
     minSupportRow: document.getElementById("min-support-row"),
     minSupport: document.getElementById("min-support"),
     minSupportOut: document.getElementById("min-support-out"),
+    qualityGrid: document.getElementById("quality-grid"),
+    qualityNote: document.getElementById("quality-note"),
     summaryGrid: document.getElementById("summary-grid"),
     graphGrid: document.getElementById("graph-grid"),
     aggregateGrid: document.getElementById("aggregate-grid"),
@@ -1148,7 +1152,11 @@
     let massOther = 0;
     let admittedSybil = 0;
     let iterationsSum = 0;
+    let maxIterations = 0;
     let residualMax = 0;
+    let reachedHonestSum = 0;
+    let reachedSybilSum = 0;
+    const observerViews = [];
 
     for (let observer = 0; observer < H; observer++) {
       const weights = trustWeightsFor("honest", observer);
@@ -1158,12 +1166,20 @@
       totalShare += table.sybilShare;
       totalSybilOnly += table.sybilOnlyBuckets;
       if (table.sybilSlots > 0) affectedNodes++;
+      reachedHonestSum += weights.honestReached || 0;
+      reachedSybilSum += weights.sybilReached || 0;
+      observerViews.push({
+        honest: weights.honestWeights,
+        s0: S > 0 ? weights.sybilWeights[0] || 0 : 0,
+        sOther: S > 1 ? weights.sybilWeights[1] || 0 : 0,
+      });
       if (weights.meta && (mode === "flow" || mode === "eigentrust")) {
         massSybil += weights.meta.rawSybilMass || 0;
         massS001 += weights.meta.rawS001Mass || 0;
         massOther += weights.meta.rawOtherMass || 0;
         admittedSybil += weights.sybilReached || 0;
         iterationsSum += weights.meta.iterations || 0;
+        maxIterations = Math.max(maxIterations, weights.meta.iterations || 0);
         residualMax = Math.max(residualMax, weights.meta.residual || 0);
       }
 
@@ -1209,6 +1225,40 @@
             residualMax,
           }
         : null;
+    const viewNorms = new Float64Array(observerViews.length);
+    for (let i = 0; i < observerViews.length; i++) {
+      const view = observerViews[i];
+      let sumSq = 0;
+      for (let h = 0; h < H; h++) {
+        const w = view.honest[h];
+        sumSq += w * w;
+      }
+      sumSq += view.s0 * view.s0 + (S - 1) * view.sOther * view.sOther;
+      viewNorms[i] = Math.sqrt(sumSq);
+    }
+    let agreementSum = 0;
+    let agreementPairs = 0;
+    for (let i = 0; i < observerViews.length; i++) {
+      const a = observerViews[i];
+      for (let j = i + 1; j < observerViews.length; j++) {
+        const denominator = viewNorms[i] * viewNorms[j];
+        if (!(denominator > 0)) continue;
+        const b = observerViews[j];
+        let dot = a.s0 * b.s0 + (S - 1) * a.sOther * b.sOther;
+        for (let h = 0; h < H; h++) dot += a.honest[h] * b.honest[h];
+        agreementSum += dot / denominator;
+        agreementPairs++;
+      }
+    }
+    const avgViewAgreement = agreementPairs > 0 ? agreementSum / agreementPairs : 1;
+    const convergence =
+      mode === "flow" || mode === "eigentrust"
+        ? {
+            avgIterations: H > 0 ? iterationsSum / H : 0,
+            maxIterations,
+            residualMax,
+          }
+        : null;
     const value = {
       totalHonest: H,
       avgSybilShare: H > 0 ? totalShare / H : 0,
@@ -1218,9 +1268,121 @@
       worstSybilOnly,
       affectedNodes,
       massAudit,
+      avgHonestReached: H > 0 ? reachedHonestSum / H : 0,
+      avgSybilReached: H > 0 ? reachedSybilSum / H : 0,
+      avgViewAgreement,
+      convergence,
     };
     aggregateCache = { key, value };
     return value;
+  }
+
+  function renderQualityPanel() {
+    if (!state.settings) return;
+    const settings = state.settings;
+    const agg = getAggregateStats();
+    const selected = state.selected;
+    const mode = settings.trustMode;
+    const massMode = mode === "flow" || mode === "eigentrust";
+    const H = settings.honest;
+    const S = settings.sybilCount;
+
+    let selHonest = null;
+    let selSybil = null;
+    let selLabel = "";
+    let selMeta = null;
+    if (selected) {
+      const weights = trustWeightsFor(selected.side, selected.index);
+      selHonest = weights.honestReached || 0;
+      selSybil = weights.sybilReached || 0;
+      selLabel =
+        selected.side === "honest"
+          ? `H${padHonest(selected.index)}`
+          : `S${padSybil(selected.index)}`;
+      selMeta = weights.meta || null;
+    }
+
+    const selectedNote = selected
+      ? mode === "eigentrust"
+        ? `${selLabel} · global inspector view`
+        : `${selLabel} · includes selected node if admitted`
+      : "Select any node to inspect its view";
+
+    let convergenceValue;
+    let convergenceNote;
+    if (massMode) {
+      const conv = agg.convergence;
+      const selIters =
+        selMeta && Number.isFinite(selMeta.iterations)
+          ? selMeta.iterations
+          : null;
+      convergenceValue = `${conv.avgIterations.toFixed(0)} iters avg`;
+      convergenceNote =
+        `${formatCount(conv.maxIterations)} max` +
+        (mode === "eigentrust" ? " · global" : selIters !== null ? ` · selected ${selIters}` : "") +
+        ` · residual ≤${conv.residualMax.toExponential(1)}`;
+    } else {
+      convergenceValue = "closed form";
+      convergenceNote =
+        mode === "extended"
+          ? "single weighted pass · no iteration"
+          : "direct outgoing trust · no iteration";
+    }
+
+    const avgFormat = (value) =>
+      value === 0 ? "0" : value < 1 ? value.toFixed(2) : value.toFixed(1);
+    const cards = [
+      {
+        label: "Avg reached honest",
+        value: `${avgFormat(agg.avgHonestReached)} / ${formatCount(H)}`,
+        note: `mean across ${formatCount(H)} honest observers`,
+      },
+      {
+        label: "Avg reached Sybils",
+        value: `${avgFormat(agg.avgSybilReached)} / ${formatCount(S)}`,
+        note:
+          settings.minSupportPct > 0 && massMode
+            ? `above ${settings.minSupportPct}% support cutoff`
+            : "positive-weight nodes admitted",
+      },
+      {
+        label: "Selected reached honest",
+        value: selected ? `${formatCount(selHonest)} / ${formatCount(H)}` : "—",
+        note: selectedNote,
+      },
+      {
+        label: "Selected reached Sybils",
+        value: selected ? `${formatCount(selSybil)} / ${formatCount(S)}` : "—",
+        note: selectedNote,
+      },
+      {
+        label: "Convergence",
+        value: convergenceValue,
+        note: convergenceNote,
+      },
+      {
+        label: "View agreement",
+        value: agg.avgViewAgreement.toFixed(2),
+        note: "pairwise cosine across honest nodes · 1 = identical views",
+      },
+    ];
+
+    ui.qualityGrid.innerHTML = cards
+      .map(
+        (card) => `
+          <div class="metric">
+            <span>${card.label}</span>
+            <strong>${card.value}</strong>
+            <small>${card.note}</small>
+          </div>`,
+      )
+      .join("");
+    ui.qualityNote.textContent =
+      mode === "eigentrust"
+        ? "Reached counts use nodes above the support cutoff. EigenTrust scores are global, so every honest observer has the same view and view agreement is 1.00; the selected node is only an inspector."
+        : mode === "flow"
+          ? "Reached counts use nodes above the support cutoff. View agreement is the average pairwise cosine similarity of honest observers' weight vectors (1 = every node sees the same distribution)."
+          : "Reached counts use positive trust weights. View agreement is the average pairwise cosine similarity of honest observers' weight vectors (1 = every node sees the same distribution).";
   }
 
   function renderRoutingPanel() {
@@ -1285,7 +1447,7 @@
       settings.trustMode === "extended"
         ? `Simple extended trust uses ${settings.hopWeightPct}% per hop with a 5% floor; unreached nodes are ignored.${cutoffNote}`
         : settings.trustMode === "flow"
-          ? `Trust flow is a random walk with ${settings.alphaPct}% restart at ${label}; raw mass sums to 100% across all nodes.${cutoffNote}`
+          ? `Trust flow is a random walk that jumps back to ${label} with ${settings.alphaPct}% probability each step; raw mass sums to 100% across all nodes.${cutoffNote}`
           : settings.trustMode === "eigentrust"
             ? `Global EigenTrust with ${settings.alphaPct}% damping and uniform honest seeds; the same global scores apply to every observer.${cutoffNote}`
             : `Direct weights are 100% for directly trusted nodes and 0% otherwise; zero-weight nodes are ignored.${cutoffNote}`;
@@ -1757,28 +1919,42 @@
     const settings = state.settings;
     const w = Math.max(1, width);
     const h = Math.max(1, height);
-    const mid = w / 2;
     const pad = Math.max(8, Math.min(16, Math.min(w, h) * 0.025));
-    const paneW = Math.max(1, mid - pad * 2);
-    const paneH = Math.max(1, h - pad * 2);
-    const area = paneW * paneH;
+    const paneW = Math.max(1, w - pad * 2);
+    const totalPaneH = Math.max(1, h - pad * 2);
+    const honestH = Math.max(1, totalPaneH * HONEST_PANE_SHARE);
+    const sybilH = Math.max(1, totalPaneH - honestH);
+    const dividerY = pad + honestH;
+    const honestRect = { x: pad, y: pad, w: paneW, h: honestH };
+    const sybilRect = { x: pad, y: dividerY, w: paneW, h: sybilH };
     const H = settings ? settings.honest : 0;
     const S = settings ? settings.sybilCount : 0;
-    const honestRadius = H > 0 ? clamp(0.09 * Math.sqrt(area / H), 0.85, 8) : 0;
-    const sybilRadius = S > 0 ? clamp(0.09 * Math.sqrt(area / S), 0.6, 6) : 0;
-    return { w, h, mid, pad, paneW, paneH, honestRadius, sybilRadius };
+    const honestRadius =
+      H > 0
+        ? clamp(0.09 * Math.sqrt((paneW * honestH) / H), 0.85, 8)
+        : 0;
+    const sybilRadius =
+      S > 0
+        ? clamp(0.09 * Math.sqrt((paneW * sybilH) / S), 0.6, 6)
+        : 0;
+    return {
+      w,
+      h,
+      pad,
+      paneW,
+      dividerY,
+      honestRect,
+      sybilRect,
+      honestRadius,
+      sybilRadius,
+    };
   }
 
   function projectPoint(side, pos, geo) {
-    if (side === "honest") {
-      return {
-        x: geo.mid + geo.pad + pos.x * geo.paneW,
-        y: geo.pad + pos.y * geo.paneH,
-      };
-    }
+    const rect = side === "honest" ? geo.honestRect : geo.sybilRect;
     return {
-      x: geo.pad + pos.x * geo.paneW,
-      y: geo.pad + pos.y * geo.paneH,
+      x: rect.x + pos.x * rect.w,
+      y: rect.y + pos.y * rect.h,
     };
   }
 
@@ -2483,33 +2659,35 @@
 
     const geo = geometryFor(width, height);
 
-    // Two half-pane backgrounds and a divider.
-    ctx.fillStyle = "rgba(180, 35, 35, 0.045)";
-    ctx.fillRect(0, 0, geo.mid, height);
+    // Honest pane on top, shorter Sybil pane below.
     ctx.fillStyle = "rgba(45, 95, 139, 0.045)";
-    ctx.fillRect(geo.mid, 0, width - geo.mid, height);
+    ctx.fillRect(0, 0, width, geo.dividerY);
+    ctx.fillStyle = "rgba(180, 35, 35, 0.045)";
+    ctx.fillRect(0, geo.dividerY, width, Math.max(0, height - geo.dividerY));
     ctx.strokeStyle = "rgba(23, 23, 19, 0.18)";
     ctx.lineWidth = 1;
-    const dividerX = Math.round(geo.mid) + 0.5;
+    const dividerY = Math.round(geo.dividerY) + 0.5;
     ctx.beginPath();
-    ctx.moveTo(dividerX, 0);
-    ctx.lineTo(dividerX, height);
+    ctx.moveTo(0, dividerY);
+    ctx.lineTo(width, dividerY);
     ctx.stroke();
 
     if (state.settings.sybilCount === 0) {
+      const centerX = width / 2;
+      const centerY = geo.sybilRect.y + geo.sybilRect.h / 2;
       ctx.save();
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
       ctx.fillStyle = "rgba(95, 93, 85, 0.72)";
       ctx.font =
         '600 12px ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace';
-      ctx.fillText("Sybil cluster is empty", geo.mid / 2, height / 2 - 8);
+      ctx.fillText("Sybil cluster is empty", centerX, centerY - 8);
       ctx.font =
         '11px ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace';
       ctx.fillText(
         "Raise the Sybil multiplier to add nodes",
-        geo.mid / 2,
-        height / 2 + 11,
+        centerX,
+        centerY + 11,
       );
       ctx.restore();
     }
@@ -2613,11 +2791,16 @@
     ui.alphaSlider.disabled = !alphaMode;
     if (alphaMode) {
       const flow = settings.trustMode === "flow";
-      ui.alphaTitle.textContent = flow ? "Restart α" : "Damping α";
+      ui.alphaTitle.textContent = flow
+        ? "Restart probability α"
+        : "Damping probability α";
       ui.alphaOutput.textContent = `${settings.alphaPct}%`;
+      ui.alphaHelp.textContent = flow
+        ? `Each step returns to the selected node with ${settings.alphaPct}% probability instead of following another edge. Lower values let trust travel farther.`
+        : `Each step teleports to the uniform honest seed set with ${settings.alphaPct}% probability. Higher values make scores more seed-dominated.`;
       ui.alphaControl.title = flow
-        ? "Restart probability α: each random-walk step restarts at the selected root with this probability. Higher α keeps trust closer to the root."
-        : "Damping factor α: probability of teleporting to the uniform honest seed distribution each EigenTrust step. Higher α makes scores more seed-dominated.";
+        ? "Restart probability α: each random-walk step restarts at the selected root with this probability instead of following another outgoing trust edge. Higher α keeps trust closer to the root."
+        : "Damping probability α: each EigenTrust step teleports to the uniform honest seed distribution with this probability. Higher α makes scores more seed-dominated.";
       if (Number(ui.alphaSlider.value) !== settings.alphaPct) {
         ui.alphaSlider.value = String(settings.alphaPct);
       }
@@ -2783,6 +2966,7 @@
         .join("");
     }
 
+    renderQualityPanel();
     renderAggregateStats();
   }
 
@@ -3131,8 +3315,8 @@
         : "Minimum support is 0%, so every positive-weight node is included.";
     const note =
       mode === "flow"
-        ? `Trust flow splits each node's weight across its outgoing trust edges and restarts at the root with probability ${alphaPct}%. Raw mass sums to 100% across all nodes; chip weights are relative to the strongest node (100%). ${cutoffNote} Click a chip to inspect that node.`
-        : `Global EigenTrust uses ${alphaPct}% damping with uniform seeds over honest nodes. Scores are global and seed-dependent; the selected node is only an inspector. Chip weights are relative to the highest-scoring node (100%). ${cutoffNote}`;
+        ? `Trust flow follows outgoing trust edges like a random walk. At each step there is a ${alphaPct}% chance of jumping back to the root (restart α) instead of continuing; lower α lets trust travel farther. Raw mass sums to 100% across all nodes; chip weights are relative to the strongest node (100%). ${cutoffNote} Click a chip to inspect that node.`
+        : `Global EigenTrust uses ${alphaPct}% damping (α): each step teleports back to the uniform honest seed set with that probability. Scores are global and seed-dependent; the selected node is only an inspector. Chip weights are relative to the highest-scoring node (100%). ${cutoffNote}`;
 
     return `
       ${head}
@@ -3446,6 +3630,7 @@
     if (side === "honest" && (index < 0 || index >= state.settings.honest)) return;
     if (side === "sybil" && (index < 0 || index >= state.settings.sybilCount)) return;
     state.selected = { side, index };
+    renderQualityPanel();
     renderSelection();
     renderRoutingPanel();
     draw();
@@ -3454,6 +3639,7 @@
   function clearSelection() {
     if (!state.selected) return;
     state.selected = null;
+    renderQualityPanel();
     renderSelection();
     renderRoutingPanel();
     draw();
@@ -3470,7 +3656,7 @@
     if (x < 0 || y < 0 || x > rect.width || y > rect.height) return null;
 
     const geo = geometryFor(rect.width, rect.height);
-    const side = x < geo.mid ? "sybil" : "honest";
+    const side = y < geo.dividerY ? "honest" : "sybil";
     const positions = side === "honest" ? state.honestPositions : state.sybilPositions;
     const radius = side === "honest" ? geo.honestRadius : geo.sybilRadius;
     const threshold = Math.max(radius + 6, 11);
@@ -3480,13 +3666,9 @@
     let bestDistSq = Infinity;
     for (let i = 0; i < positions.length; i++) {
       const pos = positions[i];
-      const px =
-        side === "honest"
-          ? geo.mid + geo.pad + pos.x * geo.paneW
-          : geo.pad + pos.x * geo.paneW;
-      const py = geo.pad + pos.y * geo.paneH;
-      const dx = px - x;
-      const dy = py - y;
+      const p = projectPoint(side, pos, geo);
+      const dx = p.x - x;
+      const dy = p.y - y;
       const distSq = dx * dx + dy * dy;
       if (distSq <= thresholdSq && distSq < bestDistSq) {
         bestDistSq = distSq;

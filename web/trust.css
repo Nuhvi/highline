@@ -74,6 +74,10 @@ button {
   border-bottom: 2px solid var(--ink);
 }
 
+.topbar #trust-controls {
+  margin-top: 0;
+}
+
 .topline {
   display: flex;
   align-items: center;
@@ -399,16 +403,16 @@ button {
 
 .pane-head {
   min-width: 0;
-  padding: 10px 14px 9px;
-}
-
-.pane-head.sybil {
-  border-right: 1px solid var(--line);
-  background: rgba(180, 35, 35, 0.055);
+  padding: 9px 14px 8px;
 }
 
 .pane-head.honest {
   background: rgba(45, 95, 139, 0.055);
+}
+
+.pane-head.sybil {
+  border-left: 1px solid var(--line);
+  background: rgba(180, 35, 35, 0.055);
 }
 
 .pane-head h2 {
@@ -438,7 +442,7 @@ button {
 
 .canvas-shell {
   position: relative;
-  height: clamp(440px, 64vh, 720px);
+  height: clamp(520px, 64vh, 720px);
   border-top: 1px solid var(--line);
   background: var(--surface);
 }
@@ -455,12 +459,28 @@ button {
 
 /* Details */
 
+.workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 1.08fr) minmax(460px, 0.92fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.workspace > .stage-panel {
+  position: sticky;
+  top: 14px;
+}
+
 .detail-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1.12fr) minmax(320px, 0.98fr) minmax(270px, 0.82fr);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 14px;
-  margin-top: 14px;
   align-items: start;
+}
+
+.detail-grid .summary-panel,
+.detail-grid .quality-panel {
+  grid-column: 1 / -1;
 }
 
 .panel {
@@ -734,11 +754,20 @@ button {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
+  .workspace {
+    grid-template-columns: 1fr;
+  }
+
+  .workspace > .stage-panel {
+    position: static;
+  }
+
   .detail-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
-  .detail-grid .summary-panel {
+  .detail-grid .summary-panel,
+  .detail-grid .quality-panel {
     grid-column: 1 / -1;
   }
 }
@@ -763,7 +792,7 @@ button {
   }
 
   .canvas-shell {
-    height: clamp(400px, 62vh, 580px);
+    height: clamp(480px, 68vh, 620px);
   }
 
   .pane-head {
@@ -1105,6 +1134,13 @@ button {
   margin: 0;
   accent-color: var(--accent);
   cursor: pointer;
+}
+
+.field-help {
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 0.56rem;
+  line-height: 1.4;
 }
 
 .trust-weight-field[hidden] {
