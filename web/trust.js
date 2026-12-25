@@ -354,11 +354,22 @@
           for (let b = 0; b < H && !repaired; b++) {
             if (!adj[a][b] || adj[b][a]) continue;
             let x = -1;
-            if (b !== u && b !== a && !adj[b][u]) {
+            if (
+              b !== u &&
+              b !== a &&
+              !adj[b][u] &&
+              !adj[u][b]
+            ) {
               x = b;
             } else {
               for (let v = 0; v < H; v++) {
-                if (v !== u && v !== a && !adj[v][u] && v !== b) {
+                if (
+                  v !== u &&
+                  v !== a &&
+                  v !== b &&
+                  !adj[v][u] &&
+                  !adj[u][v]
+                ) {
                   x = v;
                   break;
                 }
@@ -415,8 +426,8 @@
         }
         if (repaired) continue;
 
-        // Last resort: give u a new one-way edge to a node not already
-        // trusting u.
+        // Emergency fallback (expected to be unreachable for H >= 5):
+        // give u a new one-way edge to a node not adjacent to it.
         for (let x = 0; x < H; x++) {
           if (x !== u && !adj[x][u] && !adj[u][x]) {
             adj[u][x] = 1;
@@ -664,7 +675,7 @@
         xRoot = 1;
       } else {
         xRoot = (1 + alpha * (S - 2)) / (S - alpha);
-        xOther = ((1 - alpha) * (1 - xRoot)) / (S - 1);
+        xOther = (1 - xRoot) / (S - 1);
       }
       const maxRaw = Math.max(xRoot, xOther);
       if (S > 0 && xRoot / maxRaw >= cutoff) {
@@ -683,6 +694,7 @@
       const rawS001 =
         selected.index === 0 ? xRoot : S > 1 ? xOther : 0;
       const rawOther = S > 1 ? xOther : 0;
+      const rawSybilMass = xRoot + (S > 1 ? (S - 1) * xOther : 0);
       return {
         honestWeights,
         sybilWeights,
@@ -693,7 +705,7 @@
           iterations: 0,
           residual: 0,
           rawHonestMass: 0,
-          rawSybilMass: 1,
+          rawSybilMass,
           rawS001Mass: rawS001,
           rawOtherMass: rawOther,
           rawRootMass: xRoot,
@@ -1076,11 +1088,10 @@
     return 256;
   }
 
-  function bucketSybilCapacity(bucket, K) {
-    if (bucket >= 250) {
-      return Math.min(K, 2 ** (256 - bucket));
-    }
-    return K;
+  function bucketIdCapacity(bucket) {
+    if (bucket === 0) return 1;
+    if (bucket >= 250) return 2 ** (256 - bucket);
+    return 64;
   }
 
   // Evaluate a bucket's top-K outcome for a mix of honest weights and Sybils.
@@ -1092,23 +1103,33 @@
     sSpecial,
     w0,
     K,
-    capacity,
+    idCapacity,
+    honestIdCount,
   ) {
-    if (capacity <= 0) return { honestSlots: 0, sybilSlots: 0, filled: 0 };
+    const slotCap = Math.min(K, idCapacity);
+    const availableSybilIds = Math.max(0, idCapacity - honestIdCount);
+    const sybilCap = Math.min(slotCap, availableSybilIds);
+    if (slotCap <= 0) {
+      return { honestSlots: 0, sybilSlots: 0, filled: 0 };
+    }
     const candidates = [];
-    const honestLimit = Math.min(K, honestWeightsSorted.length);
+    const honestLimit = Math.min(slotCap, honestWeightsSorted.length);
     for (let i = 0; i < honestLimit; i++) {
       candidates.push({ w: honestWeightsSorted[i], sybil: 0 });
     }
-    const otherLimit = Math.min(sOther, capacity);
+    const useSpecial = sSpecial > 0 && sybilCap > 0 ? 1 : 0;
+    const otherLimit = Math.min(
+      sOther,
+      Math.max(0, sybilCap - useSpecial),
+    );
     for (let i = 0; i < otherLimit; i++) {
       candidates.push({ w: wOther, sybil: 1 });
     }
-    if (sSpecial > 0) candidates.push({ w: w0, sybil: 1 });
+    if (useSpecial) candidates.push({ w: w0, sybil: 1 });
     candidates.sort((a, b) => b.w - a.w || b.sybil - a.sybil);
     let honestSlots = 0;
     let sybilSlots = 0;
-    const take = Math.min(K, candidates.length);
+    const take = Math.min(slotCap, candidates.length);
     for (let i = 0; i < take; i++) {
       if (candidates[i].sybil) sybilSlots++;
       else honestSlots++;
@@ -1116,13 +1137,51 @@
     return { honestSlots, sybilSlots, filled: take };
   }
 
-  // For each honest observer, estimate two targeted ID attacks:
+  // Spread allocations evenly across buckets without exceeding per-bucket
+  // capacity; overflow is redistributed to buckets that still have room.
+  function allocateSpread(count, capacities) {
+    const n = capacities.length;
+    const alloc = new Array(n).fill(0);
+    let remaining = count;
+    let active = [];
+    for (let i = 0; i < n; i++) {
+      if (capacities[i] > 0) active.push(i);
+    }
+    while (remaining > 0 && active.length > 0) {
+      const m = active.length;
+      const base = Math.floor(remaining / m);
+      let extra = remaining % m;
+      let placed = 0;
+      const next = [];
+      for (let k = 0; k < m; k++) {
+        const i = active[k];
+        let want = base;
+        if (extra > 0) {
+          want++;
+          extra--;
+        }
+        if (want > 0) {
+          const room = capacities[i] - alloc[i];
+          const actual = Math.min(want, room);
+          alloc[i] += actual;
+          placed += actual;
+        }
+        if (alloc[i] < capacities[i]) next.push(i);
+      }
+      if (placed === 0) break;
+      remaining -= placed;
+      active = next;
+    }
+    return { alloc, remaining };
+  }
+
+  // For each honest observer, estimate two pure targeted ID attacks:
   //  - eclipse: spread positive-weight Sybils over the buckets that already
   //    hold positive-weight honest entries, crowding them out.
   //  - fill: spread positive-weight Sybils over buckets with no positive
   //    honest entries, creating Sybil-only/captured buckets.
-  // A node suffers when either attack can obtain more than half of its filled
-  // routing slots. The calculation runs in bucket counts, not per Sybil ID.
+  // A node suffers when either pure attack can obtain more than half of its
+  // filled routing slots. The calculation runs in bucket counts/capacities.
   function analyzeNodeAttacks(observer, row, weights) {
     const settings = state.settings;
     const H = settings.honest;
@@ -1131,12 +1190,15 @@
     const hw = weights.honestWeights;
     const sw = weights.sybilWeights;
     const groups = new Map();
+    const honestIdCounts = new Uint16Array(BUCKET_COUNT);
     let p = 0;
     for (let j = 0; j < H; j++) {
       if (j === observer) continue;
       const bucket = row[p++];
+      if (bucket >= BUCKET_COUNT) continue;
+      honestIdCounts[bucket]++;
       const w = hw[j];
-      if (w > 0 && bucket < BUCKET_COUNT) {
+      if (w > 0) {
         let list = groups.get(bucket);
         if (!list) {
           list = [];
@@ -1151,7 +1213,7 @@
     );
     const occupiedSet = new Set(occupiedBuckets);
     const emptyBuckets = [];
-    for (let b = 1; b < BUCKET_COUNT; b++) {
+    for (let b = 0; b < BUCKET_COUNT; b++) {
       if (!occupiedSet.has(b)) emptyBuckets.push(b);
     }
 
@@ -1166,17 +1228,18 @@
     let eclipseFilled = 0;
     let eclipseSybilOnly = 0;
     let eclipseCaptured = 0;
-    const occupiedOutcomes = [];
-    if (positiveSybils > 0 && occupiedBuckets.length > 0) {
+    if (occupiedBuckets.length > 0) {
       const n = occupiedBuckets.length;
-      const baseOther = Math.floor(otherTotal / n);
-      const remOther = otherTotal % n;
-      const otherCounts = occupiedBuckets.map(
-        (_, i) => baseOther + (i < remOther ? 1 : 0),
-      );
+      const eclipseCaps = occupiedBuckets.map((b) => {
+        const idCap = bucketIdCapacity(b);
+        const slotCap = Math.min(K, idCap);
+        const available = Math.max(0, idCap - honestIdCounts[b]);
+        return Math.min(slotCap, available);
+      });
+      const otherCounts = allocateSpread(otherTotal, eclipseCaps).alloc;
+      const occupiedOutcomes = [];
       for (let i = 0; i < n; i++) {
         const b = occupiedBuckets[i];
-        const capacity = bucketSybilCapacity(b, K);
         occupiedOutcomes.push(
           attackBucketOutcome(
             groups.get(b),
@@ -1185,17 +1248,18 @@
             0,
             w0,
             K,
-            capacity,
+            bucketIdCapacity(b),
+            honestIdCounts[b],
           ),
         );
       }
       if (specialCount > 0) {
-        let bestIndex = 0;
+        let bestIndex = -1;
         let bestGain = -Infinity;
+        let bestFilledDelta = Infinity;
         let bestOutcome = null;
         for (let i = 0; i < n; i++) {
           const b = occupiedBuckets[i];
-          const capacity = bucketSybilCapacity(b, K);
           const withSpecial = attackBucketOutcome(
             groups.get(b),
             otherCounts[i],
@@ -1203,12 +1267,19 @@
             1,
             w0,
             K,
-            capacity,
+            bucketIdCapacity(b),
+            honestIdCounts[b],
           );
           const gain =
             withSpecial.sybilSlots - occupiedOutcomes[i].sybilSlots;
-          if (gain > bestGain) {
+          const filledDelta =
+            withSpecial.filled - occupiedOutcomes[i].filled;
+          if (
+            gain > bestGain ||
+            (gain === bestGain && filledDelta < bestFilledDelta)
+          ) {
             bestGain = gain;
+            bestFilledDelta = filledDelta;
             bestIndex = i;
             bestOutcome = withSpecial;
           }
@@ -1232,22 +1303,26 @@
       eclipseFilled > 0 ? eclipseSlots / eclipseFilled : 0;
 
     let baselineHonestSlots = 0;
-    for (const list of groups.values()) {
-      baselineHonestSlots += Math.min(K, list.length);
+    for (const [bucket, list] of groups.entries()) {
+      baselineHonestSlots += Math.min(
+        K,
+        bucketIdCapacity(bucket),
+        list.length,
+      );
     }
     let fillSlots = 0;
     let fillSybilOnly = 0;
     let fillCaptured = 0;
     if (positiveSybils > 0 && emptyBuckets.length > 0) {
-      const E = emptyBuckets.length;
-      const base = Math.floor(positiveSybils / E);
-      const rem = positiveSybils % E;
-      for (let i = 0; i < E; i++) {
-        const bucket = emptyBuckets[i];
-        const assigned = base + (i < rem ? 1 : 0);
-        if (assigned <= 0) continue;
-        const capacity = bucketSybilCapacity(bucket, K);
-        const slots = Math.min(assigned, capacity);
+      const fillCaps = emptyBuckets.map((b) => {
+        const idCap = bucketIdCapacity(b);
+        const slotCap = Math.min(K, idCap);
+        const available = Math.max(0, idCap - honestIdCounts[b]);
+        return Math.min(slotCap, available);
+      });
+      const allocation = allocateSpread(positiveSybils, fillCaps);
+      for (let i = 0; i < emptyBuckets.length; i++) {
+        const slots = allocation.alloc[i];
         if (slots <= 0) continue;
         fillSlots += slots;
         fillSybilOnly++;
@@ -1265,8 +1340,7 @@
         filled: eclipseFilled,
         sybilOnlyBuckets: eclipseSybilOnly,
         capturedBuckets: eclipseCaptured,
-        populated:
-          occupiedBuckets.length > 0 ? occupiedBuckets.length : 0,
+        populated: occupiedBuckets.length,
       },
       fill: {
         share: fillShare,
@@ -1288,7 +1362,7 @@
     const S = settings.sybilCount;
     const rows = new Array(H);
     for (let observer = 0; observer < H; observer++) {
-      const row = new Uint8Array(H - 1 + S);
+      const row = new Uint16Array(H - 1 + S);
       const local = state.honestIds[observer];
       let p = 0;
       for (let j = 0; j < H; j++) {
@@ -1321,7 +1395,10 @@
     } else {
       weights = computeDirectWeights({ side, index });
     }
-    if (trustWeightCache.size >= 800) trustWeightCache.clear();
+    if (trustWeightCache.size >= 500) {
+      const oldest = trustWeightCache.keys().next().value;
+      trustWeightCache.delete(oldest);
+    }
     trustWeightCache.set(key, weights);
     return weights;
   }
@@ -1342,23 +1419,29 @@
       for (let j = 0; j < H; j++) {
         if (j === observerIndex) continue;
         const bucket = row[p++];
-        if (weights.honestWeights[j] > 0) buckets[bucket].push(j);
+        if (bucket < BUCKET_COUNT && weights.honestWeights[j] > 0) {
+          buckets[bucket].push(j);
+        }
       }
       for (let j = 0; j < S; j++) {
         const bucket = row[p++];
-        if (weights.sybilWeights[j] > 0) buckets[bucket].push(H + j);
+        if (bucket < BUCKET_COUNT && weights.sybilWeights[j] > 0) {
+          buckets[bucket].push(H + j);
+        }
       }
     } else {
       const local = state.sybilIds[observerIndex];
       for (let j = 0; j < H; j++) {
         if (weights.honestWeights[j] > 0) {
-          buckets[ringBucket(local, state.honestIds[j])].push(j);
+          const bucket = ringBucket(local, state.honestIds[j]);
+          if (bucket < BUCKET_COUNT) buckets[bucket].push(j);
         }
       }
       for (let j = 0; j < S; j++) {
         if (j === observerIndex) continue;
         if (weights.sybilWeights[j] > 0) {
-          buckets[ringBucket(local, state.sybilIds[j])].push(H + j);
+          const bucket = ringBucket(local, state.sybilIds[j]);
+          if (bucket < BUCKET_COUNT) buckets[bucket].push(H + j);
         }
       }
     }
@@ -1653,9 +1736,7 @@
     }
 
     const selectedNote = selected
-      ? mode === "eigentrust"
-        ? `${selLabel} · personalized seed view`
-        : `${selLabel} · includes selected node if admitted`
+      ? `${selLabel} · ${mode === "eigentrust" ? "personalized seed view" : "local view"} · includes self if positive`
       : "Select any node to inspect its view";
 
     let convergenceValue;
@@ -1675,17 +1756,49 @@
       convergenceValue = "closed form";
       convergenceNote =
         mode === "extended"
-          ? "single weighted pass · no iteration"
+          ? "fixed-point relaxation · no linear solve"
           : "direct outgoing trust · no iteration";
     }
 
     const avgFormat = (value) =>
       value === 0 ? "0" : value < 1 ? value.toFixed(2) : value.toFixed(1);
+    const honestReachRatio = H > 0 ? agg.avgHonestReached / H : 0;
+    const sybilReachRatio = S > 0 ? agg.avgSybilReached / S : 0;
+    const worstAttackShare = agg.attackAnalysis.worst.share;
+    const reachTone = (ratio) =>
+      ratio >= 0.66 ? "good" : ratio >= 0.33 ? "warn" : "bad";
+    const sybilTone = (ratio) =>
+      S === 0 || ratio <= 0.05 ? "good" : ratio <= 0.25 ? "warn" : "bad";
+    const selectedHonestTone = selected
+      ? reachTone(H > 0 ? selHonest / H : 0)
+      : null;
+    const selectedSybilTone = selected
+      ? sybilTone(S > 0 ? selSybil / S : 0)
+      : null;
+    let convergenceTone = "good";
+    if (massMode && agg.convergence) {
+      const conv = agg.convergence;
+      if (
+        conv.maxIterations >= FLOW_MAX_ITERATIONS ||
+        conv.residualMax > 1e-6
+      ) {
+        convergenceTone = "bad";
+      } else if (conv.avgIterations > 200 || conv.residualMax > 1e-8) {
+        convergenceTone = "warn";
+      }
+    }
+    const agreementTone = reachTone(agg.avgViewAgreement);
     const cards = [
       {
         label: "Avg reached honest",
         value: `${avgFormat(agg.avgHonestReached)} / ${formatCount(H)}`,
-        note: `mean across ${formatCount(H)} honest observers`,
+        note: `mean across ${formatCount(H)} honest observers · includes self`,
+        tone:
+          honestReachRatio >= 0.66
+            ? "good"
+            : honestReachRatio >= 0.33
+              ? "warn"
+              : "bad",
       },
       {
         label: "Avg reached Sybils",
@@ -1694,26 +1807,36 @@
           settings.minSupportPct > 0 && massMode
             ? `above ${settings.minSupportPct}% support cutoff`
             : "positive-weight nodes admitted",
+        tone:
+          S === 0 || sybilReachRatio <= 0.05
+            ? "good"
+            : sybilReachRatio <= 0.25
+              ? "warn"
+              : "bad",
       },
       {
         label: "Selected reached honest",
         value: selected ? `${formatCount(selHonest)} / ${formatCount(H)}` : "—",
         note: selectedNote,
+        tone: selectedHonestTone,
       },
       {
         label: "Selected reached Sybils",
         value: selected ? `${formatCount(selSybil)} / ${formatCount(S)}` : "—",
         note: selectedNote,
+        tone: selectedSybilTone,
       },
       {
         label: "Convergence",
         value: convergenceValue,
         note: convergenceNote,
+        tone: convergenceTone,
       },
       {
         label: "View agreement",
         value: agg.avgViewAgreement.toFixed(2),
         note: "pairwise cosine across honest nodes · 1 = identical views",
+        tone: agreementTone,
       },
       {
         label: "Sybil attack verdict",
@@ -1722,11 +1845,18 @@
             ? `Succeeds · ${formatCount(agg.attackAnalysis.unionAffected)} / ${formatCount(H)}`
             : `Fails · 0 / ${formatCount(H)}`,
         note: `nodes suffer >50% takeover · eclipse ${formatCount(agg.attackAnalysis.eclipseAffected)} · fill ${formatCount(agg.attackAnalysis.fillAffected)}`,
+        tone: agg.attackAnalysis.unionAffected > 0 ? "bad" : "good",
       },
       {
         label: "Worst attack takeover",
         value: `${Math.round(agg.attackAnalysis.worst.share * 100)}%`,
         note: `H${padHonest(agg.attackAnalysis.worst.index)} · ${agg.attackAnalysis.worst.attack} · ${formatCount(agg.attackAnalysis.worst.sybilSlots)} / ${formatCount(agg.attackAnalysis.worst.filled)} Sybil slots`,
+        tone:
+          worstAttackShare <= 0.1
+            ? "good"
+            : worstAttackShare <= 0.25
+              ? "warn"
+              : "bad",
       },
     ];
 
@@ -1736,7 +1866,8 @@
             <span>${card.label}</span>
             <strong>${card.value}</strong>
             <small>${card.note}</small>`;
-        return `<div class="metric">${inner}</div>`;
+        const cls = card.tone ? `metric metric-${card.tone}` : "metric";
+        return `<div class="${cls}">${inner}</div>`;
       })
       .join("");
     const baseNote =
@@ -1746,7 +1877,7 @@
           ? "Reached counts use nodes above the support cutoff. View agreement is the average pairwise cosine similarity of honest observers' weight vectors (1 = every node sees the same distribution)."
           : "Reached counts use positive trust weights. View agreement is the average pairwise cosine similarity of honest observers' weight vectors (1 = every node sees the same distribution).";
     const attackNote =
-      "Attack check runs for every honest node: eclipse spreads all positive-weight Sybils across its occupied buckets, fill spreads them across its empty buckets, and ties favour Sybils. A node suffers when either attack can take more than half of its filled routing slots. Routing tables are still drawn with uniform random Sybil IDs.";
+      "Attack check runs for every honest node using two pure ID strategies: eclipse puts all positive-weight Sybils in its occupied buckets, fill puts all of them in its empty buckets; ties favour Sybils. A node suffers when either pure attack can take more than half of its filled routing slots. Mixed allocations are not evaluated. Routing tables are still drawn with uniform random Sybil IDs.";
     ui.qualityNote.textContent = `${baseNote} ${attackNote}`;
   }
 
@@ -2737,7 +2868,7 @@
         }
       }
       if (S > 1) {
-        if (mode === "flow" && selected.side === "sybil") {
+        if (selected.side === "sybil") {
           const other = selected.index === 0 ? 1 : 0;
           if (sw[other] > 0) {
             sybilStar = { from: selected.index, weight: sw[other] };
@@ -3232,7 +3363,7 @@
 
     ui.canvas.setAttribute(
       "aria-label",
-      `Trust soup: ${formatCount(S)} Sybil nodes from one entity on the left and ${formatCount(H)} honest nodes on the right. The Sybil creator S001 is trusted by ${formatCount(trusterCount)} honest nodes. Click a node to inspect who it trusts directly.`,
+      `Trust soup: ${formatCount(H)} honest nodes on top and ${formatCount(S)} Sybil nodes from one entity below. The Sybil creator S001 is trusted by ${formatCount(trusterCount)} honest nodes. Click a node to inspect its trust view.`,
     );
 
     const twoWayPct = Math.round(graph.mutualFraction * 100);
@@ -3562,9 +3693,16 @@
           weights.sybilWeights[idx === 0 ? 1 : 0] > 0
             ? weights.sybilWeights[idx === 0 ? 1 : 0]
             : 0;
+        const otherRaw = meta.rawOtherMass || 0;
+        const otherText =
+          otherWeight > 0
+            ? `${formatWeightPercent(otherWeight)}`
+            : otherRaw > 0
+              ? "below the Min support cutoff"
+              : "0%";
         summary =
           `Trust flow from S${padSybil(idx)}: all 100% of the mass stays inside the Sybil clique because Sybils have no outbound trust to honest nodes. ` +
-          `Normalized to the root, each other Sybil sits at ${formatWeightPercent(otherWeight)}.`;
+          `Normalized to the root, each other Sybil sits at ${otherText}.`;
         if (idx === 0) {
           const trusters = state.creatorTrusters.length;
           summary += ` Honest trust into S001 still matters when another node is the root: S001 is trusted directly by ${formatCount(trusters)} honest ${trusters === 1 ? "node" : "nodes"}.`;
@@ -3683,10 +3821,12 @@
             }
             const rest =
               others.length - (idx !== 0 && weights.sybilWeights[0] > 0 ? 1 : 0);
-            const repWeight =
-              weights.sybilWeights[1] > 0
-                ? weights.sybilWeights[1]
-                : weights.sybilWeights[0];
+            let repIndex = idx === 0 ? 1 : 0;
+            if (repIndex === idx) {
+              repIndex = idx === 1 && S > 2 ? 2 : 0;
+            }
+            if (idx !== 0 && S > 2 && idx === S - 1) repIndex = S - 2;
+            const repWeight = weights.sybilWeights[repIndex] || 0;
             sybilChips += `<span class="more-note">+${formatCount(rest)} more Sybils at ${formatWeightPercent(repWeight)}</span>`;
           }
         }
@@ -4009,6 +4149,7 @@
     if (state.settings.bucketSize === bucketSize) return;
     state.settings = { ...state.settings, bucketSize };
     syncControlOutputs(state.settings);
+    renderQualityPanel();
     renderRoutingPanel();
     renderAggregateStats();
   }

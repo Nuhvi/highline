@@ -729,6 +729,33 @@ button {
   line-height: 1.35;
 }
 
+.metric.metric-good {
+  border-color: rgba(47, 125, 79, 0.4);
+  background: var(--accent-soft);
+}
+
+.metric.metric-good strong {
+  color: #256a42;
+}
+
+.metric.metric-warn {
+  border-color: rgba(155, 103, 0, 0.36);
+  background: var(--yellow-soft);
+}
+
+.metric.metric-warn strong {
+  color: var(--yellow);
+}
+
+.metric.metric-bad {
+  border-color: rgba(180, 35, 35, 0.34);
+  background: var(--red-soft);
+}
+
+.metric.metric-bad strong {
+  color: var(--red);
+}
+
 .metric-button {
   width: 100%;
   color: inherit;
