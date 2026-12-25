@@ -36,9 +36,9 @@ const WEB_ASSET_FILES: [&str; 6] = [
     "index.html",
     "app.js",
     "style.css",
-    "trust.html",
-    "trust.js",
-    "trust.css",
+    "eigentrust.html",
+    "eigentrust.js",
+    "eigentrust.css",
 ];
 
 const DEFAULT_PORT: u16 = 8080;
@@ -308,9 +308,15 @@ fn handle_connection(
         "/" => serve_web_html(&mut stream, "index.html"),
         "/app.js" => serve_web_asset(&mut stream, "app.js", "text/javascript; charset=utf-8"),
         "/style.css" => serve_web_asset(&mut stream, "style.css", "text/css; charset=utf-8"),
-        "/trust" | "/trust/" => serve_web_html(&mut stream, "trust.html"),
-        "/trust.js" => serve_web_asset(&mut stream, "trust.js", "text/javascript; charset=utf-8"),
-        "/trust.css" => serve_web_asset(&mut stream, "trust.css", "text/css; charset=utf-8"),
+        "/trust" | "/trust/" | "/eigentrust" | "/eigentrust/" => {
+            serve_web_html(&mut stream, "eigentrust.html")
+        }
+        "/eigentrust.js" => {
+            serve_web_asset(&mut stream, "eigentrust.js", "text/javascript; charset=utf-8")
+        }
+        "/eigentrust.css" => {
+            serve_web_asset(&mut stream, "eigentrust.css", "text/css; charset=utf-8")
+        }
         "/__web-version" => {
             let version = web_version();
             respond(

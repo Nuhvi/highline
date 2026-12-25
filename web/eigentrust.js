@@ -1,0 +1,2968 @@
+(() => {
+  "use strict";
+
+  const SEED = 7;
+  const HONEST_MIN = 10;
+  const HONEST_MAX = 200;
+  // Non-linear ladder so the slider stays usable at ×1 while reaching ×1,000
+  // (10,000 Sybil identities with 10 honest nodes).
+  const MULT_STEPS = [
+    0, 0.5, 1, 1.5, 2, 2.5, 3, 4, 5, 6, 7, 8, 9, 10, 12, 15, 20, 25, 30,
+    40, 50, 60, 75, 100, 125, 150, 200, 250, 300, 400, 500, 600, 750, 1000,
+  ];
+  const DEFAULT_MULT_INDEX = 2;
+  const MAX_SYBILS = 10000;
+  const ALPHA_DEFAULT = 15;
+  const FLOW_TOLERANCE = 1e-9;
+  const FLOW_MAX_ITERATIONS = 3000;
+  const MIN_WEIGHT_EPS = 1e-12;
+  const HONEST_PANE_SHARE = 0.68;
+  const BUCKET_COUNT = 256;
+  const DEFAULT_BUCKET_SIZE = 20;
+  const OPEN_LATE_FLOOR = 0.002;
+  const FULL_RING = 1n << 256n;
+  const HALF_RING = 1n << 255n;
+  const TAU = Math.PI * 2;
+  const MAX_BG_EDGES = 12000;
+
+  const HONEST_COLOR = "rgba(45, 95, 139, 0.88)";
+  const HONEST_FADE = "rgba(45, 95, 139, 0.16)";
+  const SYBIL_COLOR = "rgba(180, 35, 35, 0.8)";
+  const SYBIL_FADE = "rgba(180, 35, 35, 0.14)";
+  const HONEST_TRUST_COLOR = "rgba(47, 125, 79, 0.9)";
+  const SYBIL_TRUST_COLOR = "rgba(180, 35, 35, 0.85)";
+  const SEED_COLOR = "rgba(109, 75, 184, 0.92)";
+  const INK = "#171713";
+
+  const POLICY_ORDER = ["protocol-only", "protocol-extra", "disjoint", "none"];
+  const POLICY_LABELS = {
+    "protocol-only": "Protocol seeds only",
+    "protocol-extra": "Protocol + extra seeds",
+    disjoint: "Disjoint seeds only",
+    none: "No seeds",
+  };
+
+  const PRESETS = {
+    realistic: {
+      po: 72,
+      pe: 20,
+      d: 8,
+      n: 0,
+      protocolSeeds: 3,
+      extraSeeds: 2,
+      alpha: 15,
+      note: "Realistic mix: most nodes (≈72%) use only the protocol's hardcoded seeds; some (≈20%) add a couple of their own trusted peers; a few use disjoint seeds.",
+    },
+    protocol: {
+      po: 100,
+      pe: 0,
+      d: 0,
+      n: 0,
+      protocolSeeds: 3,
+      extraSeeds: 2,
+      alpha: 15,
+      note: "Protocol seeds only: every node starts from the same hardcoded seed set, so all honest nodes share one view.",
+    },
+    extras: {
+      po: 55,
+      pe: 35,
+      d: 7,
+      n: 3,
+      protocolSeeds: 3,
+      extraSeeds: 2,
+      alpha: 15,
+      note: "Protocol seeds + extras: a majority keep the protocol seeds, many add their own trusted peers, and views start to drift.",
+    },
+    fragmented: {
+      po: 35,
+      pe: 25,
+      d: 25,
+      n: 15,
+      protocolSeeds: 3,
+      extraSeeds: 2,
+      alpha: 15,
+      note: "Fragmented seeds: only a minority share the protocol seed list; many use disjoint seeds or no seeds at all.",
+    },
+    none: {
+      po: 0,
+      pe: 0,
+      d: 0,
+      n: 100,
+      protocolSeeds: 3,
+      extraSeeds: 2,
+      alpha: 15,
+      note: "No seeds: every node uses a uniform pre-trust over all peers, including Sybils (PageRank baseline).",
+    },
+  };
+
+  const TOPOLOGY_PRESETS = {
+    known: { hubPct: 50, reciprocityPct: 40, infiltrationPct: 2 },
+    lazy: { hubPct: 100, reciprocityPct: 0, infiltrationPct: 2 },
+    flat: { hubPct: 0, reciprocityPct: 40, infiltrationPct: 2 },
+    insular: { hubPct: 20, reciprocityPct: 70, infiltrationPct: 1 },
+    hostile: { hubPct: 60, reciprocityPct: 10, infiltrationPct: 10 },
+  };
+
+  const ui = {
+    scoreMode: document.getElementById("score-mode"),
+    topologyPresetInputs: Array.from(
+      document.querySelectorAll('input[name="topology-preset"]'),
+    ),
+    topologyPresetField: document.getElementById("topology-preset-field"),
+    hub: document.getElementById("hub"),
+    hubOut: document.getElementById("hub-out"),
+    hubField: document.getElementById("hub-field"),
+    infiltration: document.getElementById("infiltration"),
+    infiltrationOut: document.getElementById("infiltration-out"),
+    infiltrationField: document.getElementById("infiltration-field"),
+    reciprocity: document.getElementById("reciprocity"),
+    reciprocityOut: document.getElementById("reciprocity-out"),
+    reciprocityField: document.getElementById("reciprocity-field"),
+    arrivalPreset: document.getElementById("arrival-preset"),
+    arrivalField: document.getElementById("arrival-field"),
+    sybilArrival: document.getElementById("sybil-arrival"),
+    sybilArrivalOut: document.getElementById("sybil-arrival-out"),
+    arrivalRange: document.getElementById("arrival-range"),
+    combineMethod: document.getElementById("combine-method"),
+    combineField: document.getElementById("combine-field"),
+    trustWeight: document.getElementById("trust-weight"),
+    trustWeightOut: document.getElementById("trust-weight-out"),
+    trustWeightField: document.getElementById("trust-weight-field"),
+    presetInputs: Array.from(
+      document.querySelectorAll('input[name="policy-preset"]'),
+    ),
+    presetStrip: document.querySelector(".preset-strip"),
+    presetNote: document.getElementById("policy-note"),
+    protocolSeedList: document.getElementById("protocol-seed-list"),
+    honest: document.getElementById("honest-count"),
+    honestOut: document.getElementById("honest-count-out"),
+    mult: document.getElementById("sybil-mult"),
+    multOut: document.getElementById("sybil-mult-out"),
+    alpha: document.getElementById("alpha"),
+    alphaOut: document.getElementById("alpha-out"),
+    protocolSeeds: document.getElementById("protocol-seeds"),
+    protocolSeedsOut: document.getElementById("protocol-seeds-out"),
+    extraSeeds: document.getElementById("extra-seeds"),
+    extraSeedsOut: document.getElementById("extra-seeds-out"),
+    po: document.getElementById("policy-protocol-only"),
+    poOut: document.getElementById("policy-protocol-only-out"),
+    pe: document.getElementById("policy-protocol-extra"),
+    peOut: document.getElementById("policy-protocol-extra-out"),
+    d: document.getElementById("policy-disjoint"),
+    dOut: document.getElementById("policy-disjoint-out"),
+    n: document.getElementById("policy-none"),
+    nOut: document.getElementById("policy-none-out"),
+    bucketK: document.getElementById("bucket-k"),
+    bucketKOut: document.getElementById("bucket-k-out"),
+    minSupport: document.getElementById("min-support"),
+    minSupportOut: document.getElementById("min-support-out"),
+    canvas: document.getElementById("trust-canvas"),
+    honestPaneSub: document.getElementById("honest-pane-sub"),
+    sybilPaneSub: document.getElementById("sybil-pane-sub"),
+    qualityGrid: document.getElementById("quality-grid"),
+    qualityNote: document.getElementById("quality-note"),
+    selectionBody: document.getElementById("selection-body"),
+    clearSelection: document.getElementById("clear-selection"),
+    routingBody: document.getElementById("routing-body"),
+    routingContext: document.getElementById("routing-context"),
+    routingAttackView: document.getElementById("routing-attack-view"),
+  };
+
+  const ctx = ui.canvas.getContext("2d");
+  const edgeLayer = document.createElement("canvas");
+  const edgeCtx = edgeLayer.getContext("2d");
+  let edgeLayerKey = "";
+
+  let idCache = { key: "", ids: [] };
+  const state = {
+    settings: null,
+    graph: null,
+    allIds: [],
+    protocolSeeds: [],
+    nodeSeeds: [],
+    nodePolicies: [],
+    policyCounts: [0, 0, 0, 0],
+    honestPositions: [],
+    sybilPositions: [],
+    selected: null,
+    graphVersion: 0,
+    rawSolveCache: new Map(),
+    resultCache: new Map(),
+    aggregateCache: { key: "", value: null },
+  };
+
+  // ---------- deterministic randomness ----------
+
+  function hashString(text) {
+    let h = 2166136261 >>> 0;
+    for (let i = 0; i < text.length; i++) {
+      h ^= text.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    h ^= h >>> 16;
+    h = Math.imul(h, 0x85ebca6b);
+    h ^= h >>> 13;
+    h = Math.imul(h, 0xc2b2ae35);
+    h ^= h >>> 16;
+    return h >>> 0;
+  }
+
+  function makeRng(parts) {
+    let a = hashString(parts.join("|"));
+    return function next() {
+      a = (a + 0x6d2b79f5) >>> 0;
+      let t = a;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function normal(rng, mean, sd) {
+    let u = 0;
+    let v = 0;
+    while (u === 0) u = rng();
+    v = rng();
+    return mean + sd * Math.sqrt(-2 * Math.log(u)) * Math.cos(TAU * v);
+  }
+
+  function clamp(value, lo, hi) {
+    return Math.min(hi, Math.max(lo, value));
+  }
+
+  function clampInt(value, lo, hi, fallback) {
+    const parsed = Number.parseInt(value, 10);
+    if (!Number.isFinite(parsed)) return fallback;
+    return clamp(parsed, lo, hi);
+  }
+
+  function formatCount(value) {
+    return new Intl.NumberFormat("en-US").format(value);
+  }
+
+  function formatMultiplier(value) {
+    return Number.isInteger(value)
+      ? String(value)
+      : String(Number(value.toFixed(2)));
+  }
+
+  function multiplierAtIndex(index) {
+    return MULT_STEPS[clampInt(index, 0, MULT_STEPS.length - 1, DEFAULT_MULT_INDEX)];
+  }
+
+  function indexForMultiplier(value) {
+    let best = DEFAULT_MULT_INDEX;
+    let bestDiff = Infinity;
+    for (let i = 0; i < MULT_STEPS.length; i++) {
+      const diff = Math.abs(MULT_STEPS[i] - value);
+      if (diff < bestDiff) {
+        best = i;
+        bestDiff = diff;
+      }
+    }
+    return best;
+  }
+
+  function formatWeightPercent(weight) {
+    const pct = Math.round(weight * 1000) / 10;
+    if (weight > 0 && pct < 0.05) return "<0.1%";
+    return Number.isInteger(pct) ? `${pct}%` : `${pct.toFixed(1)}%`;
+  }
+
+  function formatMassPercent(value) {
+    const pct = value * 100;
+    if (pct === 0) return "0%";
+    if (pct < 0.01) return "<0.01%";
+    if (pct < 0.1) return `${pct.toFixed(2)}%`;
+    if (pct < 1) return `${pct.toFixed(1)}%`;
+    return `${Math.round(pct * 10) / 10}%`;
+  }
+
+  function padHonest(index) {
+    return String(index + 1).padStart(2, "0");
+  }
+
+  function padSybil(index) {
+    const count = state.settings ? state.settings.sybilCount : 0;
+    const width = Math.max(3, String(Math.max(1, count)).length);
+    return String(index + 1).padStart(width, "0");
+  }
+
+  function nodeLabel(global) {
+    const H = state.settings.honest;
+    return global < H
+      ? `H${padHonest(global)}`
+      : `S${padSybil(global - H)}`;
+  }
+
+  function nodeSideIndex(global) {
+    const H = state.settings.honest;
+    return global < H
+      ? { side: "honest", index: global }
+      : { side: "sybil", index: global - H };
+  }
+
+  function globalIndex(side, index) {
+    return side === "honest" ? index : state.settings.honest + index;
+  }
+
+  // ---------- settings and policy mix ----------
+
+  function normalizePolicy(weights) {
+    const total = weights.reduce((a, b) => a + b, 0);
+    if (total <= 0) return [1, 0, 0, 0];
+    return weights.map((w) => w / total);
+  }
+
+  function allocateCounts(total, weights) {
+    const fractions = normalizePolicy(weights);
+    const raw = fractions.map((f) => f * total);
+    const counts = raw.map((v) => Math.floor(v));
+    let remaining = total - counts.reduce((a, b) => a + b, 0);
+    const order = raw
+      .map((v, i) => ({ i, frac: v - Math.floor(v) }))
+      .sort((a, b) => b.frac - a.frac || a.i - b.i);
+    for (let k = 0; k < order.length && remaining > 0; k++) {
+      counts[order[k].i]++;
+      remaining--;
+    }
+    return { counts, fractions };
+  }
+
+  function readSettings() {
+    const honest = clampInt(ui.honest.value, HONEST_MIN, HONEST_MAX, 120);
+    const mult = multiplierAtIndex(ui.mult.value);
+    const sybilCount = Math.min(MAX_SYBILS, Math.round(honest * mult));
+    const alphaPct = clampInt(ui.alpha.value, 1, 100, ALPHA_DEFAULT);
+    const protocolSeedCount = clampInt(
+      ui.protocolSeeds.value,
+      0,
+      Math.min(10, honest),
+      3,
+    );
+    const extraSeedCount = clampInt(ui.extraSeeds.value, 1, 10, 2);
+    const po = clampInt(ui.po.value, 0, 100, 72);
+    const pe = clampInt(ui.pe.value, 0, 100, 20);
+    const d = clampInt(ui.d.value, 0, 100, 8);
+    const n = clampInt(ui.n.value, 0, 100, 0);
+    const bucketSize = clampInt(ui.bucketK.value, 1, 64, DEFAULT_BUCKET_SIZE);
+    const minSupportPct = clampInt(ui.minSupport.value, 0, 50, 1);
+    const modeVal = ui.scoreMode.value;
+    const mode =
+      modeVal === "open" || modeVal === "combined" ? modeVal : "trust";
+    const hubPct = clampInt(ui.hub.value, 0, 100, 50);
+    const infiltrationPct = clampInt(ui.infiltration.value, 0, 100, 2);
+    const reciprocityPct = clampInt(ui.reciprocity.value, 0, 100, 40);
+    const sybilArrivalPct = clampInt(ui.sybilArrival.value, 0, 100, 100);
+    const combineVal = ui.combineMethod.value;
+    const combineMethod =
+      combineVal === "max" ||
+      combineVal === "min" ||
+      combineVal === "product"
+        ? combineVal
+        : "weighted";
+    const trustWeightPct = clampInt(ui.trustWeight.value, 0, 100, 50);
+    return {
+      honest,
+      mult,
+      sybilCount,
+      alphaPct,
+      protocolSeedCount,
+      extraSeedCount,
+      po,
+      pe,
+      d,
+      n,
+      bucketSize,
+      minSupportPct,
+      mode,
+      hubPct,
+      infiltrationPct,
+      reciprocityPct,
+      sybilArrivalPct,
+      combineMethod,
+      trustWeightPct,
+    };
+  }
+
+  function matchingPreset(settings) {
+    for (const key of Object.keys(PRESETS)) {
+      const p = PRESETS[key];
+      if (
+        settings.po === p.po &&
+        settings.pe === p.pe &&
+        settings.d === p.d &&
+        settings.n === p.n &&
+        settings.protocolSeedCount === p.protocolSeeds &&
+        settings.extraSeedCount === p.extraSeeds &&
+        settings.alphaPct === p.alpha
+      ) {
+        return key;
+      }
+    }
+    return "custom";
+  }
+
+  // ---------- graph and IDs ----------
+
+  function pickDistinctTargets(rng, N, source, degree) {
+    if (degree >= N - 1) {
+      const out = [];
+      for (let j = 0; j < N; j++) if (j !== source) out.push(j);
+      return out;
+    }
+    const picked = new Set();
+    while (picked.size < degree) {
+      const j = Math.floor(rng() * (N - 1));
+      picked.add(j >= source ? j + 1 : j);
+    }
+    return Array.from(picked).sort((a, b) => a - b);
+  }
+
+  function sampleDegree(rng, mean, limit) {
+    const sampled = Math.round(
+      normal(rng, mean, Math.max(0.6, mean * 0.22)),
+    );
+    return clamp(sampled, 1, Math.max(1, limit));
+  }
+
+  function pickTargets(rng, start, size, exclude, count, taken) {
+    const out = [];
+    if (size <= 0 || count <= 0) return out;
+    const want = Math.min(count, size);
+    if (want >= size) {
+      for (let i = 0; i < size; i++) {
+        const v = start + i;
+        if (v !== exclude && !taken.has(v)) out.push(v);
+      }
+      return out;
+    }
+    let attempts = 0;
+    const picked = new Set();
+    while (picked.size < want && attempts < want * 40) {
+      attempts++;
+      const v = start + Math.floor(rng() * size);
+      if (v === exclude || taken.has(v) || picked.has(v)) continue;
+      picked.add(v);
+      out.push(v);
+    }
+    return out;
+  }
+
+  function pickTrustHubs(H, protocolSeeds) {
+    if (H <= 0) return [];
+    const minByDegree = Math.min(4, Math.floor(Math.max(0, H - 1) / 2));
+    const seedSet = new Set(
+      (protocolSeeds || []).filter((seed) => seed >= 0 && seed < H),
+    );
+    const baseCount = Math.min(
+      H,
+      Math.max(1, Math.round(H * 0.1), minByDegree),
+    );
+    const count = Math.min(H, Math.max(baseCount, seedSet.size));
+    const rng = makeRng(["trust-hubs", SEED, H]);
+    const ids = Array.from({ length: H }, (_, i) => i);
+    for (let i = 0; i < H; i++) {
+      const j = i + Math.floor(rng() * (H - i));
+      const tmp = ids[i];
+      ids[i] = ids[j];
+      ids[j] = tmp;
+    }
+    const hubs = Array.from(seedSet);
+    for (const id of ids) {
+      if (hubs.length >= count) break;
+      if (!seedSet.has(id)) hubs.push(id);
+    }
+    return hubs.sort((a, b) => a - b);
+  }
+
+  function buildHonestAdjacency(H, degree, mutualRatio, hubMix, hubs, rng) {
+    const adj = Array.from({ length: H }, () => new Uint8Array(H));
+    if (H <= 1 || degree <= 0) return adj;
+    const hubFlag = new Uint8Array(H);
+    for (const h of hubs) hubFlag[h] = 1;
+    const hubIds = hubs.slice();
+    const nonHubIds = [];
+    for (let i = 0; i < H; i++) {
+      if (!hubFlag[i]) nonHubIds.push(i);
+    }
+    const pickFrom = (list) => list[Math.floor(rng() * list.length)];
+    const totalDirected = H * degree;
+    const requestedPairs = Math.round((totalDirected * mutualRatio) / 2);
+    const mutualPairs = Math.max(
+      0,
+      Math.min(Math.floor(totalDirected / 2), requestedPairs),
+    );
+    const singlesTotal = totalDirected - mutualPairs * 2;
+
+    function addFlatPair() {
+      for (let attempt = 0; attempt < 80; attempt++) {
+        const u = Math.floor(rng() * H);
+        const v = Math.floor(rng() * H);
+        if (u === v || adj[u][v] || adj[v][u]) continue;
+        adj[u][v] = 1;
+        adj[v][u] = 1;
+        return true;
+      }
+      return false;
+    }
+
+    function addHubPair() {
+      if (hubIds.length === 0 || nonHubIds.length === 0) return false;
+      for (let attempt = 0; attempt < 80; attempt++) {
+        const u = pickFrom(nonHubIds);
+        const v = pickFrom(hubIds);
+        if (adj[u][v] || adj[v][u]) continue;
+        adj[u][v] = 1;
+        adj[v][u] = 1;
+        return true;
+      }
+      return false;
+    }
+
+    function addFlatSingle() {
+      for (let attempt = 0; attempt < 80; attempt++) {
+        const u = Math.floor(rng() * H);
+        const allowed = [];
+        for (let v = 0; v < H; v++) {
+          if (v !== u && !adj[u][v] && !adj[v][u]) allowed.push(v);
+        }
+        if (allowed.length === 0) continue;
+        const v = pickFrom(allowed);
+        adj[u][v] = 1;
+        return true;
+      }
+      return false;
+    }
+
+    // One-way hub-and-spoke trust points from a spoke into a hub.
+    function addSpokeToHubSingle() {
+      if (hubIds.length === 0 || nonHubIds.length === 0) return false;
+      for (let attempt = 0; attempt < 80; attempt++) {
+        const u = pickFrom(nonHubIds);
+        const allowed = [];
+        for (const v of hubIds) {
+          if (!adj[u][v] && !adj[v][u]) allowed.push(v);
+        }
+        if (allowed.length === 0) continue;
+        const v = pickFrom(allowed);
+        adj[u][v] = 1;
+        return true;
+      }
+      return false;
+    }
+
+    let pairsAdded = 0;
+    while (pairsAdded < mutualPairs) {
+      const useHubPair = hubMix > 0 && rng() < hubMix;
+      let added = useHubPair ? addHubPair() : addFlatPair();
+      if (!added && useHubPair) added = addFlatPair();
+      if (!added) {
+        const options = [];
+        for (let a = 0; a < H; a++) {
+          for (let b = a + 1; b < H; b++) {
+            if (adj[a][b] === 0 && adj[b][a] === 0) options.push([a, b]);
+          }
+        }
+        if (options.length === 0) break;
+        const [a, b] = options[Math.floor(rng() * options.length)];
+        adj[a][b] = 1;
+        adj[b][a] = 1;
+      }
+      pairsAdded++;
+    }
+
+    // One-way edges never add the reverse of an existing edge, so the
+    // two-way / one-way split stays exact.
+    let singlesAdded = 0;
+    while (singlesAdded < singlesTotal) {
+      const useSpokeToHub = hubMix > 0 && rng() < hubMix;
+      let added = useSpokeToHub ? addSpokeToHubSingle() : addFlatSingle();
+      if (!added && useSpokeToHub) added = addFlatSingle();
+      if (!added) {
+        const options = [];
+        for (let a = 0; a < H; a++) {
+          for (let b = a + 1; b < H; b++) {
+            if (adj[a][b] === 0 && adj[b][a] === 0) options.push([a, b]);
+          }
+        }
+        if (options.length === 0) break;
+        const [a, b] = options[Math.floor(rng() * options.length)];
+        if (rng() < 0.5) adj[a][b] = 1;
+        else adj[b][a] = 1;
+      }
+      singlesAdded++;
+    }
+
+    function ensureMinimumOutgoing() {
+      for (;;) {
+        const outDegree = new Uint16Array(H);
+        for (let u = 0; u < H; u++) {
+          for (let v = 0; v < H; v++) {
+            if (adj[u][v]) outDegree[u]++;
+          }
+        }
+        let u = -1;
+        for (let i = 0; i < H; i++) {
+          if (outDegree[i] === 0) {
+            u = i;
+            break;
+          }
+        }
+        if (u < 0) break;
+        let repaired = false;
+        for (let a = 0; a < H && !repaired; a++) {
+          if (outDegree[a] < 2) continue;
+          for (let b = 0; b < H && !repaired; b++) {
+            if (!adj[a][b] || adj[b][a]) continue;
+            let x = -1;
+            if (b !== u && b !== a && !adj[b][u] && !adj[u][b]) {
+              x = b;
+            } else {
+              for (let v = 0; v < H; v++) {
+                if (
+                  v !== u &&
+                  v !== a &&
+                  v !== b &&
+                  !adj[v][u] &&
+                  !adj[u][v]
+                ) {
+                  x = v;
+                  break;
+                }
+              }
+            }
+            if (x >= 0) {
+              adj[a][b] = 0;
+              adj[u][x] = 1;
+              repaired = true;
+            }
+          }
+        }
+        if (repaired) continue;
+        for (let x = 0; x < H; x++) {
+          if (adj[x][u] && !adj[u][x] && outDegree[x] >= 2) {
+            adj[x][u] = 0;
+            adj[u][x] = 1;
+            repaired = true;
+            break;
+          }
+        }
+        if (repaired) continue;
+        for (let a = 0; a < H && !repaired; a++) {
+          for (let b = a + 1; b < H && !repaired; b++) {
+            if (!adj[a][b] || !adj[b][a]) continue;
+            if (outDegree[a] >= 2 && !adj[b][u]) {
+              adj[a][b] = 0;
+              adj[b][a] = 0;
+              adj[u][b] = 1;
+              adj[b][u] = 1;
+              repaired = true;
+            } else if (outDegree[b] >= 2 && !adj[a][u]) {
+              adj[a][b] = 0;
+              adj[b][a] = 0;
+              adj[u][a] = 1;
+              adj[a][u] = 1;
+              repaired = true;
+            } else if (outDegree[a] >= 2 && outDegree[b] >= 2) {
+              for (let y = 0; y < H; y++) {
+                if (y === u || y === a || y === b || adj[y][u] || adj[u][y]) continue;
+                adj[a][b] = 0;
+                adj[b][a] = 0;
+                adj[u][y] = 1;
+                adj[y][u] = 1;
+                repaired = true;
+                break;
+              }
+            }
+          }
+        }
+        if (repaired) continue;
+        for (let x = 0; x < H; x++) {
+          if (x !== u && !adj[x][u] && !adj[u][x]) {
+            adj[u][x] = 1;
+            repaired = true;
+            break;
+          }
+        }
+        if (!repaired) break;
+      }
+    }
+    ensureMinimumOutgoing();
+    return adj;
+  }
+
+  function generateGraph(settings, protocolSeeds) {
+    const H = settings.honest;
+    const S = settings.sybilCount;
+    const N = H + S;
+    const K = settings.bucketSize;
+    const mode = settings.mode;
+    const useTrust = mode !== "open";
+    const useOpen = mode !== "trust";
+    const completeTrust = N - 1 <= K;
+    const completeObs = N - 1 <= K;
+    const meanTrustDegree = completeTrust
+      ? N - 1
+      : Math.max(1, Math.log2(Math.max(2, N)));
+    const meanObsDegree = completeObs
+      ? N - 1
+      : Math.max(1, Math.log2(Math.max(2, N)));
+    // Keep the honest web, infiltration origins, and Sybil-internal edge
+    // streams independent. Changing the Sybil multiplier must not reroll the
+    // whole honest graph or randomly change which honest nodes trust Sybils.
+    const honestRng = makeRng([
+      "trust-honest-web",
+      SEED,
+      H,
+      K,
+      settings.hubPct,
+      settings.reciprocityPct,
+      protocolSeeds.join(","),
+    ]);
+    const infiltrationRng = makeRng([
+      "trust-infiltration",
+      SEED,
+      H,
+      settings.infiltrationPct,
+    ]);
+    const sybilRng = makeRng(["trust-sybil-web", SEED, H, K]);
+
+    const trustMap = useTrust
+      ? Array.from({ length: N }, () => new Map())
+      : null;
+    const addTrust = (u, v, weight) => {
+      if (!useTrust || u === v || trustMap[u].has(v)) return false;
+      const w = clamp(Math.round(weight * 1000) / 1000, 0.005, 3);
+      trustMap[u].set(v, w);
+      return true;
+    };
+
+    if (useTrust) {
+      const inf = S > 0 ? settings.infiltrationPct / 100 : 0;
+      const hubs = pickTrustHubs(H, protocolSeeds);
+      if (completeTrust) {
+        for (let u = 0; u < H; u++) {
+          for (let v = 0; v < H; v++) {
+            if (u === v) continue;
+            addTrust(u, v, normal(honestRng, 0.8, 0.12));
+          }
+        }
+      } else {
+        const baseHonestDegree = Math.min(
+          Math.max(0, H - 1),
+          Math.round(meanTrustDegree * (1 - inf)),
+        );
+        const hubMix = settings.hubPct / 100;
+        const honestDegree =
+          hubs.length > 0
+            ? Math.max(
+                1,
+                Math.round(
+                  baseHonestDegree * (1 - hubMix) +
+                    Math.min(baseHonestDegree, hubs.length) * hubMix,
+                ),
+              )
+            : baseHonestDegree;
+        const adj = buildHonestAdjacency(
+          H,
+          honestDegree,
+          settings.reciprocityPct / 100,
+          hubMix,
+          hubs,
+          honestRng,
+        );
+        for (let u = 0; u < H; u++) {
+          for (let v = 0; v < H; v++) {
+            if (adj[u][v]) addTrust(u, v, normal(honestRng, 0.8, 0.12));
+          }
+        }
+      }
+      if (S > 0 && inf > 0) {
+        const expected = meanTrustDegree * inf;
+        const base = Math.floor(expected);
+        const frac = expected - base;
+        let infiltratingHonest = 0;
+        for (let u = 0; u < H; u++) {
+          const count = Math.min(
+            S,
+            base + (infiltrationRng() < frac ? 1 : 0),
+          );
+          if (count <= 0) continue;
+          const targets = pickTargets(infiltrationRng, H, S, -1, count, new Set());
+          let added = 0;
+          for (const v of targets) {
+            if (addTrust(u, v, normal(infiltrationRng, 0.45, 0.15))) added++;
+          }
+          if (added > 0) infiltratingHonest++;
+        }
+        // Non-zero infiltration should always expose at least one honest node
+        // to a Sybil; otherwise rounding can leave the whole graph with no
+        // honest->Sybil trust edge at all.
+        if (infiltratingHonest === 0) {
+          const u = Math.floor(infiltrationRng() * H);
+          const target = Math.floor(infiltrationRng() * S);
+          addTrust(u, H + target, normal(infiltrationRng, 0.45, 0.15));
+        }
+      }
+      // Sybils have no incentive to trust honest nodes: all Sybil outbound
+      // explicit trust stays inside the Sybil cluster.
+      if (S > 1) {
+        for (let u = H; u < N; u++) {
+          if (completeTrust) {
+            for (let v = H; v < N; v++) {
+              if (v === u) continue;
+              addTrust(u, v, normal(sybilRng, 0.85, 0.1));
+            }
+            continue;
+          }
+          const deg = Math.min(
+            S - 1,
+            sampleDegree(sybilRng, meanTrustDegree, N - 1),
+          );
+          const targets = pickTargets(sybilRng, H, S, u, deg, new Set());
+          for (const v of targets) {
+            addTrust(u, v, normal(sybilRng, 0.85, 0.1));
+          }
+        }
+      }
+    }
+
+    let obsQuality = null;
+    let obsMaturity = null;
+    if (useOpen) {
+      const obsRng = makeRng(["open-observations", SEED, H, S]);
+      obsQuality = new Float64Array(N);
+      obsMaturity = new Float64Array(N);
+      for (let i = 0; i < N; i++) {
+        obsQuality[i] = clamp(normal(obsRng, 0.82, 0.06), 0.2, 1);
+      }
+      for (let i = 0; i < H; i++) {
+        obsMaturity[i] = clamp(normal(obsRng, 0.95, 0.03), 0.75, 1);
+      }
+      const late = settings.sybilArrivalPct / 100;
+      for (let j = 0; j < S; j++) {
+        const early = clamp(normal(obsRng, 0.95, 0.03), 0.75, 1);
+        obsMaturity[H + j] =
+          early * (1 - late) + OPEN_LATE_FLOOR * late;
+      }
+    }
+
+    const outList = Array.from({ length: N }, () => []);
+    const outSum = new Float64Array(N);
+    const seen = Array.from({ length: N }, () => new Set());
+    let edgeCount = 0;
+    let maxWeight = 0;
+    const addFinal = (u, v, weight) => {
+      if (u === v || seen[u].has(v) || !(weight > 0)) return false;
+      const w = clamp(Math.round(weight * 1000) / 1000, 0.001, 3);
+      seen[u].add(v);
+      outList[u].push({ to: v, weight: w });
+      outSum[u] += w;
+      edgeCount++;
+      if (w > maxWeight) maxWeight = w;
+      return true;
+    };
+
+    if (mode === "trust") {
+      for (let u = 0; u < N; u++) {
+        for (const [v, w] of trustMap[u]) addFinal(u, v, w);
+      }
+    } else if (mode === "open") {
+      const obsEdgeRng = makeRng([
+        "open-edges",
+        SEED,
+        H,
+        S,
+        K,
+        settings.sybilArrivalPct,
+      ]);
+      for (let i = 0; i < N; i++) {
+        const degree = completeObs
+          ? N - 1
+          : sampleDegree(obsEdgeRng, meanObsDegree, N - 1);
+        const targets = pickTargets(
+          obsEdgeRng,
+          0,
+          N,
+          i,
+          degree,
+          new Set(),
+        ).sort((a, b) => a - b);
+        for (const v of targets) {
+          const base = obsQuality[v] * obsMaturity[v];
+          const w = clamp(
+            base + normal(obsEdgeRng, 0, 0.04),
+            0.005,
+            1,
+          );
+          addFinal(i, v, w);
+        }
+      }
+    } else {
+      const obsEdgeRng = makeRng([
+        "open-edges",
+        SEED,
+        H,
+        S,
+        K,
+        settings.sybilArrivalPct,
+      ]);
+      const tw = settings.trustWeightPct / 100;
+      const method = settings.combineMethod;
+      for (let i = 0; i < N; i++) {
+        const degree = completeObs
+          ? N - 1
+          : sampleDegree(obsEdgeRng, meanObsDegree, N - 1);
+        const obsTargets = pickTargets(
+          obsEdgeRng,
+          0,
+          N,
+          i,
+          degree,
+          new Set(),
+        );
+        const targetsSet = new Set(trustMap[i].keys());
+        for (const v of obsTargets) targetsSet.add(v);
+        const targets = Array.from(targetsSet).sort((a, b) => a - b);
+        for (const v of targets) {
+          const t = trustMap[i].get(v) || 0;
+          const base = obsQuality[v] * obsMaturity[v];
+          const o = clamp(base + normal(obsEdgeRng, 0, 0.04), 0.005, 1);
+          let w;
+          if (method === "max") w = Math.max(t, o);
+          else if (method === "min") w = Math.min(t, o);
+          else if (method === "product") w = t * o;
+          else w = tw * t + (1 - tw) * o;
+          addFinal(i, v, w);
+        }
+      }
+    }
+
+    for (let i = 0; i < N; i++) {
+      outList[i].sort((a, b) => b.weight - a.weight || a.to - b.to);
+    }
+    return {
+      H,
+      S,
+      N,
+      K,
+      mode,
+      complete: mode === "open" ? completeObs : completeTrust,
+      meanDegree: mode === "open" ? meanObsDegree : meanTrustDegree,
+      outList,
+      outSum,
+      edgeCount,
+      maxWeight,
+      obsQuality,
+      obsMaturity,
+    };
+  }
+
+  function randomBigId(rng) {
+    let value = 0n;
+    for (let i = 0; i < 8; i++) {
+      value = (value << 32n) | BigInt((rng() * 0x100000000) >>> 0);
+    }
+    return value;
+  }
+
+  function ensureIds(settings) {
+    const key = `${SEED}|${settings.honest}|${settings.sybilCount}`;
+    if (idCache.key === key) {
+      state.allIds = idCache.ids;
+      return;
+    }
+    const honestRng = makeRng(["honest", "ids", SEED]);
+    const sybilRng = makeRng(["sybil", "ids", SEED]);
+    const ids = new Array(settings.honest + settings.sybilCount);
+    for (let i = 0; i < settings.honest; i++) {
+      ids[i] = randomBigId(honestRng);
+    }
+    for (let j = 0; j < settings.sybilCount; j++) {
+      ids[settings.honest + j] = randomBigId(sybilRng);
+    }
+    idCache = { key, ids };
+    state.allIds = ids;
+  }
+
+  function ringBucket(localId, otherId) {
+    if (localId === otherId) return 256;
+    let distance = localId > otherId ? localId - otherId : otherId - localId;
+    if (distance > HALF_RING) distance = FULL_RING - distance;
+    const high = Number(distance >> 224n);
+    if (high !== 0) return Math.clz32(high);
+    const next = Number((distance >> 192n) & 0xffffffffn);
+    if (next !== 0) return 32 + Math.clz32(next);
+    const shifts = [160n, 128n, 96n, 64n, 32n, 0n];
+    for (let i = 0; i < shifts.length; i++) {
+      const part = Number((distance >> shifts[i]) & 0xffffffffn);
+      if (part !== 0) return 64 + i * 32 + Math.clz32(part);
+    }
+    return 256;
+  }
+
+  // ---------- seed policies ----------
+
+  function chooseProtocolSeeds(H, count) {
+    if (count <= 0 || H <= 0) return [];
+    const rng = makeRng(["protocol-seeds", SEED, H]);
+    const ids = Array.from({ length: H }, (_, i) => i);
+    const take = Math.min(count, H);
+    for (let i = 0; i < take; i++) {
+      const j = i + Math.floor(rng() * (H - i));
+      const tmp = ids[i];
+      ids[i] = ids[j];
+      ids[j] = tmp;
+    }
+    return ids.slice(0, take).sort((a, b) => a - b);
+  }
+
+  function allocateSeeds(settings, graph, protocolSeeds) {
+    const H = graph.H;
+    const N = graph.N;
+    const protocolSet = new Set(protocolSeeds);
+    const { counts } = allocateCounts(N, [
+      settings.po,
+      settings.pe,
+      settings.d,
+      settings.n,
+    ]);
+    const rng = makeRng([
+      "policy-assign",
+      SEED,
+      H,
+      settings.sybilCount,
+      settings.po,
+      settings.pe,
+      settings.d,
+      settings.n,
+    ]);
+    const order = Array.from({ length: N }, (_, i) => i);
+    for (let i = N - 1; i > 0; i--) {
+      const j = Math.floor(rng() * (i + 1));
+      const tmp = order[i];
+      order[i] = order[j];
+      order[j] = tmp;
+    }
+    const policyByNode = new Array(N);
+    let p = 0;
+    for (let c = 0; c < POLICY_ORDER.length; c++) {
+      for (let k = 0; k < counts[c]; k++) {
+        policyByNode[order[p++]] = POLICY_ORDER[c];
+      }
+    }
+    const nodeSeeds = new Array(N);
+    const fallbackNode = (() => {
+      for (let i = 0; i < N; i++) if (!protocolSet.has(i)) return i;
+      return 0;
+    })();
+    for (let g = 0; g < N; g++) {
+      const policy = policyByNode[g];
+      const targets = graph.outList[g]
+        .map((e) => e.to)
+        .filter((to) => !protocolSet.has(to))
+        .slice(0, settings.extraSeedCount);
+      let seeds;
+      if (policy === "protocol-only") {
+        seeds = protocolSeeds.slice();
+      } else if (policy === "protocol-extra") {
+        seeds = Array.from(new Set([...protocolSeeds, ...targets])).sort(
+          (a, b) => a - b,
+        );
+      } else if (policy === "disjoint") {
+        seeds = targets.length > 0 ? targets.slice() : [fallbackNode];
+        seeds.sort((a, b) => a - b);
+      } else {
+        seeds = [];
+      }
+      nodeSeeds[g] = seeds;
+    }
+    return {
+      protocolSeeds,
+      nodeSeeds,
+      nodePolicies: policyByNode,
+      policyCounts: counts,
+    };
+  }
+
+  // ---------- personalized EigenTrust ----------
+
+  function seedKey(seeds) {
+    return seeds.length > 0 ? seeds.join(",") : "none";
+  }
+
+  function rawSolveForSeeds(seeds) {
+    const key = seedKey(seeds);
+    const cached = state.rawSolveCache.get(key);
+    if (cached) return cached;
+    const graph = state.graph;
+    const settings = state.settings;
+    const N = graph.N;
+    const alpha = settings.alphaPct / 100;
+    const p = new Float64Array(N);
+    if (seeds.length === 0) {
+      const share = N > 0 ? 1 / N : 0;
+      p.fill(share);
+    } else {
+      const share = 1 / seeds.length;
+      for (let k = 0; k < seeds.length; k++) p[seeds[k]] += share;
+    }
+    let x = new Float64Array(p);
+    let nx = new Float64Array(N);
+    let iterations = 0;
+    let residual = 0;
+    for (let iter = 1; iter <= FLOW_MAX_ITERATIONS; iter++) {
+      iterations = iter;
+      nx.fill(0);
+      for (let u = 0; u < N; u++) {
+        const xu = x[u];
+        if (!(xu > 0)) continue;
+        const su = graph.outSum[u];
+        if (su > 0) {
+          const factor = ((1 - alpha) * xu) / su;
+          const edges = graph.outList[u];
+          for (let k = 0; k < edges.length; k++) {
+            nx[edges[k].to] += factor * edges[k].weight;
+          }
+        } else {
+          const factor = (1 - alpha) * xu;
+          for (let j = 0; j < N; j++) nx[j] += factor * p[j];
+        }
+      }
+      for (let j = 0; j < N; j++) nx[j] += alpha * p[j];
+      let delta = 0;
+      for (let j = 0; j < N; j++) delta += Math.abs(nx[j] - x[j]);
+      const tmp = x;
+      x = nx;
+      nx = tmp;
+      residual = delta;
+      if (delta < FLOW_TOLERANCE) break;
+    }
+    let maxRaw = 0;
+    for (let j = 0; j < N; j++) if (x[j] > maxRaw) maxRaw = x[j];
+    if (maxRaw <= 0) maxRaw = 1;
+    let rawHonestMass = 0;
+    let rawSybilMass = 0;
+    for (let j = 0; j < graph.H; j++) rawHonestMass += x[j];
+    for (let j = graph.H; j < N; j++) rawSybilMass += x[j];
+    const raw = {
+      key,
+      seeds: seeds.slice(),
+      x,
+      p,
+      maxRaw,
+      iterations,
+      residual,
+      rawHonestMass,
+      rawSybilMass,
+    };
+    state.rawSolveCache.set(key, raw);
+    return raw;
+  }
+
+  function resultForNode(global) {
+    const seeds = state.nodeSeeds[global] || [];
+    const key = seedKey(seeds);
+    const cacheKey = `${key}|${state.settings.minSupportPct}`;
+    const cached = state.resultCache.get(cacheKey);
+    if (cached) return cached;
+    const raw = rawSolveForSeeds(seeds);
+    const graph = state.graph;
+    const cutoff =
+      state.settings.minSupportPct > 0
+        ? state.settings.minSupportPct / 100
+        : MIN_WEIGHT_EPS;
+    const weights = new Float64Array(graph.N);
+    const rawNorm = new Float64Array(graph.N);
+    let honestReached = 0;
+    let sybilReached = 0;
+    for (let j = 0; j < graph.N; j++) {
+      const value = raw.x[j] / raw.maxRaw;
+      rawNorm[j] = value;
+      if (value >= cutoff) {
+        weights[j] = value;
+        if (j < graph.H) honestReached++;
+        else sybilReached++;
+      }
+    }
+    const result = {
+      kind: "trust",
+      key,
+      seedKey: key,
+      raw,
+      rawNorm,
+      weights,
+      cutoff,
+      honestReached,
+      sybilReached,
+      iterations: raw.iterations,
+      residual: raw.residual,
+    };
+    state.resultCache.set(cacheKey, result);
+    return result;
+  }
+
+  function weightsForNode(global) {
+    return resultForNode(global);
+  }
+
+  // ---------- routing table and attack analysis ----------
+
+  function bucketSybilCapacity(bucket, K) {
+    if (bucket >= 250) return Math.min(K, 2 ** (256 - bucket));
+    return K;
+  }
+
+  function buildRoutingTable(observerGlobal, weights, withCells = true) {
+    const settings = state.settings;
+    const graph = state.graph;
+    const N = graph.N;
+    const K = settings.bucketSize;
+    const buckets = Array.from({ length: BUCKET_COUNT }, () => []);
+    const localId = state.allIds[observerGlobal];
+    for (let j = 0; j < N; j++) {
+      if (j === observerGlobal) continue;
+      if (!(weights[j] > 0)) continue;
+      const bucket = ringBucket(localId, state.allIds[j]);
+      if (bucket < BUCKET_COUNT) buckets[bucket].push(j);
+    }
+    const weightOf = (g) => weights[g];
+    const idOf = (g) => state.allIds[g];
+    const cells = withCells ? new Array(BUCKET_COUNT) : null;
+    let filled = 0;
+    let honestSlots = 0;
+    let sybilSlots = 0;
+    let emptyBuckets = 0;
+    let sybilOnlyBuckets = 0;
+    let capturedBuckets = 0;
+    let honestBuckets = 0;
+    const H = graph.H;
+    for (let bucket = 0; bucket < BUCKET_COUNT; bucket++) {
+      const list = buckets[bucket];
+      if (list.length === 0) {
+        emptyBuckets++;
+        if (withCells) {
+          cells[bucket] = { bucket, honest: 0, sybil: 0, size: 0 };
+        }
+        continue;
+      }
+      if (list.length > K) {
+        list.sort((a, b) => {
+          const wa = weightOf(a);
+          const wb = weightOf(b);
+          if (wa !== wb) return wb - wa;
+          const ia = idOf(a);
+          const ib = idOf(b);
+          return ia < ib ? -1 : ia > ib ? 1 : 0;
+        });
+      }
+      const take = Math.min(K, list.length);
+      let hSlots = 0;
+      let sSlots = 0;
+      for (let i = 0; i < take; i++) {
+        if (list[i] < H) hSlots++;
+        else sSlots++;
+      }
+      filled += take;
+      honestSlots += hSlots;
+      sybilSlots += sSlots;
+      if (hSlots > 0) honestBuckets++;
+      else {
+        sybilOnlyBuckets++;
+        if (sSlots === K) capturedBuckets++;
+      }
+      if (withCells) {
+        cells[bucket] = { bucket, honest: hSlots, sybil: sSlots, size: take };
+      }
+    }
+    return {
+      cells,
+      filled,
+      honestSlots,
+      sybilSlots,
+      sybilShare: filled > 0 ? sybilSlots / filled : 0,
+      emptyBuckets,
+      sybilOnlyBuckets,
+      capturedBuckets,
+      honestBuckets,
+    };
+  }
+
+  function analyzeNodeAttacks(observerGlobal, weights, withCells = false) {
+    const graph = state.graph;
+    const H = graph.H;
+    const S = graph.S;
+    const N = graph.N;
+    const K = state.settings.bucketSize;
+    const groups = new Map();
+    for (let j = 0; j < H; j++) {
+      if (j === observerGlobal) continue;
+      const w = weights[j];
+      if (!(w > 0)) continue;
+      const bucket = ringBucket(
+        state.allIds[observerGlobal],
+        state.allIds[j],
+      );
+      if (bucket >= BUCKET_COUNT) continue;
+      let list = groups.get(bucket);
+      if (!list) {
+        list = [];
+        groups.set(bucket, list);
+      }
+      list.push(w);
+    }
+    for (const list of groups.values()) list.sort((a, b) => b - a);
+    const occupied = Array.from(groups.keys()).sort(
+      (a, b) => groups.get(a).length - groups.get(b).length || a - b,
+    );
+    const occupiedSet = new Set(occupied);
+    const emptyBuckets = [];
+    for (let b = 1; b < BUCKET_COUNT; b++) {
+      if (!occupiedSet.has(b)) emptyBuckets.push(b);
+    }
+    const sybils = [];
+    for (let j = H; j < N; j++) {
+      if (weights[j] > 0) sybils.push(weights[j]);
+    }
+    const makeCells = () =>
+      withCells
+        ? Array.from({ length: BUCKET_COUNT }, (_, bucket) => ({
+            bucket,
+            honest: 0,
+            sybil: 0,
+            size: 0,
+          }))
+        : null;
+    const fillCells = makeCells();
+    const eclipseCells = makeCells();
+    let baselineHonestSlots = 0;
+    let fillHonestBuckets = 0;
+    for (const [b, list] of groups.entries()) {
+      const hSlots = Math.min(K, list.length);
+      baselineHonestSlots += hSlots;
+      if (hSlots > 0) fillHonestBuckets++;
+      if (fillCells && hSlots > 0) {
+        fillCells[b] = { bucket: b, honest: hSlots, sybil: 0, size: hSlots };
+      }
+    }
+    // Fill: pack positive Sybils into empty buckets.
+    const sybilCount = sybils.length;
+    let fillSlots = 0;
+    let fillSybilOnly = 0;
+    let fillCaptured = 0;
+    let remaining = sybilCount;
+    for (let i = 0; i < emptyBuckets.length && remaining > 0; i++) {
+      const b = emptyBuckets[i];
+      const cap = bucketSybilCapacity(b, K);
+      const take = Math.min(cap, remaining);
+      if (take <= 0) continue;
+      fillSlots += take;
+      fillSybilOnly++;
+      if (take === K) fillCaptured++;
+      if (fillCells) {
+        fillCells[b] = { bucket: b, honest: 0, sybil: take, size: take };
+      }
+      remaining -= take;
+    }
+    const fillFilled = baselineHonestSlots + fillSlots;
+    const fillShare = fillFilled > 0 ? fillSlots / fillFilled : 0;
+
+    // Eclipse: spread the highest-weight Sybils over occupied buckets.
+    let eclipseSlots = 0;
+    let eclipseHonestSlots = 0;
+    let eclipseFilled = 0;
+    let eclipseSybilOnly = 0;
+    let eclipseCaptured = 0;
+    let eclipseHonestBuckets = 0;
+    if (sybilCount > 0 && occupied.length > 0) {
+      const bucketSybils = new Map();
+      for (const b of occupied) bucketSybils.set(b, []);
+      const sortedSybils = sybils.slice().sort((a, b) => b - a);
+      const capacities = new Map(
+        occupied.map((b) => [b, bucketSybilCapacity(b, K)]),
+      );
+      let idx = 0;
+      let pos = 0;
+      let dir = 1;
+      while (idx < sortedSybils.length) {
+        let placed = false;
+        for (let tries = 0; tries < occupied.length; tries++) {
+          const b = occupied[pos];
+          const list = bucketSybils.get(b);
+          if (list.length < capacities.get(b)) {
+            list.push(sortedSybils[idx++]);
+            placed = true;
+            break;
+          }
+          pos += dir;
+          if (pos >= occupied.length) {
+            pos = occupied.length - 1;
+            dir = -1;
+          } else if (pos < 0) {
+            pos = 0;
+            dir = 1;
+          }
+        }
+        if (!placed) break;
+        pos += dir;
+        if (pos >= occupied.length) {
+          pos = occupied.length - 1;
+          dir = -1;
+        } else if (pos < 0) {
+          pos = 0;
+          dir = 1;
+        }
+      }
+      for (const b of occupied) {
+        const candidates = [];
+        const honest = groups.get(b);
+        const honestLimit = Math.min(K, honest.length);
+        for (let i = 0; i < honestLimit; i++) {
+          candidates.push({ w: honest[i], sybil: 0 });
+        }
+        for (const w of bucketSybils.get(b)) {
+          candidates.push({ w, sybil: 1 });
+        }
+        candidates.sort((a, b2) => b2.w - a.w || a.sybil - b2.sybil);
+        const take = Math.min(K, candidates.length);
+        let hSlots = 0;
+        let sSlots = 0;
+        for (let i = 0; i < take; i++) {
+          if (candidates[i].sybil) sSlots++;
+          else hSlots++;
+        }
+        eclipseSlots += sSlots;
+        eclipseHonestSlots += hSlots;
+        eclipseFilled += take;
+        if (hSlots > 0) eclipseHonestBuckets++;
+        if (sSlots > 0 && hSlots === 0) eclipseSybilOnly++;
+        if (sSlots === K) eclipseCaptured++;
+        if (eclipseCells) {
+          eclipseCells[b] = { bucket: b, honest: hSlots, sybil: sSlots, size: take };
+        }
+      }
+    }
+    const eclipseShare =
+      eclipseFilled > 0 ? eclipseSlots / eclipseFilled : 0;
+    return {
+      eclipse: {
+        share: eclipseShare,
+        sybilSlots: eclipseSlots,
+        honestSlots: eclipseHonestSlots,
+        filled: eclipseFilled,
+        sybilOnlyBuckets: eclipseSybilOnly,
+        capturedBuckets: eclipseCaptured,
+        populated: occupied.length,
+        emptyBuckets: BUCKET_COUNT - occupied.length,
+        honestBuckets: eclipseHonestBuckets,
+        cells: eclipseCells,
+      },
+      fill: {
+        share: fillShare,
+        sybilSlots: fillSlots,
+        honestSlots: baselineHonestSlots,
+        filled: fillFilled,
+        sybilOnlyBuckets: fillSybilOnly,
+        capturedBuckets: fillCaptured,
+        populated: occupied.length + fillSybilOnly,
+        emptyBuckets: BUCKET_COUNT - (occupied.length + fillSybilOnly),
+        honestBuckets: fillHonestBuckets,
+        cells: fillCells,
+      },
+    };
+  }
+
+  function clearSolveCaches() {
+    state.rawSolveCache = new Map();
+    state.resultCache = new Map();
+    state.aggregateCache = { key: "", value: null };
+  }
+
+  function getAggregateStats() {
+    const settings = state.settings;
+    const graph = state.graph;
+    const key = `${state.graphVersion}|${settings.mode}|${settings.alphaPct}|${settings.minSupportPct}|${settings.bucketSize}|${settings.combineMethod}|${settings.trustWeightPct}|${settings.sybilArrivalPct}`;
+    if (state.aggregateCache.key === key) return state.aggregateCache.value;
+    const H = graph.H;
+    const S = graph.S;
+    const N = graph.N;
+    let reachedHonestSum = 0;
+    let reachedSybilSum = 0;
+    let iterationsSum = 0;
+    let maxIterations = 0;
+    let residualMax = 0;
+    let eclipseAffected = 0;
+    let fillAffected = 0;
+    let unionAffected = 0;
+    const policyAffected = {
+      "protocol-only": 0,
+      "protocol-extra": 0,
+      disjoint: 0,
+      none: 0,
+    };
+    const policyTotals = {
+      "protocol-only": 0,
+      "protocol-extra": 0,
+      disjoint: 0,
+      none: 0,
+    };
+    let sybilSeedAffected = 0;
+    let sybilSeedTotal = 0;
+    const affectedNodes = [];
+    let currentSybilSlots = 0;
+    let currentFilled = 0;
+    let currentCapturedBuckets = 0;
+    let currentSybilOnlyBuckets = 0;
+    let currentCapturedObservers = 0;
+    let worstAttack = {
+      share: -1,
+      index: 0,
+      attack: "fill",
+      sybilSlots: 0,
+      filled: 0,
+      sybilOnlyBuckets: 0,
+    };
+    const views = [];
+    const uniqueKeys = new Set();
+    for (let observer = 0; observer < H; observer++) {
+      const result = weightsForNode(observer);
+      views.push(result);
+      uniqueKeys.add(result.seedKey || result.key);
+      reachedHonestSum += result.honestReached;
+      reachedSybilSum += result.sybilReached;
+      if (result.kind !== "open") {
+        iterationsSum += result.iterations;
+        maxIterations = Math.max(maxIterations, result.iterations);
+        residualMax = Math.max(residualMax, result.residual);
+      }
+      const policy = state.nodePolicies[observer];
+      const seedsUsed = state.nodeSeeds[observer] || [];
+      const hasSybilSeed = seedsUsed.some((seed) => seed >= H);
+      if (policy in policyTotals) policyTotals[policy]++;
+      if (hasSybilSeed) sybilSeedTotal++;
+      const currentTable = buildRoutingTable(observer, result.weights, false);
+      currentSybilSlots += currentTable.sybilSlots;
+      currentFilled += currentTable.filled;
+      currentCapturedBuckets += currentTable.capturedBuckets;
+      currentSybilOnlyBuckets += currentTable.sybilOnlyBuckets;
+      if (currentTable.capturedBuckets > 0) currentCapturedObservers++;
+      const attacks = analyzeNodeAttacks(observer, result.weights);
+      const eclipseSucceeds = attacks.eclipse.share > 0.5;
+      const fillSucceeds = attacks.fill.share > 0.5;
+      const attackTypes = [];
+      if (eclipseSucceeds) {
+        eclipseAffected++;
+        attackTypes.push("eclipse");
+      }
+      if (fillSucceeds) {
+        fillAffected++;
+        attackTypes.push("fill");
+      }
+      if (eclipseSucceeds || fillSucceeds) {
+        unionAffected++;
+        if (policy in policyAffected) policyAffected[policy]++;
+        if (hasSybilSeed) sybilSeedAffected++;
+        affectedNodes.push({ index: observer, types: attackTypes });
+      }
+      for (const [name, resultAttack] of [
+        ["eclipse", attacks.eclipse],
+        ["fill", attacks.fill],
+      ]) {
+        if (
+          resultAttack.share > worstAttack.share + 1e-9 ||
+          (Math.abs(resultAttack.share - worstAttack.share) <= 1e-9 &&
+            resultAttack.sybilOnlyBuckets > worstAttack.sybilOnlyBuckets)
+        ) {
+          worstAttack = {
+            share: resultAttack.share,
+            index: observer,
+            attack: name,
+            sybilSlots: resultAttack.sybilSlots,
+            filled: resultAttack.filled,
+            sybilOnlyBuckets: resultAttack.sybilOnlyBuckets,
+          };
+        }
+      }
+    }
+    const norms = new Float64Array(H);
+    for (let i = 0; i < H; i++) {
+      let sumSq = 0;
+      const w = views[i].weights;
+      for (let j = 0; j < N; j++) sumSq += w[j] * w[j];
+      norms[i] = Math.sqrt(sumSq);
+    }
+    let agreementSum = 0;
+    let agreementPairs = 0;
+    for (let i = 0; i < H; i++) {
+      for (let j = i + 1; j < H; j++) {
+        const denom = norms[i] * norms[j];
+        if (!(denom > 0)) continue;
+        if (views[i] === views[j]) {
+          agreementSum += 1;
+          agreementPairs++;
+          continue;
+        }
+        const a = views[i].weights;
+        const b = views[j].weights;
+        let dot = 0;
+        for (let k = 0; k < N; k++) dot += a[k] * b[k];
+        agreementSum += dot / denom;
+        agreementPairs++;
+      }
+    }
+    const worstCurrentTable =
+      H > 0 && views[worstAttack.index]
+        ? buildRoutingTable(worstAttack.index, views[worstAttack.index].weights, false)
+        : null;
+    const value = {
+      totalHonest: H,
+      totalSybils: S,
+      avgHonestReached: H > 0 ? reachedHonestSum / H : 0,
+      avgSybilReached: H > 0 ? reachedSybilSum / H : 0,
+      convergence: {
+        avgIterations: H > 0 ? iterationsSum / H : 0,
+        maxIterations,
+        residualMax,
+      },
+      avgViewAgreement: agreementPairs > 0 ? agreementSum / agreementPairs : 1,
+      uniqueViews: uniqueKeys.size,
+      attackAnalysis: {
+        eclipseAffected,
+        fillAffected,
+        unionAffected,
+        worst: worstAttack,
+        policyAffected,
+        policyTotals,
+        sybilSeedAffected,
+        sybilSeedTotal,
+        affectedNodes,
+      },
+      currentRouting: {
+        sybilSlots: currentSybilSlots,
+        filled: currentFilled,
+        sybilShare: currentFilled > 0 ? currentSybilSlots / currentFilled : 0,
+        capturedBuckets: currentCapturedBuckets,
+        sybilOnlyBuckets: currentSybilOnlyBuckets,
+        capturedObservers: currentCapturedObservers,
+      },
+      worstCurrentTable: worstCurrentTable
+        ? {
+            sybilSlots: worstCurrentTable.sybilSlots,
+            filled: worstCurrentTable.filled,
+            sybilShare: worstCurrentTable.sybilShare,
+            capturedBuckets: worstCurrentTable.capturedBuckets,
+            sybilOnlyBuckets: worstCurrentTable.sybilOnlyBuckets,
+          }
+        : null,
+    };
+    state.aggregateCache = { key, value };
+    return value;
+  }
+
+  // ---------- controls sync ----------
+
+  function applyPolicyOutputs(settings) {
+    const N = settings.honest + settings.sybilCount;
+    const { counts, fractions } = allocateCounts(N, [
+      settings.po,
+      settings.pe,
+      settings.d,
+      settings.n,
+    ]);
+    const pctText = (f) => `${Math.round(f * 100)}%`;
+    const entries = [
+      [ui.poOut, counts[0], fractions[0]],
+      [ui.peOut, counts[1], fractions[1]],
+      [ui.dOut, counts[2], fractions[2]],
+      [ui.nOut, counts[3], fractions[3]],
+    ];
+    for (const [el, count, frac] of entries) {
+      el.textContent = `${pctText(frac)} · ${formatCount(count)} nodes`;
+    }
+  }
+
+  function syncControlOutputs(settings) {
+    ui.honestOut.textContent = `${formatCount(settings.honest)} nodes`;
+    ui.multOut.textContent = `×${formatMultiplier(settings.mult)} · ${formatCount(settings.sybilCount)} Sybils`;
+    ui.alphaOut.textContent = `${settings.alphaPct}%`;
+    ui.protocolSeedsOut.textContent = `${settings.protocolSeedCount} bootstrap ${settings.protocolSeedCount === 1 ? "peer" : "peers"}`;
+    ui.extraSeedsOut.textContent = `${settings.extraSeedCount} trusted ${settings.extraSeedCount === 1 ? "peer" : "peers"}`;
+    if (Number(ui.honest.value) !== settings.honest) ui.honest.value = String(settings.honest);
+    const multIndex = indexForMultiplier(settings.mult);
+    if (Number(ui.mult.value) !== multIndex) ui.mult.value = String(multIndex);
+    if (Number(ui.alpha.value) !== settings.alphaPct) ui.alpha.value = String(settings.alphaPct);
+    if (Number(ui.protocolSeeds.value) !== settings.protocolSeedCount) ui.protocolSeeds.value = String(settings.protocolSeedCount);
+    if (Number(ui.extraSeeds.value) !== settings.extraSeedCount) ui.extraSeeds.value = String(settings.extraSeedCount);
+    if (Number(ui.po.value) !== settings.po) ui.po.value = String(settings.po);
+    if (Number(ui.pe.value) !== settings.pe) ui.pe.value = String(settings.pe);
+    if (Number(ui.d.value) !== settings.d) ui.d.value = String(settings.d);
+    if (Number(ui.n.value) !== settings.n) ui.n.value = String(settings.n);
+    if (Number(ui.bucketK.value) !== settings.bucketSize) ui.bucketK.value = String(settings.bucketSize);
+    ui.bucketKOut.textContent = String(settings.bucketSize);
+    if (Number(ui.minSupport.value) !== settings.minSupportPct) ui.minSupport.value = String(settings.minSupportPct);
+    ui.minSupportOut.textContent =
+      settings.minSupportPct === 0
+        ? "0% · all positive"
+        : `${settings.minSupportPct}% of max`;
+    applyPolicyOutputs(settings);
+    const trustMode = settings.mode !== "open";
+    const openMode = settings.mode === "open" || settings.mode === "combined";
+    if (ui.scoreMode.value !== settings.mode) ui.scoreMode.value = settings.mode;
+    if (Number(ui.hub.value) !== settings.hubPct) {
+      ui.hub.value = String(settings.hubPct);
+    }
+    ui.hubOut.textContent =
+      settings.hubPct === 0
+        ? "0% flat peer web"
+        : settings.hubPct === 100
+          ? "100% hub-only (lazy)"
+          : `${settings.hubPct}% hub-and-spoke`;
+    if (Number(ui.infiltration.value) !== settings.infiltrationPct) {
+      ui.infiltration.value = String(settings.infiltrationPct);
+    }
+    ui.infiltrationOut.textContent = `${settings.infiltrationPct}% trust → Sybils`;
+    if (Number(ui.reciprocity.value) !== settings.reciprocityPct) {
+      ui.reciprocity.value = String(settings.reciprocityPct);
+    }
+    ui.reciprocityOut.textContent = `${settings.reciprocityPct}% two-way`;
+    if (Number(ui.sybilArrival.value) !== settings.sybilArrivalPct) {
+      ui.sybilArrival.value = String(settings.sybilArrivalPct);
+    }
+    const arrivalPreset =
+      settings.sybilArrivalPct === 0
+        ? "early"
+        : settings.sybilArrivalPct === 50
+          ? "mixed"
+          : settings.sybilArrivalPct === 100
+            ? "late"
+            : "custom";
+    if (ui.arrivalPreset.value !== arrivalPreset) {
+      ui.arrivalPreset.value = arrivalPreset;
+    }
+    const arrivalLabel =
+      settings.sybilArrivalPct === 0
+        ? "Early"
+        : settings.sybilArrivalPct === 100
+          ? "Late"
+          : settings.sybilArrivalPct <= 30
+            ? "Mostly early"
+            : settings.sybilArrivalPct >= 70
+              ? "Mostly late"
+              : "Staggered";
+    ui.sybilArrivalOut.textContent = `${arrivalLabel} · ${settings.sybilArrivalPct}%`;
+    if (ui.combineMethod.value !== settings.combineMethod) {
+      ui.combineMethod.value = settings.combineMethod;
+    }
+    if (Number(ui.trustWeight.value) !== settings.trustWeightPct) {
+      ui.trustWeight.value = String(settings.trustWeightPct);
+    }
+    ui.trustWeightOut.textContent = `${settings.trustWeightPct}% trust · ${100 - settings.trustWeightPct}% open`;
+    document.querySelectorAll(".need-trust").forEach((el) => {
+      el.hidden = false;
+    });
+    if (ui.presetStrip) ui.presetStrip.hidden = false;
+    const showTrustTopology = settings.mode !== "open";
+    ui.topologyPresetField.hidden = !showTrustTopology;
+    let topologyPresetKey = "custom";
+    for (const key of Object.keys(TOPOLOGY_PRESETS)) {
+      const p = TOPOLOGY_PRESETS[key];
+      if (
+        settings.hubPct === p.hubPct &&
+        settings.reciprocityPct === p.reciprocityPct &&
+        settings.infiltrationPct === p.infiltrationPct
+      ) {
+        topologyPresetKey = key;
+        break;
+      }
+    }
+    for (const input of ui.topologyPresetInputs) {
+      input.checked = input.value === topologyPresetKey;
+    }
+    ui.hubField.hidden = !showTrustTopology;
+    ui.infiltrationField.hidden = !showTrustTopology;
+    ui.reciprocityField.hidden = !showTrustTopology;
+    ui.arrivalField.hidden = !openMode;
+    ui.arrivalRange.hidden = !openMode;
+    ui.combineField.hidden = settings.mode !== "combined";
+    ui.trustWeightField.hidden = !(
+      settings.mode === "combined" && settings.combineMethod === "weighted"
+    );
+    const presetKey = matchingPreset(settings);
+    for (const input of ui.presetInputs) {
+      input.checked = input.value === presetKey;
+    }
+    ui.presetNote.textContent =
+      presetKey === "custom"
+        ? "Manual seed-policy mix."
+        : PRESETS[presetKey].note;
+  }
+
+  // ---------- geometry and rendering ----------
+
+  function makeLayout(count, side) {
+    const rng = makeRng(["trust2-layout", side, SEED]);
+    const positions = new Array(count);
+    for (let i = 0; i < count; i++) positions[i] = { x: rng(), y: rng() };
+    return positions;
+  }
+
+  function geometryFor(width, height) {
+    const settings = state.settings;
+    const w = Math.max(1, width);
+    const h = Math.max(1, height);
+    const pad = Math.max(8, Math.min(16, Math.min(w, h) * 0.025));
+    const paneW = Math.max(1, w - pad * 2);
+    const totalH = Math.max(1, h - pad * 2);
+    const honestH = Math.max(1, totalH * HONEST_PANE_SHARE);
+    const sybilH = Math.max(1, totalH - honestH);
+    const dividerY = pad + honestH;
+    const honestRect = { x: pad, y: pad, w: paneW, h: honestH };
+    const sybilRect = { x: pad, y: dividerY, w: paneW, h: sybilH };
+    const H = settings ? settings.honest : 0;
+    const S = settings ? settings.sybilCount : 0;
+    const honestRadius =
+      H > 0 ? clamp(0.09 * Math.sqrt((paneW * honestH) / H), 0.85, 8) : 0;
+    const sybilRadius =
+      S > 0 ? clamp(0.09 * Math.sqrt((paneW * sybilH) / S), 0.6, 7) : 0;
+    return {
+      w,
+      h,
+      pad,
+      dividerY,
+      honestRect,
+      sybilRect,
+      honestRadius,
+      sybilRadius,
+    };
+  }
+
+  function projectPoint(side, pos, geo) {
+    const rect = side === "honest" ? geo.honestRect : geo.sybilRect;
+    return { x: rect.x + pos.x * rect.w, y: rect.y + pos.y * rect.h };
+  }
+
+  function pointForGlobal(global, geo) {
+    const { side, index } = nodeSideIndex(global);
+    const pos =
+      side === "honest"
+        ? state.honestPositions[index]
+        : state.sybilPositions[index];
+    return projectPoint(side, pos, geo);
+  }
+
+  function addCircle(pathCtx, x, y, radius) {
+    pathCtx.moveTo(x + radius, y);
+    pathCtx.arc(x, y, radius, 0, TAU);
+  }
+
+  function edgeGeometry(from, to, u, v, offsetScale) {
+    const dx = to.x - from.x;
+    const dy = to.y - from.y;
+    const dist = Math.hypot(dx, dy);
+    if (dist < 0.01) return null;
+    const ux = dx / dist;
+    const uy = dy / dist;
+    const off = (u < v ? 1 : -1) * Math.min(2.2, dist * 0.04) * offsetScale;
+    const px = -uy * off;
+    const py = ux * off;
+    return {
+      sx: from.x + px,
+      sy: from.y + py,
+      ex: to.x + px,
+      ey: to.y + py,
+      ux,
+      uy,
+      dist,
+      px,
+      py,
+    };
+  }
+
+  function drawArrowHead(x, y, ux, uy, size, color) {
+    const baseX = x - ux * size;
+    const baseY = y - uy * size;
+    const perpX = -uy;
+    const perpY = ux;
+    const half = size * 0.52;
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+    ctx.lineTo(baseX + perpX * half, baseY + perpY * half);
+    ctx.lineTo(baseX - perpX * half, baseY - perpY * half);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  function renderBackgroundEdges(pixelWidth, pixelHeight, width, height, dpr, geo) {
+    edgeLayer.width = pixelWidth;
+    edgeLayer.height = pixelHeight;
+    edgeCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    edgeCtx.clearRect(0, 0, width, height);
+    if (state.settings.mode === "open") return;
+    const graph = state.graph;
+    const maxW = Math.max(0.001, graph.maxWeight);
+    let edges = [];
+    for (let u = 0; u < graph.N; u++) {
+      for (const e of graph.outList[u]) edges.push({ u, v: e.to, w: e.weight });
+    }
+    if (edges.length > MAX_BG_EDGES) {
+      const step = edges.length / MAX_BG_EDGES;
+      const sampled = [];
+      for (let i = 0; i < MAX_BG_EDGES; i++) sampled.push(edges[Math.floor(i * step)]);
+      edges = sampled;
+    }
+    const honestPaths = [];
+    const sybilPaths = [];
+    for (const e of edges) {
+      const from = pointForGlobal(e.u, geo);
+      const to = pointForGlobal(e.v, geo);
+      const g = edgeGeometry(from, to, e.u, e.v, 1);
+      if (!g) continue;
+      const item = { ...g, w: e.w };
+      if (e.u < graph.H) honestPaths.push(item);
+      else sybilPaths.push(item);
+    }
+    const drawGroup = (items, stroke, alphaBase) => {
+      edgeCtx.strokeStyle = stroke;
+      edgeCtx.fillStyle = stroke;
+      edgeCtx.lineCap = "round";
+      for (let pass = 0; pass < 2; pass++) {
+        for (const it of items) {
+          const strength = clamp(it.w / maxW, 0, 1);
+          if (pass === 0) {
+            edgeCtx.globalAlpha = alphaBase * (0.35 + 0.65 * strength);
+            edgeCtx.lineWidth = 0.45 + 0.85 * strength;
+            edgeCtx.beginPath();
+            edgeCtx.moveTo(it.sx, it.sy);
+            edgeCtx.lineTo(it.ex, it.ey);
+            edgeCtx.stroke();
+          } else {
+            edgeCtx.globalAlpha = alphaBase * (0.5 + 0.5 * strength);
+            const head = 3.4 + 2.2 * strength;
+            const tipX = it.ex;
+            const tipY = it.ey;
+            const baseX = tipX - it.ux * head;
+            const baseY = tipY - it.uy * head;
+            const perpX = -it.uy * head * 0.5;
+            const perpY = it.ux * head * 0.5;
+            edgeCtx.beginPath();
+            edgeCtx.moveTo(tipX, tipY);
+            edgeCtx.lineTo(baseX + perpX, baseY + perpY);
+            edgeCtx.lineTo(baseX - perpX, baseY - perpY);
+            edgeCtx.closePath();
+            edgeCtx.fill();
+          }
+        }
+      }
+      edgeCtx.globalAlpha = 1;
+    };
+    drawGroup(honestPaths, HONEST_TRUST_COLOR, 0.14);
+    drawGroup(sybilPaths, SYBIL_TRUST_COLOR, 0.12);
+  }
+
+  function drawSelectedNodeEdges(global, geo) {
+    const graph = state.graph;
+    const from = pointForGlobal(global, geo);
+    const sourceHonest = global < graph.H;
+    const color = sourceHonest ? HONEST_TRUST_COLOR : SYBIL_TRUST_COLOR;
+    const edges = graph.outList[global];
+    const maxW = Math.max(0.001, ...edges.map((e) => e.weight));
+    for (const e of edges) {
+      const to = pointForGlobal(e.to, geo);
+      const g = edgeGeometry(from, to, global, e.to, 1.6);
+      if (!g) continue;
+      const strength = clamp(e.weight / maxW, 0, 1);
+      ctx.save();
+      ctx.globalAlpha = 0.35 + 0.6 * strength;
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 0.9 + 1.7 * strength;
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      ctx.moveTo(g.sx, g.sy);
+      ctx.lineTo(g.ex, g.ey);
+      ctx.stroke();
+      const head = 4.2 + 2.4 * strength;
+      drawArrowHead(g.ex, g.ey, g.ux, g.uy, head, color);
+      ctx.restore();
+    }
+  }
+
+  function drawSideNodes(side, geo, highlight) {
+    const settings = state.settings;
+    const count = side === "honest" ? settings.honest : settings.sybilCount;
+    if (count === 0) return;
+    const positions =
+      side === "honest" ? state.honestPositions : state.sybilPositions;
+    const radius = side === "honest" ? geo.honestRadius : geo.sybilRadius;
+    const fullColor = side === "honest" ? HONEST_COLOR : SYBIL_COLOR;
+    const fadeColor = side === "honest" ? HONEST_FADE : SYBIL_FADE;
+    const offset = side === "honest" ? 0 : settings.honest;
+    if (!highlight) {
+      ctx.fillStyle = fullColor;
+      ctx.beginPath();
+      for (let i = 0; i < count; i++) {
+        const p = projectPoint(side, positions[i], geo);
+        addCircle(ctx, p.x, p.y, radius);
+      }
+      ctx.fill();
+      return;
+    }
+    ctx.fillStyle = fadeColor;
+    ctx.beginPath();
+    for (let i = 0; i < count; i++) {
+      if (highlight.has(offset + i)) continue;
+      const p = projectPoint(side, positions[i], geo);
+      addCircle(ctx, p.x, p.y, radius);
+    }
+    ctx.fill();
+    ctx.fillStyle = fullColor;
+    ctx.beginPath();
+    for (let i = 0; i < count; i++) {
+      if (!highlight.has(offset + i)) continue;
+      const p = projectPoint(side, positions[i], geo);
+      addCircle(ctx, p.x, p.y, radius);
+    }
+    ctx.fill();
+  }
+
+  function drawSeedRings(seeds, geo) {
+    const settings = state.settings;
+    const radius = geo.honestRadius;
+    for (const seed of seeds) {
+      const p = pointForGlobal(seed, geo);
+      const r =
+        (seed < settings.honest ? geo.honestRadius : geo.sybilRadius) + 3.2;
+      ctx.save();
+      ctx.setLineDash([3, 2]);
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, r, 0, TAU);
+      ctx.strokeStyle = SEED_COLOR;
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+      ctx.restore();
+      void radius;
+    }
+  }
+
+  function drawLabelsFor(globals, geo) {
+    ctx.save();
+    ctx.font = '600 10px ui-monospace, "SFMono-Regular", Menlo, monospace';
+    ctx.textAlign = "center";
+    ctx.textBaseline = "bottom";
+    const seen = new Set();
+    for (const g of globals) {
+      if (seen.has(g)) continue;
+      seen.add(g);
+      const p = pointForGlobal(g, geo);
+      const r =
+        (g < state.settings.honest ? geo.honestRadius : geo.sybilRadius) + 5;
+      const label = nodeLabel(g);
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = "rgba(251, 250, 247, 0.92)";
+      ctx.strokeText(label, p.x, p.y - r);
+      ctx.fillStyle = g < state.settings.honest ? "#2d5f8b" : "#b42323";
+      ctx.fillText(label, p.x, p.y - r);
+    }
+    ctx.restore();
+  }
+
+  function drawSelectionOverlay(selected, geo) {
+    const global = globalIndex(selected.side, selected.index);
+    const pos = pointForGlobal(global, geo);
+    const radius =
+      selected.side === "honest" ? geo.honestRadius : geo.sybilRadius;
+    const halo = Math.max(radius + 4.5, 6);
+    ctx.beginPath();
+    ctx.arc(pos.x, pos.y, halo, 0, TAU);
+    ctx.strokeStyle = "rgba(251, 250, 247, 0.92)";
+    ctx.lineWidth = 5;
+    ctx.stroke();
+    ctx.strokeStyle = INK;
+    ctx.lineWidth = 1.8;
+    ctx.stroke();
+  }
+
+  function draw() {
+    if (!state.settings) return;
+    const rect = ui.canvas.getBoundingClientRect();
+    const width = Math.max(1, rect.width);
+    const height = Math.max(1, rect.height);
+    const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+    const pixelWidth = Math.max(1, Math.round(width * dpr));
+    const pixelHeight = Math.max(1, Math.round(height * dpr));
+    if (ui.canvas.width !== pixelWidth || ui.canvas.height !== pixelHeight) {
+      ui.canvas.width = pixelWidth;
+      ui.canvas.height = pixelHeight;
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, width, height);
+    const geo = geometryFor(width, height);
+    ctx.fillStyle = "rgba(45, 95, 139, 0.045)";
+    ctx.fillRect(0, 0, width, geo.dividerY);
+    ctx.fillStyle = "rgba(180, 35, 35, 0.045)";
+    ctx.fillRect(0, geo.dividerY, width, Math.max(0, height - geo.dividerY));
+    ctx.strokeStyle = "rgba(23, 23, 19, 0.18)";
+    ctx.lineWidth = 1;
+    const dividerY = Math.round(geo.dividerY) + 0.5;
+    ctx.beginPath();
+    ctx.moveTo(0, dividerY);
+    ctx.lineTo(width, dividerY);
+    ctx.stroke();
+
+    if (state.settings.sybilCount === 0) {
+      const centerX = width / 2;
+      const centerY = geo.sybilRect.y + geo.sybilRect.h / 2;
+      ctx.save();
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillStyle = "rgba(95, 93, 85, 0.72)";
+      ctx.font = '600 12px ui-monospace, "SFMono-Regular", Menlo, monospace';
+      ctx.fillText("Sybil cluster is empty", centerX, centerY - 8);
+      ctx.font = '11px ui-monospace, "SFMono-Regular", Menlo, monospace';
+      ctx.fillText("Raise the Sybil multiplier to add nodes", centerX, centerY + 11);
+      ctx.restore();
+    }
+
+    const cacheKey = `${state.graphVersion}:${pixelWidth}x${pixelHeight}`;
+    if (edgeLayerKey !== cacheKey) {
+      renderBackgroundEdges(pixelWidth, pixelHeight, width, height, dpr, geo);
+      edgeLayerKey = cacheKey;
+    }
+    ctx.save();
+    ctx.globalAlpha = state.selected ? 0.24 : 1;
+    ctx.drawImage(edgeLayer, 0, 0, width, height);
+    ctx.restore();
+
+    const selected = state.selected;
+    if (!selected) {
+      drawSideNodes("honest", geo, null);
+      drawSideNodes("sybil", geo, null);
+      return;
+    }
+    const global = globalIndex(selected.side, selected.index);
+    const trustMode = state.settings.mode !== "open";
+    const seeds = trustMode ? state.nodeSeeds[global] || [] : [];
+    const highlight = new Set([global, ...seeds]);
+    if (trustMode) drawSelectedNodeEdges(global, geo);
+    drawSideNodes("honest", geo, highlight);
+    drawSideNodes("sybil", geo, highlight);
+    if (trustMode) drawSeedRings(seeds, geo);
+    drawLabelsFor([global, ...seeds], geo);
+    drawSelectionOverlay(selected, geo);
+  }
+
+  // ---------- panels ----------
+
+  function resultForSelected() {
+    if (!state.selected) return null;
+    const global = globalIndex(state.selected.side, state.selected.index);
+    return { global, result: weightsForNode(global) };
+  }
+
+  function policySummaryText() {
+    const H = state.settings.honest;
+    const counts = [0, 0, 0, 0];
+    for (let i = 0; i < H; i++) {
+      const policy = state.nodePolicies[i];
+      const idx = POLICY_ORDER.indexOf(policy);
+      if (idx >= 0) counts[idx]++;
+    }
+    return `Honest nodes: ${counts[0]} protocol-only · ${counts[1]} protocol+extra · ${counts[2]} disjoint · ${counts[3]} no seeds.`;
+  }
+
+  function topologyLabel(settings) {
+    const hubPart =
+      settings.hubPct === 0
+        ? "flat peer web"
+        : settings.hubPct === 100
+          ? "hub-only lazy web"
+          : `${settings.hubPct}% hub-and-spoke`;
+    return `${hubPart}, ${settings.reciprocityPct}% two-way, ${settings.infiltrationPct}% Sybil infiltration`;
+  }
+
+  function combineLabel(method, trustWeightPct) {
+    return method === "max"
+      ? "max(trust, open)"
+      : method === "min"
+        ? "min(trust, open)"
+        : method === "product"
+          ? "trust × open product"
+          : `${trustWeightPct}% trust + ${100 - trustWeightPct}% open weighted blend`;
+  }
+
+  function seedListText(global) {
+    const seeds = state.nodeSeeds[global] || [];
+    if (seeds.length === 0) return "no seeds";
+    return seeds.map((seed) => nodeLabel(seed)).join(", ");
+  }
+
+  function seedPolicyProfileText(global) {
+    const policy = state.nodePolicies[global];
+    const seeds = state.nodeSeeds[global] || [];
+    const sybilSeeds = seeds.filter((seed) => seed >= state.graph.H);
+    const base = POLICY_LABELS[policy] || policy || "unknown policy";
+    if (sybilSeeds.length === 0) return base;
+    return `${base} · ${sybilSeeds.length} Sybil seed${sybilSeeds.length === 1 ? "" : "s"}`;
+  }
+
+  function attackChipHtml(index, title, attackName = "") {
+    const label = nodeLabel(index);
+    const attackAttr =
+      attackName === "fill" || attackName === "eclipse"
+        ? ` data-attack="${attackName}"`
+        : "";
+    return `<button type="button" class="target-chip attack-chip" data-side="honest" data-index="${index}"${attackAttr} title="${title}">${label}</button>`;
+  }
+
+  function renderQualityPanel() {
+    if (!state.settings) return;
+    const settings = state.settings;
+    const mode = settings.mode;
+    const agg = getAggregateStats();
+    const selectedPair = resultForSelected();
+    const H = settings.honest;
+    const S = settings.sybilCount;
+    const selected = state.selected;
+    const selHonest = selectedPair ? selectedPair.result.honestReached : null;
+    const selSybil = selectedPair ? selectedPair.result.sybilReached : null;
+    const selLabel = selectedPair ? nodeLabel(selectedPair.global) : "";
+    const selMeta = selectedPair ? selectedPair.result : null;
+    const avgFormat = (v) =>
+      v === 0 ? "0" : v < 1 ? v.toFixed(2) : v.toFixed(1);
+    const reachTone = (ratio) =>
+      ratio >= 0.66 ? "good" : ratio >= 0.33 ? "warn" : "bad";
+    const sybilTone = (ratio) =>
+      S === 0 || ratio <= 0.05 ? "good" : ratio <= 0.25 ? "warn" : "bad";
+    let convergenceValue;
+    let convergenceNote;
+    let convergenceTone = "good";
+    {
+      const conv = agg.convergence;
+      if (
+        conv.maxIterations >= FLOW_MAX_ITERATIONS ||
+        conv.residualMax > 1e-6
+      ) {
+        convergenceTone = "bad";
+      } else if (conv.avgIterations > 200 || conv.residualMax > 1e-8) {
+        convergenceTone = "warn";
+      }
+      convergenceValue = `${conv.avgIterations.toFixed(0)} iters avg`;
+      convergenceNote =
+        `${formatCount(conv.maxIterations)} max` +
+        (selMeta ? ` · selected ${formatCount(selMeta.iterations)}` : "") +
+        ` · residual ≤${conv.residualMax.toExponential(1)}`;
+    }
+    const selectedNote = selected
+      ? `${selLabel} · ${mode === "open" ? "observation-based EigenTrust" : mode === "combined" ? "combined EigenTrust" : "trust EigenTrust"} view · includes self if positive`
+      : "Select any node to inspect its view";
+    const atk = agg.attackAnalysis;
+    const breakdownParts = [];
+    for (const [key, label] of [
+      ["protocol-only", "protocol-only"],
+      ["protocol-extra", "protocol+extra"],
+      ["disjoint", "disjoint"],
+      ["none", "no seeds"],
+    ]) {
+      if (atk.policyTotals[key] > 0) {
+        breakdownParts.push(
+          `${label} ${atk.policyAffected[key]}/${atk.policyTotals[key]}`,
+        );
+      }
+    }
+    if (atk.sybilSeedTotal > 0) {
+      breakdownParts.push(
+        `Sybil-seeded ${atk.sybilSeedAffected}/${atk.sybilSeedTotal}`,
+      );
+    }
+    const verdictBreakdown = breakdownParts.join(" · ");
+    const affectedChips = atk.affectedNodes
+      .map((entry) => {
+        const profile = seedPolicyProfileText(entry.index);
+        const seedsText = seedListText(entry.index);
+        const chipAttack = entry.types.includes("fill")
+          ? "fill"
+          : entry.types[0] || "";
+        const title = `${nodeLabel(entry.index)} · ${profile} · seeds: ${seedsText} · affected by ${entry.types.join(" + ")}`;
+        return attackChipHtml(entry.index, title, chipAttack);
+      })
+      .join("");
+    const worst = atk.worst;
+    const worstProfile = seedPolicyProfileText(worst.index);
+    const worstSeeds = seedListText(worst.index);
+    const worstTitle = `${nodeLabel(worst.index)} · ${worstProfile} · seeds: ${worstSeeds} · worst ${worst.attack} takeover ${Math.round(worst.share * 100)}%`;
+    const currentRouting = agg.currentRouting;
+    const currentPct = Math.round(currentRouting.sybilShare * 100);
+    const worstCurrent = agg.worstCurrentTable;
+    const worstCurrentPct = worstCurrent
+      ? Math.round(worstCurrent.sybilShare * 100)
+      : 0;
+    const worstCurrentNote = worstCurrent
+      ? `${nodeLabel(worst.index)} current table: ${formatCount(worstCurrent.sybilSlots)} / ${formatCount(worstCurrent.filled)} Sybil slots (${worstCurrentPct}%) · ${formatCount(worstCurrent.capturedBuckets)} captured buckets`
+      : "";
+    const cards = [
+      {
+        label: "Sybil attack verdict",
+        value:
+          atk.unionAffected > 0
+            ? `Succeeds · ${formatCount(atk.unionAffected)} / ${formatCount(H)}`
+            : `Fails · 0 / ${formatCount(H)}`,
+        note: `hypothetical ID-grind model · >50% of modeled filled slots · eclipse ${formatCount(atk.eclipseAffected)} · fill ${formatCount(atk.fillAffected)}`,
+        tone: atk.unionAffected > 0 ? "bad" : "good",
+        extra:
+          `<div class="metric-breakdown">Current tables: avg ${currentPct}% Sybil slots · ${formatCount(currentRouting.capturedBuckets)} captured buckets · ${formatCount(currentRouting.capturedObservers)}/${formatCount(H)} nodes with one</div>` +
+          `<div class="metric-breakdown">${verdictBreakdown || "No honest nodes to classify"}</div>` +
+          (affectedChips
+            ? `<div class="metric-chips">${affectedChips}</div>`
+            : ""),
+      },
+      {
+        label: "Worst attack takeover",
+        value: `${Math.round(worst.share * 100)}%`,
+        note: `ID-grind ${worst.attack} model · ${formatCount(worst.sybilSlots)} / ${formatCount(worst.filled)} modeled Sybil slots · ${worstProfile}`,
+        tone:
+          worst.share > 0.5
+            ? "bad"
+            : worst.share > 0.25
+              ? "warn"
+              : "good",
+        extra:
+          `<div class="metric-chips">${attackChipHtml(worst.index, worstTitle, worst.attack)}<span class="metric-chip-note">seeds: ${worstSeeds}</span></div>` +
+          `<div class="metric-breakdown">${worstCurrentNote}</div>`,
+      },
+      {
+        label: "Avg reached honest",
+        value: `${avgFormat(agg.avgHonestReached)} / ${formatCount(H)}`,
+        note: `mean across ${formatCount(H)} honest observers · includes self`,
+        tone: reachTone(H > 0 ? agg.avgHonestReached / H : 0),
+      },
+      {
+        label: "Avg reached Sybils",
+        value: `${avgFormat(agg.avgSybilReached)} / ${formatCount(S)}`,
+        note:
+          settings.minSupportPct > 0
+            ? `above ${settings.minSupportPct}% support cutoff`
+            : "positive-weight nodes admitted",
+        tone: sybilTone(S > 0 ? agg.avgSybilReached / S : 0),
+      },
+      {
+        label: "Selected reached honest",
+        value: selected ? `${formatCount(selHonest)} / ${formatCount(H)}` : "—",
+        note: selected ? selectedNote : "Select any node to inspect its view",
+        tone: selected && H > 0 ? reachTone(selHonest / H) : null,
+      },
+      {
+        label: "Selected reached Sybils",
+        value: selected ? `${formatCount(selSybil)} / ${formatCount(S)}` : "—",
+        note: selected ? selectedNote : "Select any node",
+        tone: selected && S > 0 ? sybilTone(selSybil / S) : null,
+      },
+      {
+        label: "Convergence",
+        value: convergenceValue,
+        note: convergenceNote,
+        tone: convergenceTone,
+      },
+      {
+        label: "View agreement",
+        value: agg.avgViewAgreement.toFixed(2),
+        note: `pairwise cosine across honest nodes · ${agg.uniqueViews} unique seed sets`,
+        tone: reachTone(agg.avgViewAgreement),
+      },
+    ];
+    ui.qualityGrid.innerHTML = cards
+      .map(
+        (card) => `
+          <div class="metric${card.tone ? ` metric-${card.tone}` : ""}">
+            <span>${card.label}</span>
+            <strong>${card.value}</strong>
+            <small>${card.note}</small>
+            ${card.extra || ""}
+          </div>`,
+      )
+      .join("");
+    const topologyText = topologyLabel(settings);
+    let modeNote;
+    if (mode === "open") {
+      modeNote =
+        `Open mode defines local trust weights from past service observations: each edge weight is observed target quality × observation history maturity. Sybils are ${settings.sybilArrivalPct}% late (${formatWeightPercent((100 - settings.sybilArrivalPct) / 100)} early maturity); late Sybils get low local trust, early Sybils look like honest nodes. Every node then runs personalized EigenTrust (seed weight α=${settings.alphaPct}%) over this observation-weighted trust graph, seeded by its own seed set. ${policySummaryText()}`;
+    } else if (mode === "combined") {
+      modeNote =
+        `Combined mode sets each local trust edge weight to ${combineLabel(settings.combineMethod, settings.trustWeightPct)} of explicit trust chosen by users (${topologyText}; hubs are biased toward the protocol bootstrap seed identities—every protocol seed is included as a hub, with other well-known honest peers filling out the hub set—while EigenTrust seed assignment is controlled separately by the seed policy) and observation weight (target service quality × history maturity; Sybils ${settings.sybilArrivalPct}% late). Every node then runs personalized EigenTrust (seed weight α=${settings.alphaPct}%) seeded by its own seed set. ${policySummaryText()}`;
+    } else {
+      modeNote =
+        `Trust mode: local trust weights come only from explicit single-directional trust chosen by users (${topologyText}; hubs are biased toward the protocol bootstrap seed identities—every protocol seed is included as a hub, with other well-known honest peers filling out the hub set—while EigenTrust seed assignment is controlled separately by the seed policy). Every node then runs personalized EigenTrust (seed weight α=${settings.alphaPct}%) seeded by its own seed set. ${policySummaryText()}`;
+    }
+    ui.qualityNote.textContent =
+      `${modeNote} Convergence is power-iteration rounds until score change ≤≈1e-9. View agreement is average pairwise cosine similarity of honest observers' score vectors. Attack check uses hypothetical attacker-chosen IDs with pure eclipse (occupied buckets) and fill (empty buckets) strategies; a node counts as affected when either strategy can take >50% of modeled filled routing slots. Modeled tables are not the current routing tables; use the Node inspector Routing view to switch between Current IDs and the Fill/Eclipse models.`;
+  }
+
+  function chipHtml(global, kind, symbol, title, extraClass = "") {
+    const { side, index } = nodeSideIndex(global);
+    const label = nodeLabel(global);
+    return `<button type="button" class="target-chip ${kind}${extraClass}" data-side="${side}" data-index="${index}" title="${title}">${label} <span aria-hidden="true">${symbol}</span></button>`;
+  }
+
+  function localTrustChipHtml(global, weight) {
+    const { side, index } = nodeSideIndex(global);
+    const label = nodeLabel(global);
+    const cls = side === "sybil" ? "local-trust sybil" : "local-trust";
+    return `<button type="button" class="target-chip ${cls}" data-side="${side}" data-index="${index}" title="${label} is trusted directly with local weight ${weight.toFixed(2)}">${label} <span class="chip-weight">${weight.toFixed(2)}</span></button>`;
+  }
+
+  function weightedChipHtml(global, weight) {
+    const { side, index } = nodeSideIndex(global);
+    const label = nodeLabel(global);
+    const cls = side === "honest" ? "weighted" : "weighted sybil";
+    return `<button type="button" class="target-chip ${cls}" data-side="${side}" data-index="${index}" title="${label} score ${formatWeightPercent(weight)} relative to strongest">${label} <span class="chip-weight">${formatWeightPercent(weight)}</span></button>`;
+  }
+
+  function renderSelection() {
+    const selected = state.selected;
+    ui.clearSelection.hidden = !selected;
+    if (!selected) {
+      ui.selectionBody.innerHTML = `
+        <p class="selection-empty">
+          Click any node to inspect its seed policy, seed set, local weighted
+          trust edges, and its personalized EigenTrust view. Every mode uses
+          EigenTrust with per-node seeds; Mode only changes how local trust
+          weights are defined (explicit trust, service observations, or a
+          combination).
+        </p>`;
+      return;
+    }
+    const settings = state.settings;
+    const mode = settings.mode;
+    const graph = state.graph;
+    const global = globalIndex(selected.side, selected.index);
+    const result = weightsForNode(global);
+    const raw = result.raw;
+    const isCreator = selected.side === "sybil" && selected.index === 0;
+    const seeds = state.nodeSeeds[global] || [];
+    const policy = state.nodePolicies[global];
+    const localEdges = graph.outList[global];
+    const topLocal = localEdges.slice(0, 14);
+    const localRest = localEdges.length - topLocal.length;
+    const localChips = topLocal
+      .map((e) => localTrustChipHtml(e.to, e.weight))
+      .join("");
+    const localLabel =
+      mode === "open"
+        ? "Observation-based local trust given"
+        : mode === "combined"
+          ? "Combined local trust given"
+          : "Single-directional explicit trust given";
+    const localBlock = `
+      <span class="chip-label">${localLabel} (${formatCount(localEdges.length)} ${localEdges.length === 1 ? "edge" : "edges"})</span>
+      <div class="target-chips">${localChips}${
+        localRest > 0
+          ? `<span class="more-note">+${formatCount(localRest)} more edges</span>`
+          : ""
+      }</div>`;
+    const protocolSet = new Set(state.protocolSeeds);
+    const seedChips = seeds
+      .map((s) =>
+        chipHtml(
+          s,
+          protocolSet.has(s) ? "seed-chip protocol-seed" : "seed-chip",
+          protocolSet.has(s) ? "★P" : "★",
+          `${nodeLabel(s)} is a ${protocolSet.has(s) ? "protocol" : "node-chosen"} pre-trusted seed for ${nodeLabel(global)}`,
+        ),
+      )
+      .join("");
+    const seedBlock =
+      seeds.length > 0
+        ? `<span class="chip-label">Seeds used (${formatCount(seeds.length)})</span>
+           <div class="target-chips">${seedChips}</div>`
+        : `<span class="chip-label">Seeds used (0)</span>
+           <div class="target-chips"><span class="more-note">No seeds — uniform pre-trust over all ${formatCount(graph.N)} peers, including Sybils</span></div>`;
+    const scored = [];
+    for (let j = 0; j < graph.N; j++) {
+      if (j === global) continue;
+      const w = result.weights[j];
+      if (w > 0) scored.push({ global: j, weight: w });
+    }
+    scored.sort((a, b) => b.weight - a.weight || a.global - b.global);
+    const topScored = scored.slice(0, 24);
+    const scoredChips = topScored
+      .map((item) => weightedChipHtml(item.global, item.weight))
+      .join("");
+    const scoredBlock =
+      scored.length > 0
+        ? `<span class="chip-label">Top scored peers (${formatCount(scored.length)} above cutoff)</span>
+           <div class="target-chips">${scoredChips}${
+             scored.length > topScored.length
+               ? `<span class="more-note">+${formatCount(scored.length - topScored.length)} more</span>`
+               : ""
+           }</div>`
+        : "";
+    const policyText =
+      policy === "protocol-only"
+        ? "uses only the protocol's hardcoded seed list"
+        : policy === "protocol-extra"
+          ? "uses the protocol's hardcoded seeds plus extra seeds chosen from its own top local-trust targets"
+          : policy === "disjoint"
+            ? "uses a disjoint seed set chosen from its own top local-trust targets (no protocol seeds)"
+            : "uses no seeds (uniform pre-trust over all peers, including Sybils)";
+    const seedNote =
+      seeds.length === 0
+        ? `No seeds: p is uniform over all ${formatCount(graph.N)} peers, so Sybil identities get prior mass in proportion to their population.`
+        : `Seeds are pre-trusted peers for this node's own EigenTrust run; the node itself is not privileged unless it is seeded or reached by cycles.`;
+    const massText = `honest nodes hold ${formatMassPercent(raw.rawHonestMass)} of this view's score and the Sybil cluster holds ${formatMassPercent(raw.rawSybilMass)}`;
+    const qualityPct =
+      graph.obsQuality != null
+        ? formatWeightPercent(graph.obsQuality[global])
+        : "—";
+    const maturityPct =
+      graph.obsMaturity != null
+        ? formatWeightPercent(graph.obsMaturity[global])
+        : "—";
+    let summary;
+    if (mode === "open") {
+      summary =
+        `${nodeLabel(global)} ${policyText}. Open local trust weights come from observed service: this node has observed quality ${qualityPct} × history maturity ${maturityPct}, and Sybils are ${settings.sybilArrivalPct}% late. With seed weight α=${settings.alphaPct}% EigenTrust reaches ${formatCount(result.honestReached)} of ${formatCount(graph.H)} honest nodes and ${formatCount(result.sybilReached)} of ${formatCount(graph.S)} Sybils; ${massText}. Converged in ${formatCount(result.iterations)} iterations (residual ${result.residual.toExponential(1)}).`;
+    } else if (mode === "combined") {
+      summary =
+        `${nodeLabel(global)} ${policyText}. Combined local trust edge weights = ${combineLabel(settings.combineMethod, settings.trustWeightPct)} of explicit trust chosen by users (${topologyLabel(settings)}) and observed service (this node: quality ${qualityPct} × maturity ${maturityPct}; Sybils ${settings.sybilArrivalPct}% late). With seed weight α=${settings.alphaPct}% EigenTrust reaches ${formatCount(result.honestReached)} of ${formatCount(graph.H)} honest nodes and ${formatCount(result.sybilReached)} of ${formatCount(graph.S)} Sybils; ${massText}. Converged in ${formatCount(result.iterations)} iterations (residual ${result.residual.toExponential(1)}).`;
+    } else {
+      summary =
+        `${nodeLabel(global)} ${policyText}. Local trust weights come only from explicit trust chosen by users (${topologyLabel(settings)}). With seed weight α=${settings.alphaPct}% EigenTrust reaches ${formatCount(result.honestReached)} of ${formatCount(graph.H)} honest nodes and ${formatCount(result.sybilReached)} of ${formatCount(graph.S)} Sybils; ${massText}. Converged in ${formatCount(result.iterations)} iterations (residual ${result.residual.toExponential(1)}).`;
+    }
+    const modeNote =
+      mode === "open"
+        ? "Open mode defines local trust edge weights from past service observations (quality × history maturity); EigenTrust then propagates trust from this node's seed set."
+        : mode === "combined"
+          ? `Combined mode defines local trust edge weights as ${combineLabel(settings.combineMethod, settings.trustWeightPct)} of explicit trust and observations; EigenTrust then propagates trust from this node's seed set.`
+          : "Trust mode uses only explicit single-directional trust chosen by users as local edge weights; EigenTrust then propagates trust from this node's seed set. Protocol seed identities are always included as hubs, with other well-known honest peers filling out the hub set; EigenTrust seed assignment is controlled separately.";
+    ui.selectionBody.innerHTML = `
+      <div class="selection-head">
+        <span class="node-badge ${selected.side}">${nodeLabel(global)}</span>
+        <strong>${selected.side === "honest" ? "Honest" : "Sybil"} node #${selected.index + 1}</strong>
+        ${isCreator ? '<span class="tag creator">creator S001</span>' : ""}
+        <span class="tag ${selected.side === "honest" ? "" : "sybil"}">${selected.side}</span>
+        <span class="tag policy">${POLICY_LABELS[policy] || policy}</span>
+        ${mode === "open" ? '<span class="tag policy">open observations</span>' : ""}
+        ${mode === "combined" ? '<span class="tag policy">combined</span>' : ""}
+        ${mode !== "open" ? `<span class="tag">${settings.hubPct}% hub · ${settings.reciprocityPct}% two-way · ${settings.infiltrationPct}% Sybil</span>` : ""}
+        ${seeds.includes(global) ? '<span class="tag seed">self-seeded</span>' : ""}
+      </div>
+      <p class="selection-summary">${summary}</p>
+      ${seedBlock}
+      ${localBlock}
+      ${scoredBlock}
+      <p class="selection-note">${modeNote} ${seedNote} Click a chip to inspect that node.</p>`;
+  }
+
+  function renderRoutingPanel() {
+    const selected = state.selected;
+    const settings = state.settings;
+    const K = settings.bucketSize;
+    const viewVal = ui.routingAttackView.value;
+    const attackView =
+      viewVal === "fill" || viewVal === "eclipse" ? viewVal : "current";
+    if (!selected) {
+      ui.routingContext.textContent =
+        attackView === "current" ? "" : `Attack model · ${attackView}`;
+      ui.routingBody.innerHTML =
+        `<p class="routing-empty">Select any node to build its routing table under the current Mode (${settings.mode}). Each of the ${BUCKET_COUNT} ring buckets holds up to K=${K} positive-weight nodes, ranked by that node's scores with ties broken by node ID; nodes below the support cutoff are ignored. Use Routing view to switch between the current IDs table and the hypothetical attack-model tables.</p>`;
+      return;
+    }
+    const global = globalIndex(selected.side, selected.index);
+    const result = weightsForNode(global);
+    let table;
+    let currentTable;
+    if (attackView === "current") {
+      table = buildRoutingTable(global, result.weights, true);
+      currentTable = table;
+    } else {
+      const attacks = analyzeNodeAttacks(global, result.weights, true);
+      table = attacks[attackView];
+      currentTable = buildRoutingTable(global, result.weights, false);
+    }
+    const label = nodeLabel(global);
+    const mode = settings.mode;
+    const policyLabel =
+      POLICY_LABELS[state.nodePolicies[global]] || "trust";
+    const viewShort =
+      attackView === "current" ? "current IDs" : `${attackView} model`;
+    const context =
+      mode === "open"
+        ? `local ${label} · Open · ${viewShort} · K=${K}`
+        : mode === "combined"
+          ? `local ${label} · Combined ${settings.combineMethod} · ${viewShort} · K=${K}`
+          : `local ${label} · ${policyLabel} · ${viewShort} · K=${K}`;
+    ui.routingContext.textContent = context;
+    const populated = BUCKET_COUNT - table.emptyBuckets;
+    const tableShare =
+      table.sybilShare != null ? table.sybilShare : table.share;
+    const sybilPct =
+      table.filled > 0 ? Math.round(tableShare * 100) : 0;
+    const cellsHtml = table.cells
+      .map((cell) => {
+        let cls = "bucket-cell";
+        let style = "";
+        if (cell.size === 0) {
+          cls += " empty";
+        } else if (cell.honest === 0) {
+          cls += cell.sybil === K ? " sybil-only captured" : " sybil-only";
+        } else if (cell.sybil === 0) {
+          cls += " honest";
+        } else {
+          cls += " mixed";
+          const share = Math.round((cell.honest / cell.size) * 100);
+          style = ` style="--honest-share:${share}%"`;
+        }
+        const title =
+          cell.size === 0
+            ? `Bucket ${cell.bucket}: empty`
+            : `Bucket ${cell.bucket}: ${cell.honest} honest · ${cell.sybil} Sybil · ${cell.size}/${K} slots`;
+        return `<span class="${cls}" title="${title}"${style}></span>`;
+      })
+      .join("");
+    const honestSummary =
+      populated === 0
+        ? "No positive-weight nodes to place in buckets"
+        : table.honestBuckets === populated
+          ? `All ${populated} populated buckets include honest nodes`
+          : `${table.honestBuckets} of ${populated} populated buckets include honest nodes`;
+    const cutoffNote =
+      settings.minSupportPct > 0
+        ? ` Nodes below ${settings.minSupportPct}% of the strongest weight are excluded.`
+        : "";
+    const seeds = state.nodeSeeds[global] || [];
+    const seedLabel =
+      seeds.length === 0
+        ? "uniform pre-trust over all peers"
+        : `${formatCount(seeds.length)} seed ${seeds.length === 1 ? "peer" : "peers"}`;
+    let scoreNote;
+    if (mode === "open") {
+      scoreNote = `Open mode ranks by personalized EigenTrust over observation-based local trust weights (service quality × history maturity; Sybils ${settings.sybilArrivalPct}% late). Seed set: ${seedLabel} · seed weight α=${settings.alphaPct}%.`;
+    } else if (mode === "combined") {
+      scoreNote = `Combined mode ranks by personalized EigenTrust over local trust weights = ${combineLabel(settings.combineMethod, settings.trustWeightPct)} of explicit trust chosen by users (${topologyLabel(settings)}) and observed service weights (Sybils ${settings.sybilArrivalPct}% late). Seed set: ${seedLabel} · seed weight α=${settings.alphaPct}%.`;
+    } else {
+      scoreNote = `Trust mode ranks by personalized EigenTrust over explicit trust chosen by users (${topologyLabel(settings)}). Seed set: ${seedLabel} · seed weight α=${settings.alphaPct}%.`;
+    }
+    const currentPct = Math.round(currentTable.sybilShare * 100);
+    let viewNote;
+    if (attackView === "current") {
+      viewNote = "Shows current IDs. Switch Routing view to Fill or Eclipse to see the hypothetical attacker-chosen ID layout used by the attack verdict.";
+    } else if (attackView === "fill") {
+      viewNote = `Fill model assumes the attacker places every positive-weight Sybil into ${label}'s empty ring buckets by choosing IDs; occupied buckets keep only honest entries. This is a hypothetical attacked table, not the current ID placement. Current table: ${formatCount(currentTable.sybilSlots)} / ${formatCount(currentTable.filled)} Sybil slots (${currentPct}%) · ${formatCount(currentTable.capturedBuckets)} captured buckets.`;
+    } else {
+      viewNote = `Eclipse model assumes the attacker spreads the highest-weight positive Sybils across ${label}'s occupied buckets by choosing IDs and ranks them against honest nodes by score. This is a hypothetical attacked table, not the current ID placement. Current table: ${formatCount(currentTable.sybilSlots)} / ${formatCount(currentTable.filled)} Sybil slots (${currentPct}%) · ${formatCount(currentTable.capturedBuckets)} captured buckets.`;
+    }
+    const baseNote =
+      attackView === "current"
+        ? `Only positive-weight nodes above the cutoff are inserted. Assumes ${label} hears from every such node and ranks each bucket by its current score, ties by node ID.`
+        : "Model uses only positive-weight nodes above the cutoff.";
+    const sybilSlotsLabel =
+      attackView === "current" ? "Sybil slots" : "Modeled Sybil slots";
+    ui.routingBody.innerHTML = `
+      <div class="routing-main">
+        <span>Sybil-only buckets (no honest)</span>
+        <strong>${table.sybilOnlyBuckets} / ${populated}</strong>
+        <span class="routing-main-label">${honestSummary}</span>
+        <small>${formatCount(table.capturedBuckets)} captured (all ${K} Sybil) · ${formatCount(table.emptyBuckets)} empty buckets not counted</small>
+      </div>
+      <div class="routing-stats">
+        <div class="routing-stat"><span>${sybilSlotsLabel}</span><strong>${formatCount(table.sybilSlots)} / ${formatCount(table.filled)} (${sybilPct}%)</strong></div>
+        <div class="routing-stat"><span>Populated buckets</span><strong>${formatCount(populated)} / ${BUCKET_COUNT}</strong></div>
+        <div class="routing-stat"><span>Populated with honest</span><strong>${formatCount(table.honestBuckets)} / ${formatCount(populated)}</strong></div>
+        <div class="routing-stat"><span>Captured buckets</span><strong>${formatCount(table.capturedBuckets)}</strong></div>
+      </div>
+      <div class="bucket-grid-wrap">
+        <div class="bucket-grid" role="img" aria-label="${table.sybilOnlyBuckets} of ${populated} populated buckets contain only Sybils; ${table.emptyBuckets} buckets are empty.">${cellsHtml}</div>
+        <div class="bucket-grid-legend">
+          <span><i class="bucket-swatch empty"></i>empty</span>
+          <span><i class="bucket-swatch honest"></i>honest</span>
+          <span><i class="bucket-swatch mixed"></i>mixed</span>
+          <span><i class="bucket-swatch sybil-only"></i>Sybil-only</span>
+          <span><i class="bucket-swatch captured"></i>captured</span>
+        </div>
+      </div>
+      <p class="routing-note">${viewNote} ${baseNote} ${scoreNote}${cutoffNote}</p>`;
+  }
+
+  // ---------- rebuild and events ----------
+
+  function renderProtocolSeedList() {
+    const seeds = state.protocolSeeds || [];
+    ui.protocolSeedList.innerHTML =
+      seeds.length > 0
+        ? seeds
+            .map((seed) =>
+              chipHtml(
+                seed,
+                "seed-chip",
+                "★",
+                `${nodeLabel(seed)} is a protocol bootstrap seed`,
+              ),
+            )
+            .join("")
+        : '<span class="more-note">No protocol seeds</span>';
+  }
+
+  function rebuild() {
+    const settings = readSettings();
+    const protocolSeeds = chooseProtocolSeeds(
+      settings.honest,
+      settings.protocolSeedCount,
+    );
+    const graph = generateGraph(settings, protocolSeeds);
+    ensureIds(settings);
+    const seedInfo = allocateSeeds(settings, graph, protocolSeeds);
+    state.settings = settings;
+    state.graph = graph;
+    state.protocolSeeds = seedInfo.protocolSeeds;
+    state.nodeSeeds = seedInfo.nodeSeeds;
+    state.nodePolicies = seedInfo.nodePolicies;
+    state.policyCounts = seedInfo.policyCounts;
+    renderProtocolSeedList();
+    state.honestPositions = makeLayout(settings.honest, "honest");
+    state.sybilPositions = makeLayout(settings.sybilCount, "sybil");
+    state.graphVersion++;
+    clearSolveCaches();
+    if (state.selected) {
+      if (
+        (state.selected.side === "honest" &&
+          state.selected.index >= settings.honest) ||
+        (state.selected.side === "sybil" &&
+          state.selected.index >= settings.sybilCount)
+      ) {
+        state.selected = null;
+      }
+    }
+    syncControlOutputs(settings);
+    if (settings.mode === "open") {
+      ui.honestPaneSub.textContent = `${formatCount(settings.honest)} nodes · open observation trust · degree ~${graph.meanDegree.toFixed(1)}`;
+      ui.sybilPaneSub.textContent =
+        settings.sybilCount === 0
+          ? "0 Sybil identities"
+          : `${formatCount(settings.sybilCount)} Sybil ${settings.sybilCount === 1 ? "identity" : "identities"} · ${settings.sybilArrivalPct}% late arrivals`;
+    } else {
+      ui.honestPaneSub.textContent = `${formatCount(settings.honest)} nodes · explicit trust · hub ${settings.hubPct}% · ${settings.reciprocityPct}% two-way · ${settings.infiltrationPct}% Sybil · ${
+        graph.complete
+          ? `complete (N−1 ≤ K=${graph.K})`
+          : `degree ~${graph.meanDegree.toFixed(1)}`
+      }`;
+      ui.sybilPaneSub.textContent =
+        settings.sybilCount === 0
+          ? "0 Sybil identities"
+          : `${formatCount(settings.sybilCount)} Sybil ${settings.sybilCount === 1 ? "identity" : "identities"} · one entity pretending honest`;
+    }
+    ui.canvas.setAttribute(
+      "aria-label",
+      `${settings.mode} trust network: ${formatCount(settings.honest)} honest nodes on top and ${formatCount(settings.sybilCount)} Sybil nodes below.`,
+    );
+    renderQualityPanel();
+    renderSelection();
+    renderRoutingPanel();
+    draw();
+  }
+
+  function updateAlpha() {
+    if (!state.settings) return rebuild();
+    const alphaPct = clampInt(ui.alpha.value, 1, 100, ALPHA_DEFAULT);
+    if (state.settings.alphaPct === alphaPct) return;
+    state.settings = { ...state.settings, alphaPct };
+    clearSolveCaches();
+    syncControlOutputs(state.settings);
+    renderQualityPanel();
+    renderSelection();
+    renderRoutingPanel();
+    draw();
+  }
+
+  function updateMinSupport() {
+    if (!state.settings) return rebuild();
+    const minSupportPct = clampInt(ui.minSupport.value, 0, 50, 1);
+    if (state.settings.minSupportPct === minSupportPct) return;
+    state.settings = { ...state.settings, minSupportPct };
+    state.resultCache = new Map();
+    state.aggregateCache = { key: "", value: null };
+    syncControlOutputs(state.settings);
+    renderQualityPanel();
+    renderSelection();
+    renderRoutingPanel();
+    draw();
+  }
+
+  function selectNode(side, index) {
+    if (!state.settings) return;
+    if (side === "honest" && (index < 0 || index >= state.settings.honest)) return;
+    if (side === "sybil" && (index < 0 || index >= state.settings.sybilCount)) return;
+    state.selected = { side, index };
+    renderQualityPanel();
+    renderSelection();
+    renderRoutingPanel();
+    draw();
+  }
+
+  function clearSelection() {
+    if (!state.selected) return;
+    state.selected = null;
+    renderQualityPanel();
+    renderSelection();
+    renderRoutingPanel();
+    draw();
+  }
+
+  function findNodeAt(clientX, clientY) {
+    if (!state.settings) return null;
+    const rect = ui.canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    const x = clientX - rect.left;
+    const y = clientY - rect.top;
+    if (x < 0 || y < 0 || x > rect.width || y > rect.height) return null;
+    const geo = geometryFor(rect.width, rect.height);
+    const side = y < geo.dividerY ? "honest" : "sybil";
+    const positions =
+      side === "honest" ? state.honestPositions : state.sybilPositions;
+    const radius = side === "honest" ? geo.honestRadius : geo.sybilRadius;
+    const threshold = Math.max(radius + 6, 11);
+    const thresholdSq = threshold * threshold;
+    let best = null;
+    let bestDistSq = Infinity;
+    for (let i = 0; i < positions.length; i++) {
+      const p = projectPoint(side, positions[i], geo);
+      const dx = p.x - x;
+      const dy = p.y - y;
+      const distSq = dx * dx + dy * dy;
+      if (distSq <= thresholdSq && distSq < bestDistSq) {
+        bestDistSq = distSq;
+        best = { side, index: i };
+      }
+    }
+    return best;
+  }
+
+  for (const input of [
+    ui.honest,
+    ui.mult,
+    ui.protocolSeeds,
+    ui.extraSeeds,
+    ui.po,
+    ui.pe,
+    ui.d,
+    ui.n,
+  ]) {
+    input.addEventListener("input", rebuild);
+  }
+  ui.alpha.addEventListener("input", updateAlpha);
+  ui.bucketK.addEventListener("input", rebuild);
+  ui.minSupport.addEventListener("input", updateMinSupport);
+  ui.scoreMode.addEventListener("change", rebuild);
+  for (const input of ui.topologyPresetInputs) {
+    input.addEventListener("change", () => {
+      if (!input.checked) return;
+      const preset = TOPOLOGY_PRESETS[input.value];
+      if (!preset) {
+        rebuild();
+        return;
+      }
+      ui.hub.value = String(preset.hubPct);
+      ui.reciprocity.value = String(preset.reciprocityPct);
+      ui.infiltration.value = String(preset.infiltrationPct);
+      rebuild();
+    });
+  }
+  ui.hub.addEventListener("input", rebuild);
+  ui.infiltration.addEventListener("input", rebuild);
+  ui.reciprocity.addEventListener("input", rebuild);
+  ui.arrivalPreset.addEventListener("change", () => {
+    if (ui.arrivalPreset.value === "early") ui.sybilArrival.value = "0";
+    else if (ui.arrivalPreset.value === "mixed") ui.sybilArrival.value = "50";
+    else if (ui.arrivalPreset.value === "late") ui.sybilArrival.value = "100";
+    rebuild();
+  });
+  ui.sybilArrival.addEventListener("input", rebuild);
+  ui.combineMethod.addEventListener("change", rebuild);
+  ui.trustWeight.addEventListener("input", rebuild);
+
+  for (const input of ui.presetInputs) {
+    input.addEventListener("change", () => {
+      if (!input.checked) return;
+      const preset = PRESETS[input.value];
+      if (!preset) {
+        rebuild();
+        return;
+      }
+      ui.po.value = String(preset.po);
+      ui.pe.value = String(preset.pe);
+      ui.d.value = String(preset.d);
+      ui.n.value = String(preset.n);
+      ui.protocolSeeds.value = String(preset.protocolSeeds);
+      ui.extraSeeds.value = String(preset.extraSeeds);
+      ui.alpha.value = String(preset.alpha);
+      rebuild();
+    });
+  }
+
+  ui.routingAttackView.addEventListener("change", () => {
+    if (state.settings) renderRoutingPanel();
+  });
+
+  ui.clearSelection.addEventListener("click", clearSelection);
+
+  function handleNodeChipClick(event) {
+    const chip = event.target.closest(".target-chip");
+    if (!chip) return;
+    const side = chip.dataset.side;
+    const index = Number.parseInt(chip.dataset.index, 10);
+    if (!Number.isFinite(index)) return;
+    if (chip.dataset.attack === "fill" || chip.dataset.attack === "eclipse") {
+      ui.routingAttackView.value = chip.dataset.attack;
+    } else {
+      ui.routingAttackView.value = "current";
+    }
+    selectNode(side, index);
+  }
+  ui.selectionBody.addEventListener("click", handleNodeChipClick);
+  ui.qualityGrid.addEventListener("click", handleNodeChipClick);
+  ui.protocolSeedList.addEventListener("click", handleNodeChipClick);
+
+  ui.canvas.addEventListener("click", (event) => {
+    const hit = findNodeAt(event.clientX, event.clientY);
+    if (!hit) {
+      clearSelection();
+      return;
+    }
+    if (
+      state.selected &&
+      state.selected.side === hit.side &&
+      state.selected.index === hit.index
+    ) {
+      clearSelection();
+      return;
+    }
+    ui.routingAttackView.value = "current";
+    selectNode(hit.side, hit.index);
+  });
+
+  ui.canvas.addEventListener("pointermove", (event) => {
+    if (event.pointerType === "touch") return;
+    const hit = findNodeAt(event.clientX, event.clientY);
+    ui.canvas.style.cursor = hit ? "pointer" : "default";
+  });
+
+  ui.canvas.addEventListener("pointerleave", () => {
+    ui.canvas.style.cursor = "default";
+  });
+
+  window.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") clearSelection();
+  });
+
+  if ("ResizeObserver" in window) {
+    const observer = new ResizeObserver(() => {
+      if (state.settings) draw();
+    });
+    observer.observe(ui.canvas);
+  } else {
+    window.addEventListener("resize", () => {
+      if (state.settings) draw();
+    });
+  }
+
+  rebuild();
+})();

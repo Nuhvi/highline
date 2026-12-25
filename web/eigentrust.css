@@ -379,6 +379,14 @@ button {
   border-radius: 50%;
 }
 
+.legend-seed {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border: 1.5px dashed #6d4bb8;
+  border-radius: 50%;
+}
+
 .legend-line {
   display: inline-block;
   width: 20px;
@@ -481,8 +489,44 @@ button {
 }
 
 .detail-grid .summary-panel,
-.detail-grid .quality-panel {
+.detail-grid .quality-panel,
+.detail-grid .node-inspector-panel {
   grid-column: 1 / -1;
+}
+
+.inspector-columns {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  margin-top: 10px;
+  align-items: start;
+}
+
+.inspector-col {
+  min-width: 0;
+}
+
+.inspector-col + .inspector-col {
+  padding-left: 16px;
+  border-left: 1px solid var(--line);
+}
+
+.inspector-col-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+}
+
+.inspector-col-head h3 {
+  margin: 0;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 0.64rem;
+  font-weight: 700;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
 }
 
 .panel {
@@ -568,6 +612,12 @@ button {
   color: var(--yellow);
   border-color: rgba(155, 103, 0, 0.34);
   background: var(--yellow-soft);
+}
+
+.tag.seed {
+  color: #5b3aa0;
+  border-color: rgba(109, 75, 184, 0.34);
+  background: rgba(109, 75, 184, 0.1);
 }
 
 .tag.sybil {
@@ -808,6 +858,17 @@ button {
 
   .detail-grid .summary-panel {
     grid-column: auto;
+  }
+
+  .inspector-columns {
+    grid-template-columns: 1fr;
+  }
+
+  .inspector-col + .inspector-col {
+    padding-top: 14px;
+    padding-left: 0;
+    border-top: 1px solid var(--line);
+    border-left: 0;
   }
 }
 
@@ -1095,18 +1156,14 @@ button {
 
 .trust-view-controls {
   display: grid;
-  grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr);
-  align-items: end;
-  gap: 8px 12px;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: stretch;
+  gap: 9px;
   margin-top: 10px;
-  padding: 8px 10px 9px;
+  padding: 10px 11px 11px;
   border: 1px solid var(--line-soft);
   border-radius: 3px;
   background: var(--surface-2);
-}
-
-.trust-view-controls:not(.has-param) {
-  grid-template-columns: 1fr;
 }
 
 .trust-view-controls label {
@@ -1176,9 +1233,374 @@ button {
   display: none !important;
 }
 
+.seed-field {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+  padding-top: 8px;
+  border-top: 1px solid var(--line-soft);
+}
+
+.seed-field-row {
+  display: grid;
+  justify-items: start;
+  gap: 6px;
+  min-width: 0;
+}
+
+.seed-field[hidden] {
+  display: none !important;
+}
+
 @media (max-width: 560px) {
-  .trust-view-controls,
-  .trust-view-controls.has-param {
+  .trust-view-controls {
     grid-template-columns: 1fr;
   }
+}
+
+
+/* EigenTrust page additions */
+/* Trust v2 additions; base layout and panels come from trust.css. */
+
+.tag.policy {
+  color: #5b3aa0;
+  border-color: rgba(109, 75, 184, 0.34);
+  background: rgba(109, 75, 184, 0.1);
+}
+
+.tag.no-seed {
+  color: var(--red);
+  border-color: rgba(180, 35, 35, 0.26);
+  background: var(--red-soft);
+}
+
+.target-chip.local-trust {
+  color: #256a42;
+  border-color: rgba(47, 125, 79, 0.32);
+  background: var(--accent-soft);
+}
+
+.target-chip.local-trust.sybil {
+  color: var(--red);
+  border-color: rgba(180, 35, 35, 0.26);
+  background: var(--red-soft);
+}
+
+.target-chip.seed-chip {
+  color: #5b3aa0;
+  border-color: rgba(109, 75, 184, 0.34);
+  background: rgba(109, 75, 184, 0.1);
+}
+
+.target-chip.seed-chip.sybil {
+  color: var(--red);
+  border-color: rgba(180, 35, 35, 0.3);
+  background: var(--red-soft);
+}
+
+.trust2-note {
+  margin: 9px 0 0;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 0.6rem;
+  line-height: 1.5;
+}
+
+@media (max-width: 640px) {
+  .legend {
+    gap: 6px 10px;
+  }
+}
+
+
+/* Mode / topology strips */
+
+.mode-strip {
+  grid-column: 1 / -1;
+  display: grid;
+  gap: 8px 12px;
+  padding: 9px 11px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--surface);
+}
+
+.mode-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 8px 12px;
+}
+
+.mode-sliders {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 8px 12px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
+.mode-field {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 180px;
+}
+
+.mode-field select {
+  width: 100%;
+  padding: 5px 7px;
+  border: 1px solid var(--line-strong);
+  border-radius: 3px;
+  color: var(--ink);
+  background: var(--surface);
+  font-family: var(--mono);
+  font-size: 0.68rem;
+  cursor: pointer;
+}
+
+.mode-field select:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.mode-range {
+  display: grid;
+  gap: 4px;
+  flex: 1 1 190px;
+  min-width: 0;
+}
+
+.mode-range-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.mode-range output {
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: 0.6rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.mode-range input[type="range"] {
+  width: 100%;
+  height: 18px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.mode-strip [hidden] {
+  display: none !important;
+}
+
+
+.routing-context {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: right;
+}
+
+.protocol-seeds-row {
+  flex: 1 1 100%;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line-soft);
+}
+
+.protocol-seed-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.metric-breakdown {
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 0.58rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.metric-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  max-height: 96px;
+  overflow: auto;
+  padding-right: 2px;
+}
+
+.metric-chips .target-chip {
+  padding: 3px 6px;
+  font-size: 0.62rem;
+}
+
+.metric-chip-note {
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 0.58rem;
+  line-height: 1.4;
+}
+
+.target-chip.attack-chip {
+  color: var(--red);
+  border-color: rgba(180, 35, 35, 0.28);
+  background: var(--red-soft);
+}
+
+.target-chip.protocol-seed {
+  border-style: dashed;
+}
+
+.routing-view-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 0.6rem;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+
+.routing-view-row select {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 6px;
+  border: 1px solid var(--line-strong);
+  border-radius: 3px;
+  color: var(--ink);
+  background: var(--surface);
+  font-family: var(--mono);
+  font-size: 0.64rem;
+  cursor: pointer;
+}
+
+.routing-view-row select:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+/* Preset tab controls */
+
+.preset-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.preset-tab {
+  position: relative;
+  display: inline-flex;
+  cursor: pointer;
+}
+
+.preset-tab input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.preset-tab > span {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 5px 8px;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  background: var(--surface-2);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 0.63rem;
+  font-weight: 600;
+  line-height: 1.2;
+  white-space: nowrap;
+  transition: border-color 0.12s ease, background 0.12s ease, color 0.12s ease;
+}
+
+.preset-tab:hover > span {
+  border-color: var(--line-strong);
+}
+
+.preset-tab input:checked + span {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--ink);
+}
+
+.preset-tab input:focus-visible + span {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.topology-preset-field {
+  flex: 0 1 auto;
+}
+
+.topology-tabs .preset-tab > span {
+  width: 38px;
+  height: 24px;
+  padding: 2px 4px;
+}
+
+.topology-icon {
+  display: block;
+  width: 30px;
+  height: 19px;
+  color: var(--muted);
+  overflow: visible;
+}
+
+.preset-tab input:checked + span .topology-icon {
+  color: var(--ink);
+}
+
+.topology-icon .link {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.25;
+  stroke-linecap: round;
+}
+
+.topology-icon .link-dash {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.25;
+  stroke-linecap: round;
+  stroke-dasharray: 2 2;
+}
+
+.topology-icon .node,
+.topology-icon .hub-node {
+  fill: currentColor;
+  stroke: none;
+}
+
+.topology-icon .sybil-node {
+  fill: var(--red);
+  stroke: none;
+}
+
+.topology-icon .knob {
+  fill: var(--surface);
+  stroke: currentColor;
+  stroke-width: 1.4;
 }
