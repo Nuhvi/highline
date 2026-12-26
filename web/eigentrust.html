@@ -14,7 +14,7 @@
           <div class="brand-mark" aria-hidden="true">H</div>
           <div>
             <h1>Highline</h1>
-            <p>EigenTrust · explicit trust · service observations · Sybil exposure</p>
+            <p id="brand-subtitle">EigenTrust · subjective seeds · service observations · Sybil collusion</p>
           </div>
         </div>
         <nav class="view-nav" aria-label="Other simulations">
@@ -22,7 +22,13 @@
         </nav>
       </div>
 
-      <form id="trust-controls" class="controls" autocomplete="off" onsubmit="return false">
+      <div class="view-switch" role="tablist" aria-label="EigenTrust view">
+        <span class="view-switch-label">View</span>
+        <button id="view-tab-explorer" class="view-tab" type="button" role="tab" aria-selected="false" aria-controls="trust-controls" data-view="explorer" tabindex="-1">Explorer</button>
+        <button id="view-tab-seeds" class="view-tab is-active" type="button" role="tab" aria-selected="true" aria-controls="seed-controls" data-view="seeds">Seed + observation lab</button>
+      </div>
+
+      <form id="trust-controls" class="controls" autocomplete="off" onsubmit="return false" hidden>
         <label class="control" title="Number of honest identities in the network (up to 2,000; large networks take longer to recompute).">
           <span class="control-head">
             <span class="control-title">Honest nodes</span>
@@ -284,6 +290,140 @@
           </div>
         </div>
       </form>
+
+      <form id="seed-controls" class="controls seed-controls" autocomplete="off" onsubmit="return false">
+        <div class="preset-strip seed-intro">
+          <p class="seed-intro-text">Seeds define only each node's EigenTrust pre-trust: honest nodes draw from a few global seed identities, random local friends, and a few honest→Sybil seeds. The links and actual local-trust weights come from service observations of routing-table/ping peers, not from seeds (or any IP mapping). Defaults keep equal-quality snapshot observations; Sybil nodes seed no one and rate observed Sybil peers at maximum 1.00. The controls below can make Sybils late or inconsistent, give honest nodes long observation memory, and bias honest observation slots toward established honest peers. EigenTrust then runs per observer; the layout settles once per change.</p>
+          <p id="seed-summary" class="preset-note"></p>
+          <div class="protocol-seeds-row">
+            <span class="field-title">Global seed identities</span>
+            <div id="seed-global-list" class="protocol-seed-list"></div>
+          </div>
+        </div>
+
+        <label class="control" title="Number of honest observer nodes in the network (up to 2,000; large networks with subjective seeds take longer to recompute).">
+          <span class="control-head">
+            <span class="control-title">Honest nodes</span>
+            <output id="seed-honest-count-out" for="seed-honest-count">120 nodes</output>
+          </span>
+          <input id="seed-honest-count" type="range" min="10" max="2000" step="1" value="120">
+        </label>
+
+        <label class="control" title="Sybil identities per honest identity — one Sybil entity pretending to be honest. The slider steps up non-linearly from ×0 to ×1,000 (capped at 10,000 Sybil identities). Sybils rate each other at maximum in local trust.">
+          <span class="control-head">
+            <span class="control-title">Sybil multiplier</span>
+            <output id="seed-sybil-mult-out" for="seed-sybil-mult">×1 · 120 Sybils</output>
+          </span>
+          <input id="seed-sybil-mult" type="range" min="0" max="33" step="1" value="2">
+        </label>
+
+        <label class="control" title="Number of global bootstrap/seed identities chosen from honest nodes. Each honest node independently keeps or drops each global seed using the drop slider.">
+          <span class="control-head">
+            <span class="control-title">Global seeds</span>
+            <output id="seed-global-count-out" for="seed-global-count">3 global seeds</output>
+          </span>
+          <input id="seed-global-count" type="range" min="0" max="10" step="1" value="3">
+        </label>
+
+        <label class="control" title="Probability that an honest node drops any given global seed (each global seed is kept independently). 0% = every node shares the full global list; 100% = no global seeds survive.">
+          <span class="control-head">
+            <span class="control-title">Drop each global seed</span>
+            <output id="seed-global-drop-out" for="seed-global-drop">50% drop</output>
+          </span>
+          <input id="seed-global-drop" type="range" min="0" max="100" step="1" value="50">
+        </label>
+
+        <label class="control" title="Expected number of local friend seeds each honest node picks. Each node samples a random count (Poisson around this mean) and picks that many random distinct honest nodes, excluding itself.">
+          <span class="control-head">
+            <span class="control-title">Local friends / node</span>
+            <output id="seed-friends-out" for="seed-friends">2 avg friends</output>
+          </span>
+          <input id="seed-friends" type="range" min="0" max="20" step="1" value="2">
+        </label>
+
+        <label class="control" title="Chance that choosing a local friend also adds the reverse seed (the friend trusts this node back). 0% ignores reciprocity.">
+          <span class="control-head">
+            <span class="control-title">Friend reciprocity</span>
+            <output id="seed-reciprocity-out" for="seed-reciprocity">0% reciprocal</output>
+          </span>
+          <input id="seed-reciprocity" type="range" min="0" max="100" step="1" value="0">
+        </label>
+
+        <label class="control" title="Number of distinct honest nodes that seed a Sybil identity (each chosen honest node adds one random Sybil to its seed set). Default is 1; choose 0 for no honest Sybil seeds.">
+          <span class="control-head">
+            <span class="control-title">Honest nodes seeding a Sybil</span>
+            <output id="seed-sybil-seeds-out" for="seed-sybil-seeds">1 honest node</output>
+          </span>
+          <input id="seed-sybil-seeds" type="range" min="0" max="100" step="1" value="1">
+        </label>
+
+        <label class="control" title="Seed weight α in personalized EigenTrust: higher values anchor each observer's scores more strongly to its own seed set; lower values let service-observation propagation dominate.">
+          <span class="control-head">
+            <span class="control-title">Seed weight α</span>
+            <output id="seed-alpha-out" for="seed-alpha">15%</output>
+          </span>
+          <input id="seed-alpha" type="range" min="1" max="100" step="1" value="15">
+        </label>
+
+        <label class="control" title="Mean number of remembered observation slots per node across its memory window. Each remembered observation contributes local trust weight from the target's service quality plus noise; Sybils rate observed Sybil peers at max 1.00.">
+          <span class="control-head">
+            <span class="control-title">Observation peers / node</span>
+            <output id="seed-pings-out" for="seed-pings">8 peers</output>
+          </span>
+          <input id="seed-pings" type="range" min="1" max="64" step="1" value="8">
+        </label>
+
+        <div class="preset-strip seed-extension-note">
+          <p class="preset-note">History &amp; advantage assumptions. Defaults reproduce the equal-quality, one-round baseline (memory 1 round, Sybil history 1 round, same Sybil quality, 0% failures, 0% honest peer bias). Longer honest memory retains older observations, so late Sybils are missing from the older part of honest memory and have a shorter track record. Honest peer bias models routing neighborhoods that mostly re-observe established honest peers instead of sampling uniformly across all identities.</p>
+          <div class="seed-preset-row" aria-label="History and disadvantage presets">
+            <span class="field-title">Try</span>
+            <button type="button" class="mini-btn seed-preset-btn" data-preset="baseline" title="Reset history, quality, failure, and honest-bias controls to the equal-quality baseline.">Equal baseline</button>
+            <button type="button" class="mini-btn seed-preset-btn" data-preset="late-memory" title="Honest memory 12 rounds, Sybil history 1 round: late Sybils are absent from 11/12 of honest memory.">Late + long memory</button>
+            <button type="button" class="mini-btn seed-preset-btn" data-preset="late-inconsistent" title="Late Sybils plus a 20% quality gap and 40% observation failures.">Late + inconsistent</button>
+            <button type="button" class="mini-btn seed-preset-btn" data-preset="honest-bias" title="Honest observations aim 80% at established honest peers, 20% explore globally.">Honest peer bias</button>
+          </div>
+        </div>
+
+        <label class="control" title="Observation rounds an honest node remembers. Older remembered observations stay in local trust; with late Sybils, the portion of memory from before Sybil arrival contains only honest peers.">
+          <span class="control-head">
+            <span class="control-title">Honest memory</span>
+            <output id="seed-memory-out" for="seed-memory">1 round</output>
+          </span>
+          <input id="seed-memory" type="range" min="1" max="24" step="1" value="1">
+        </label>
+
+        <label class="control" title="How many rounds Sybil identities have existed. If this is shorter than honest memory, Sybils are absent from honest nodes' older remembered observations and have only that many rounds of their own observation history — late arrival.">
+          <span class="control-head">
+            <span class="control-title">Sybil history</span>
+            <output id="seed-history-out" for="seed-history">1 round</output>
+          </span>
+          <input id="seed-history" type="range" min="1" max="24" step="1" value="1">
+        </label>
+
+        <label class="control" title="Mean service-quality disadvantage for Sybil identities, in percentage points below honest quality. 0% keeps the same quality distribution (worst case).">
+          <span class="control-head">
+            <span class="control-title">Sybil quality gap</span>
+            <output id="seed-sybil-quality-out" for="seed-sybil-quality">same quality</output>
+          </span>
+          <input id="seed-sybil-quality" type="range" min="0" max="50" step="1" value="0">
+        </label>
+
+        <label class="control" title="Chance each service observation of a Sybil target fails and returns near-zero quality. Models intermittent / inconsistent Sybils; honest targets never fail from this control.">
+          <span class="control-head">
+            <span class="control-title">Sybil inconsistency</span>
+            <output id="seed-sybil-failure-out" for="seed-sybil-failure">0% fail</output>
+          </span>
+          <input id="seed-sybil-failure" type="range" min="0" max="100" step="1" value="0">
+        </label>
+
+        <label class="control" title="Share of honest observers' remembered observation slots aimed at established honest peers instead of uniformly sampling all identities. The remaining slots explore globally and can discover Sybils. Models honest routing/web-of-trust retention; 0% = uniform random targets.">
+          <span class="control-head">
+            <span class="control-title">Honest peer bias</span>
+            <output id="seed-honest-bias-out" for="seed-honest-bias">0% honest peers</output>
+          </span>
+          <input id="seed-honest-bias" type="range" min="0" max="100" step="1" value="0">
+        </label>
+      </form>
     </header>
 
     <main class="workspace">
@@ -293,9 +433,23 @@
             <span><i class="legend-dot honest"></i>honest</span>
             <span><i class="legend-dot sybil"></i>Sybil (pretending honest)</span>
             <span><i class="legend-seed"></i>selected node's seeds</span>
-            <span title="Node opacity shows EigenTrust score relative to the strongest node: opaque = strongly trusted, faint = unreached or below the support cutoff. With a node selected, opacity uses that node's personalized view; with none selected, it uses the average across honest observers."><i class="legend-dot opacity-key"></i>opacity = EigenTrust score</span>
-            <span title="Line width and opacity scale with local edge weight; select a node to see its outgoing weighted edges and exact numbers in the inspector."><i class="legend-line one-way"></i>honest local trust</span>
-            <span title="Line width and opacity scale with local edge weight; select a node to see its outgoing weighted edges and exact numbers in the inspector."><i class="legend-line sybil"></i>Sybil local trust</span>
+            <span title="Node size and opacity show EigenTrust score relative to the strongest node: larger and more opaque = strongly trusted, small and faint = unreached or below the support cutoff. With a node selected, it uses that node's personalized view; with none selected, it uses the average across honest observers."><i class="legend-dot opacity-key"></i><span id="legend-score-key">size &amp; opacity = EigenTrust score</span></span>
+            <span id="legend-obs-honest" title="Curved lines are service-observation local trust links between routing-table/ping peers; width and opacity scale with normalized local trust share. Select a node to highlight its outgoing links and show seed rings."><i class="legend-line one-way"></i><span id="legend-honest-edge">honest observation</span></span>
+            <span id="legend-obs-sybil" title="Curved lines are service-observation local trust links between routing-table/ping peers; Sybil nodes rate observed Sybil peers at max 1.00. Select a node to highlight its outgoing links."><i class="legend-line sybil"></i><span id="legend-sybil-edge">Sybil observation / max</span></span>
+            <span id="legend-seed-edge" hidden title="Seed view shows pre-trust pointers: each node points to the peers in its seed set (global seeds, local friends, and honest→Sybil seeds). Sybil nodes seed no one."><i class="legend-line seed"></i>seed pointer (pre-trust)</span>
+          </div>
+          <div id="edge-view-field" class="edge-view-switch" role="radiogroup" aria-label="Displayed links">
+            <span class="field-title">Links</span>
+            <div class="preset-tabs">
+              <label class="preset-tab" title="Show local-trust observation links from routing-table / ping peers (default).">
+                <input type="radio" name="edge-view" value="observed" checked>
+                <span>Observed trust</span>
+              </label>
+              <label class="preset-tab" title="Show pre-trust seed pointers: each node points to the peers it seeds. Node positions stay fixed.">
+                <input type="radio" name="edge-view" value="seed">
+                <span>Seed pre-trust</span>
+              </label>
+            </div>
           </div>
         </div>
 
@@ -316,8 +470,27 @@
       </section>
 
       <section class="detail-grid">
+        <article class="panel ranking-panel" id="ranking-panel" aria-label="Peer ranking">
+          <div class="panel-head-row">
+            <h2>Ranking</h2>
+            <span id="ranking-stats" class="ranking-stats"></span>
+          </div>
+          <div id="ranking-body" class="ranking-list"></div>
+          <p id="ranking-note" class="panel-note"></p>
+        </article>
+
         <article class="panel quality-panel" aria-label="Solution quality at a glance">
-          <h2>Solution quality at a glance</h2>
+          <div class="panel-head-row">
+            <h2 id="quality-heading">Seed + observation outcome</h2>
+            <div id="dominance-presets" class="dominance-presets" aria-label="Sybil dominance stress presets">
+              <span class="field-title">Stress ratio</span>
+              <button type="button" class="mini-btn dominance-btn" data-mult="1" title="Set Sybil multiplier to ×1">×1</button>
+              <button type="button" class="mini-btn dominance-btn" data-mult="5" title="Set Sybil multiplier to ×5">×5</button>
+              <button type="button" class="mini-btn dominance-btn" data-mult="10" title="Set Sybil multiplier to ×10">×10</button>
+              <button type="button" class="mini-btn dominance-btn" data-mult="25" title="Set Sybil multiplier to ×25">×25</button>
+              <button type="button" class="mini-btn dominance-btn" data-mult="50" title="Set Sybil multiplier to ×50">×50</button>
+            </div>
+          </div>
           <div id="quality-grid" class="summary-grid"></div>
           <p id="quality-note" class="panel-note"></p>
         </article>

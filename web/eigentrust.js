@@ -11,6 +11,12 @@
     40, 50, 60, 75, 100, 125, 150, 200, 250, 300, 400, 500, 600, 750, 1000,
   ];
   const DEFAULT_MULT_INDEX = 2;
+  const SEED_DISADVANTAGE_PRESETS = {
+    baseline: { memory: 1, history: 1, gap: 0, failure: 0, bias: 0 },
+    "late-memory": { memory: 12, history: 1, gap: 0, failure: 0, bias: 0 },
+    "late-inconsistent": { memory: 12, history: 1, gap: 20, failure: 40, bias: 0 },
+    "honest-bias": { memory: 1, history: 1, gap: 0, failure: 0, bias: 80 },
+  };
   const MAX_SYBILS = 10000;
   const ALPHA_DEFAULT = 15;
   const FLOW_TOLERANCE = 1e-9;
@@ -24,6 +30,8 @@
   const HALF_RING = 1n << 255n;
   const TAU = Math.PI * 2;
   const MAX_BG_EDGES = 12000;
+  const SEED_FORCE_MAX_TOTAL = 500;
+  const SEED_BG_EDGE_CAP_PER_SIDE = 2200;
 
   const HONEST_COLOR = "rgba(45, 95, 139, 0.88)";
   const HONEST_FADE = "rgba(45, 95, 139, 0.16)";
@@ -166,6 +174,59 @@
     routingBody: document.getElementById("routing-body"),
     routingContext: document.getElementById("routing-context"),
     routingAttackView: document.getElementById("routing-attack-view"),
+    viewTabs: Array.from(document.querySelectorAll(".view-tab")),
+    explorerForm: document.getElementById("trust-controls"),
+    seedForm: document.getElementById("seed-controls"),
+    seedHonest: document.getElementById("seed-honest-count"),
+    seedHonestOut: document.getElementById("seed-honest-count-out"),
+    seedMult: document.getElementById("seed-sybil-mult"),
+    seedMultOut: document.getElementById("seed-sybil-mult-out"),
+    seedGlobalCount: document.getElementById("seed-global-count"),
+    seedGlobalCountOut: document.getElementById("seed-global-count-out"),
+    seedGlobalDrop: document.getElementById("seed-global-drop"),
+    seedGlobalDropOut: document.getElementById("seed-global-drop-out"),
+    seedFriends: document.getElementById("seed-friends"),
+    seedFriendsOut: document.getElementById("seed-friends-out"),
+    seedReciprocity: document.getElementById("seed-reciprocity"),
+    seedReciprocityOut: document.getElementById("seed-reciprocity-out"),
+    seedSybilSeeds: document.getElementById("seed-sybil-seeds"),
+    seedSybilSeedsOut: document.getElementById("seed-sybil-seeds-out"),
+    seedAlpha: document.getElementById("seed-alpha"),
+    seedAlphaOut: document.getElementById("seed-alpha-out"),
+    seedPings: document.getElementById("seed-pings"),
+    seedPingsOut: document.getElementById("seed-pings-out"),
+    seedMemory: document.getElementById("seed-memory"),
+    seedMemoryOut: document.getElementById("seed-memory-out"),
+    seedHistory: document.getElementById("seed-history"),
+    seedHistoryOut: document.getElementById("seed-history-out"),
+    seedSybilQuality: document.getElementById("seed-sybil-quality"),
+    seedSybilQualityOut: document.getElementById("seed-sybil-quality-out"),
+    seedSybilFailure: document.getElementById("seed-sybil-failure"),
+    seedSybilFailureOut: document.getElementById("seed-sybil-failure-out"),
+    seedHonestBias: document.getElementById("seed-honest-bias"),
+    seedHonestBiasOut: document.getElementById("seed-honest-bias-out"),
+    seedPresetBtns: Array.from(document.querySelectorAll(".seed-preset-btn")),
+    seedGlobalList: document.getElementById("seed-global-list"),
+    seedSummary: document.getElementById("seed-summary"),
+    legendHonestEdge: document.getElementById("legend-honest-edge"),
+    legendSybilEdge: document.getElementById("legend-sybil-edge"),
+    legendObsHonest: document.getElementById("legend-obs-honest"),
+    legendObsSybil: document.getElementById("legend-obs-sybil"),
+    legendSeedEdge: document.getElementById("legend-seed-edge"),
+    legendScoreKey: document.getElementById("legend-score-key"),
+    edgeViewInputs: Array.from(
+      document.querySelectorAll('input[name="edge-view"]'),
+    ),
+    edgeViewField: document.getElementById("edge-view-field"),
+    stagePanel: document.querySelector(".stage-panel"),
+    rankingPanel: document.getElementById("ranking-panel"),
+    rankingBody: document.getElementById("ranking-body"),
+    rankingStats: document.getElementById("ranking-stats"),
+    rankingNote: document.getElementById("ranking-note"),
+    qualityHeading: document.getElementById("quality-heading"),
+    dominancePresets: document.getElementById("dominance-presets"),
+    dominanceBtns: Array.from(document.querySelectorAll(".dominance-btn")),
+    brandSubtitle: document.getElementById("brand-subtitle"),
   };
 
   const ctx = ui.canvas.getContext("2d");
@@ -175,6 +236,7 @@
 
   let idCache = { key: "", ids: [] };
   const state = {
+    view: "seeds",
     settings: null,
     graph: null,
     allIds: [],
@@ -189,8 +251,26 @@
     rawSolveCache: new Map(),
     resultCache: new Map(),
     aggregateCache: { key: "", value: null },
+    seedAggregateCache: { key: "", value: null },
     averageWeightsCache: { key: "", weights: null },
     solveGraph: null,
+    seedSim: {
+      heat: 0,
+      frame: 0,
+      radii: {
+        honest: new Float32Array(0),
+        sybil: new Float32Array(0),
+        maxWeight: 1,
+      },
+      buffer: null,
+      reducedMotion:
+        typeof window !== "undefined" &&
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches,
+    },
+    seedRenderCache: null,
+    seedPreTrustCache: null,
+    seedEdgeView: "observed",
   };
 
   // ---------- deterministic randomness ----------
@@ -384,6 +464,519 @@
       sybilArrivalPct,
       combineMethod,
       trustWeightPct,
+    };
+  }
+
+  function readSeedSettings() {
+    const honest = clampInt(ui.seedHonest.value, HONEST_MIN, HONEST_MAX, 120);
+    const multIndex = clampInt(
+      ui.seedMult.value,
+      0,
+      MULT_STEPS.length - 1,
+      DEFAULT_MULT_INDEX,
+    );
+    const mult = MULT_STEPS[multIndex];
+    const sybilCount = Math.min(MAX_SYBILS, Math.round(honest * mult));
+    const globalSeedCount = clampInt(
+      ui.seedGlobalCount.value,
+      0,
+      Math.min(10, honest),
+      3,
+    );
+    const globalDropPct = clampInt(ui.seedGlobalDrop.value, 0, 100, 50);
+    const friendMean = clampInt(ui.seedFriends.value, 0, 20, 2);
+    const reciprocityPct = clampInt(ui.seedReciprocity.value, 0, 100, 0);
+    const requestedSybilSeedNodes = clampInt(
+      ui.seedSybilSeeds.value,
+      0,
+      100,
+      1,
+    );
+    const sybilSeedNodes =
+      sybilCount > 0 ? Math.min(requestedSybilSeedNodes, honest) : 0;
+    const alphaPct = clampInt(ui.seedAlpha.value, 1, 100, ALPHA_DEFAULT);
+    const pingMean = clampInt(ui.seedPings.value, 1, 64, 8);
+    const memoryRounds = clampInt(ui.seedMemory.value, 1, 24, 1);
+    const sybilHistory = clampInt(ui.seedHistory.value, 1, 24, 1);
+    const sybilQualityGapPct = clampInt(ui.seedSybilQuality.value, 0, 50, 0);
+    const sybilFailurePct = clampInt(ui.seedSybilFailure.value, 0, 100, 0);
+    const honestObsBiasPct = clampInt(ui.seedHonestBias.value, 0, 100, 0);
+    const bucketSize = clampInt(ui.bucketK.value, 1, 64, DEFAULT_BUCKET_SIZE);
+    const minSupportPct = clampInt(ui.minSupport.value, 0, 50, 1);
+    return {
+      view: "seeds",
+      mode: "seeds",
+      honest,
+      mult,
+      sybilCount,
+      globalSeedCount,
+      globalDropPct,
+      friendMean,
+      reciprocityPct,
+      sybilSeedNodes,
+      requestedSybilSeedNodes,
+      alphaPct,
+      pingMean,
+      memoryRounds,
+      sybilHistory,
+      sybilQualityGapPct,
+      sybilFailurePct,
+      honestObsBiasPct,
+      bucketSize,
+      minSupportPct,
+    };
+  }
+
+  // ---------- seed + observation lab generation ----------
+
+  function sampleDistinct(rng, size, exclude, count) {
+    if (size <= 0 || count <= 0) return [];
+    const allowedCount = size - (exclude >= 0 && exclude < size ? 1 : 0);
+    const want = Math.min(count, allowedCount);
+    if (want <= 0) return [];
+    const out = [];
+    if (want * 2 > size) {
+      const pool = [];
+      for (let i = 0; i < size; i++) if (i !== exclude) pool.push(i);
+      for (let t = 0; t < want; t++) {
+        const j = t + Math.floor(rng() * (pool.length - t));
+        const tmp = pool[t];
+        pool[t] = pool[j];
+        pool[j] = tmp;
+        out.push(pool[t]);
+      }
+    } else {
+      const picked = new Set();
+      while (picked.size < want) {
+        const v = Math.floor(rng() * size);
+        if (v === exclude || picked.has(v)) continue;
+        picked.add(v);
+        out.push(v);
+      }
+    }
+    return out;
+  }
+
+  function samplePoisson(rng, mean) {
+    if (!(mean > 0)) return 0;
+    if (mean < 30) {
+      const threshold = Math.exp(-mean);
+      let k = 0;
+      let product = 1;
+      do {
+        k++;
+        product *= rng();
+      } while (product > threshold);
+      return Math.max(0, k - 1);
+    }
+    return Math.max(
+      0,
+      Math.round(normal(rng, mean, Math.sqrt(mean))),
+    );
+  }
+
+  function samplePingDegree(rng, mean, limit) {
+    if (limit <= 0) return 0;
+    const spread = Math.max(1, Math.sqrt(mean));
+    return clamp(Math.round(normal(rng, mean, spread)), 1, limit);
+  }
+
+  function chooseGlobalSeeds(H, count) {
+    if (count <= 0 || H <= 0) return [];
+    const rng = makeRng(["seed-global-ids", SEED, H]);
+    return sampleDistinct(rng, H, -1, Math.min(count, H)).sort(
+      (a, b) => a - b,
+    );
+  }
+
+  function generateSeedGraph(settings) {
+    const H = settings.honest;
+    const S = settings.sybilCount;
+    const N = H + S;
+    const K = settings.bucketSize;
+    const globalSeeds = chooseGlobalSeeds(H, settings.globalSeedCount);
+    const globalSet = new Set(globalSeeds);
+
+    // Local friend seeds: each honest node draws a random count (Poisson
+    // around friendMean) of distinct random honest peers.
+    const friends = Array.from({ length: H }, () => new Set());
+    const friendRng = makeRng([
+      "seed-friends",
+      SEED,
+      H,
+      settings.friendMean,
+    ]);
+    for (let i = 0; i < H; i++) {
+      const count = Math.min(
+        H - 1,
+        samplePoisson(friendRng, settings.friendMean),
+      );
+      if (count <= 0) continue;
+      for (const v of sampleDistinct(friendRng, H, i, count)) {
+        friends[i].add(v);
+      }
+    }
+    if (settings.reciprocityPct > 0 && H > 1) {
+      const recRng = makeRng([
+        "seed-friend-reciprocity",
+        SEED,
+        H,
+        settings.friendMean,
+        settings.reciprocityPct,
+      ]);
+      const existing = [];
+      for (let u = 0; u < H; u++) {
+        for (const v of friends[u]) existing.push([u, v]);
+      }
+      existing.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+      const chance = settings.reciprocityPct / 100;
+      for (const [u, v] of existing) {
+        if (recRng() < chance) friends[v].add(u);
+      }
+    }
+
+    // Sybil infiltration into honest seed sets: X distinct honest nodes each
+    // add one random Sybil identity to their pre-trust seed set.
+    const sybilSeedTargets = new Map();
+    if (settings.sybilSeedNodes > 0 && S > 0) {
+      const chosenRng = makeRng([
+        "seed-sybil-chosen-honest",
+        SEED,
+        H,
+        settings.sybilSeedNodes,
+      ]);
+      const targetRng = makeRng([
+        "seed-sybil-targets",
+        SEED,
+        H,
+        S,
+        settings.sybilSeedNodes,
+      ]);
+      const chosen = sampleDistinct(
+        chosenRng,
+        H,
+        -1,
+        settings.sybilSeedNodes,
+      );
+      for (const u of chosen) {
+        sybilSeedTargets.set(u, H + Math.floor(targetRng() * S));
+      }
+    }
+
+    // Build each honest node's pre-trust seed set: retained global seeds,
+    // local friends, and optional Sybil seed.
+    const nodeSeeds = new Array(N);
+    const retentionRng = makeRng([
+      "seed-global-retention",
+      SEED,
+      H,
+      settings.globalSeedCount,
+      settings.globalDropPct,
+    ]);
+    const dropChance = settings.globalDropPct / 100;
+    let noSeedHonest = 0;
+    let seedSizeSum = 0;
+    let globalRetainedSum = 0;
+    let friendEdgeCount = 0;
+    let sybilSeedNodesUsed = 0;
+    for (let i = 0; i < H; i++) {
+      const set = new Set();
+      for (const g of globalSeeds) {
+        const keep = retentionRng() >= dropChance;
+        if (keep && g !== i) set.add(g);
+      }
+      for (const v of friends[i]) set.add(v);
+      if (sybilSeedTargets.has(i)) set.add(sybilSeedTargets.get(i));
+      const seeds = Array.from(set).sort((a, b) => a - b);
+      nodeSeeds[i] = seeds;
+      seedSizeSum += seeds.length;
+      if (seeds.length === 0) noSeedHonest++;
+      let globals = 0;
+      for (const s of seeds) {
+        if (globalSet.has(s)) globals++;
+        if (s >= H) sybilSeedNodesUsed++;
+      }
+      globalRetainedSum += globals;
+      friendEdgeCount += friends[i].size;
+    }
+    // Sybil nodes seed no one: their own pre-trust is uniform over all
+    // identities (PageRank baseline) if inspected. Their collusion lives only
+    // in observed local trust, not in seed rings.
+    const sybilEmptySeeds = [];
+    for (let j = 0; j < S; j++) nodeSeeds[H + j] = sybilEmptySeeds;
+
+    // Service quality: honest and Sybil identities share the same distribution
+    // unless an explicit Sybil quality gap is set.
+    const qualityGap = settings.sybilQualityGapPct / 100;
+    const failureChance = settings.sybilFailurePct / 100;
+    const serviceRng = makeRng(["seed-service-quality", SEED, H, S]);
+    const obsQuality = new Float64Array(N);
+    for (let i = 0; i < N; i++) {
+      const mean = i < H ? 0.82 : 0.82 - qualityGap;
+      obsQuality[i] = clamp(normal(serviceRng, mean, 0.06), 0.2, 1);
+    }
+
+    const outList = Array.from({ length: N }, () => []);
+    const outSum = new Float64Array(N);
+    const seen = Array.from({ length: N }, () => new Set());
+    let edgeCount = 0;
+    let maxWeight = 0;
+    const addFinal = (u, v, weight) => {
+      if (u === v || seen[u].has(v) || !(weight > 0)) return false;
+      const w = clamp(Math.round(weight * 1000) / 1000, 0.001, 3);
+      seen[u].add(v);
+      outList[u].push({ to: v, weight: w });
+      outSum[u] += w;
+      edgeCount++;
+      if (w > maxWeight) maxWeight = w;
+      return true;
+    };
+
+    const maxPings = Math.max(0, N - 1);
+    let honestObsEdgeCount = 0;
+    let sybilObsEdgeCount = 0;
+    let sybilMaxEdgeCount = 0;
+    const failureRng = makeRng([
+      "seed-sybil-failures",
+      SEED,
+      H,
+      S,
+      settings.pingMean,
+      settings.memoryRounds,
+      settings.sybilHistory,
+    ]);
+    const M = settings.memoryRounds;
+    const A = settings.sybilHistory;
+    const bias = settings.honestObsBiasPct / 100;
+    const memoryModelActive =
+      M > 1 || A < M || settings.honestObsBiasPct > 0;
+    const addObservationWeight = (agg, target, weight) => {
+      agg.set(target, (agg.get(target) || 0) + weight);
+    };
+    const flushObserved = (u, agg, isSybilObserver) => {
+      for (const [v, weight] of agg) {
+        if (!addFinal(u, v, weight)) continue;
+        if (isSybilObserver) {
+          sybilObsEdgeCount++;
+          if (v >= H) sybilMaxEdgeCount++;
+        } else {
+          honestObsEdgeCount++;
+        }
+      }
+    };
+
+    // Routing-table / ping observations drive local trust, independent of
+    // seeds. The neutral path is a one-round snapshot; the memory path samples
+    // remembered observation slots across honest memory and Sybil history.
+    if (!memoryModelActive) {
+      const obsHonestRng = makeRng([
+        "seed-observations-honest",
+        SEED,
+        H,
+        S,
+        settings.pingMean,
+      ]);
+      const obsSybilRng = makeRng([
+        "seed-observations-sybil",
+        SEED,
+        H,
+        S,
+        settings.pingMean,
+      ]);
+      for (let i = 0; i < H; i++) {
+        const degree = samplePingDegree(
+          obsHonestRng,
+          settings.pingMean,
+          maxPings,
+        );
+        if (degree <= 0) continue;
+        const targets = sampleDistinct(obsHonestRng, N, i, degree);
+        for (const v of targets) {
+          let w = clamp(
+            obsQuality[v] + normal(obsHonestRng, 0, 0.04),
+            0.005,
+            1,
+          );
+          if (
+            failureChance > 0 &&
+            v >= H &&
+            failureRng() < failureChance
+          ) {
+            w = 0.005;
+          }
+          if (addFinal(i, v, w)) honestObsEdgeCount++;
+        }
+      }
+      for (let s = 0; s < S; s++) {
+        const i = H + s;
+        const degree = samplePingDegree(
+          obsSybilRng,
+          settings.pingMean,
+          maxPings,
+        );
+        if (degree <= 0) continue;
+        const targets = sampleDistinct(obsSybilRng, N, i, degree);
+        for (const v of targets) {
+          let w;
+          if (v >= H) {
+            // Sybils rate observed Sybil peers at the maximum local trust 1.00.
+            w = 1;
+          } else {
+            w = clamp(
+              obsQuality[v] + normal(obsSybilRng, 0, 0.04),
+              0.005,
+              1,
+            );
+          }
+          if (addFinal(i, v, w)) {
+            sybilObsEdgeCount++;
+            if (v >= H) sybilMaxEdgeCount++;
+          }
+        }
+      }
+    } else {
+      const obsHonestRng = makeRng([
+        "seed-observations-honest-memory",
+        SEED,
+        H,
+        S,
+        settings.pingMean,
+        M,
+        A,
+        settings.honestObsBiasPct,
+      ]);
+      const obsSybilRng = makeRng([
+        "seed-observations-sybil-memory",
+        SEED,
+        H,
+        S,
+        settings.pingMean,
+        M,
+        A,
+      ]);
+      const drawAllPeer = (rng, self) => {
+        let v = Math.floor(rng() * (N - 1));
+        if (v >= self) v++;
+        return v;
+      };
+      const drawHonestPeer = (rng, self) => {
+        let v = Math.floor(rng() * (H - 1));
+        if (v >= self) v++;
+        return v;
+      };
+      for (let i = 0; i < H; i++) {
+        const degree = samplePingDegree(
+          obsHonestRng,
+          settings.pingMean,
+          maxPings,
+        );
+        if (degree <= 0) continue;
+        const agg = new Map();
+        for (let t = 0; t < degree; t++) {
+          // Remembered observation age: uniform across honest memory [0, M].
+          // Sybils are present only in the most recent A rounds.
+          const age = obsHonestRng() * M;
+          const sybilPresent = age <= A;
+          const drawHonest =
+            !sybilPresent || (bias > 0 && obsHonestRng() < bias);
+          const target = drawHonest
+            ? drawHonestPeer(obsHonestRng, i)
+            : drawAllPeer(obsHonestRng, i);
+          let w = clamp(
+            obsQuality[target] + normal(obsHonestRng, 0, 0.04),
+            0.005,
+            1,
+          );
+          if (
+            failureChance > 0 &&
+            target >= H &&
+            failureRng() < failureChance
+          ) {
+            w = 0.005;
+          }
+          addObservationWeight(agg, target, w);
+        }
+        flushObserved(i, agg, false);
+      }
+      for (let s = 0; s < S; s++) {
+        const i = H + s;
+        const degree = samplePingDegree(
+          obsSybilRng,
+          settings.pingMean,
+          maxPings,
+        );
+        if (degree <= 0) continue;
+        const agg = new Map();
+        for (let t = 0; t < degree; t++) {
+          const target = drawAllPeer(obsSybilRng, i);
+          let w;
+          if (target >= H) {
+            // Sybils rate observed Sybil peers at the maximum local trust 1.00.
+            w = 1;
+          } else {
+            w = clamp(
+              obsQuality[target] + normal(obsSybilRng, 0, 0.04),
+              0.005,
+              1,
+            );
+          }
+          addObservationWeight(agg, target, w);
+        }
+        flushObserved(i, agg, true);
+      }
+    }
+
+    for (let i = 0; i < N; i++) {
+      outList[i].sort((a, b) => b.weight - a.weight || a.to - b.to);
+    }
+
+    const seedStats = {
+      globalSeeds,
+      globalSeedCount: globalSeeds.length,
+      globalDropPct: settings.globalDropPct,
+      friendMean: settings.friendMean,
+      reciprocityPct: settings.reciprocityPct,
+      friendEdgeCount,
+      avgFriends: H > 0 ? friendEdgeCount / H : 0,
+      avgGlobalRetained: H > 0 ? globalRetainedSum / H : 0,
+      avgSeedSize: H > 0 ? seedSizeSum / H : 0,
+      noSeedHonest,
+      sybilSeedNodes: sybilSeedNodesUsed,
+      requestedSybilSeedNodes: settings.sybilSeedNodes,
+      pingMean: settings.pingMean,
+      memoryRounds: M,
+      sybilHistory: A,
+      sybilQualityGapPct: settings.sybilQualityGapPct,
+      sybilFailurePct: settings.sybilFailurePct,
+      honestObsBiasPct: settings.honestObsBiasPct,
+      honestMemorySybilExposure: Math.min(1, A / Math.max(1, M)),
+      memoryModelActive,
+      honestObsEdgeCount,
+      sybilObsEdgeCount,
+      sybilMaxEdgeCount,
+      avgHonestObs: H > 0 ? honestObsEdgeCount / H : 0,
+      avgSybilObs: S > 0 ? sybilObsEdgeCount / S : 0,
+    };
+
+    return {
+      H,
+      S,
+      N,
+      K,
+      mode: "seeds",
+      complete: false,
+      meanDegree: seedStats.avgHonestObs,
+      outList,
+      outSum,
+      edgeCount,
+      maxWeight,
+      obsQuality,
+      obsMaturity: null,
+      nodeSeeds,
+      friendSets: friends,
+      sybilSeedTargets,
+      globalSeeds,
+      seedStats,
     };
   }
 
@@ -1541,6 +2134,7 @@
     state.rawSolveCache = new Map();
     state.resultCache = new Map();
     state.aggregateCache = { key: "", value: null };
+    state.seedAggregateCache = { key: "", value: null };
     state.averageWeightsCache = { key: "", weights: null };
   }
 
@@ -1739,6 +2333,155 @@
     return value;
   }
 
+  function getSeedAggregateStats() {
+    const settings = state.settings;
+    const graph = state.graph;
+    const key = `${state.graphVersion}|seeds|${settings.alphaPct}|${settings.minSupportPct}`;
+    if (state.seedAggregateCache.key === key) {
+      return state.seedAggregateCache.value;
+    }
+    const H = graph.H;
+    const S = graph.S;
+    const N = graph.N;
+    let sybilMassSum = 0;
+    let honestMassSum = 0;
+    const topK = Math.min(10, Math.max(0, N - 1));
+    let topHonestSlots = 0;
+    let worstSybilShare = -1;
+    let worstIndex = 0;
+    let reachedHonestSum = 0;
+    let reachedSybilSum = 0;
+    let iterationsSum = 0;
+    let maxIterations = 0;
+    let residualMax = 0;
+    let seedSizeSum = 0;
+    let noSeedCount = 0;
+    const views = [];
+    const uniqueKeys = new Set();
+    for (let observer = 0; observer < H; observer++) {
+      const result = weightsForNode(observer);
+      views.push(result);
+      uniqueKeys.add(result.seedKey || result.key);
+      const raw = result.raw;
+      if (topK > 0) {
+        const topVal = new Float64Array(topK);
+        const topGlobal = new Int32Array(topK);
+        topGlobal.fill(-1);
+        const rawX = raw.x;
+        for (let j = 0; j < N; j++) {
+          if (j === observer) continue;
+          const val = rawX[j];
+          if (!(val > 0)) continue;
+          if (topGlobal[topK - 1] !== -1 && val <= topVal[topK - 1]) continue;
+          let pos = topK - 1;
+          while (pos > 0 && val > topVal[pos - 1]) {
+            topVal[pos] = topVal[pos - 1];
+            topGlobal[pos] = topGlobal[pos - 1];
+            pos--;
+          }
+          topVal[pos] = val;
+          topGlobal[pos] = j;
+        }
+        for (let k = 0; k < topK; k++) {
+          if (topGlobal[k] >= 0 && topGlobal[k] < H) topHonestSlots++;
+        }
+      }
+      const total = raw.rawHonestMass + raw.rawSybilMass;
+      const sybilShare = total > 0 ? raw.rawSybilMass / total : 0;
+      sybilMassSum += sybilShare;
+      honestMassSum += 1 - sybilShare;
+      if (sybilShare > worstSybilShare + 1e-12) {
+        worstSybilShare = sybilShare;
+        worstIndex = observer;
+      }
+      reachedHonestSum += result.honestReached;
+      reachedSybilSum += result.sybilReached;
+      iterationsSum += result.iterations;
+      maxIterations = Math.max(maxIterations, result.iterations);
+      residualMax = Math.max(residualMax, result.residual);
+      const seeds = state.nodeSeeds[observer] || [];
+      seedSizeSum += seeds.length;
+      if (seeds.length === 0) noSeedCount++;
+    }
+    const viewGroups = new Map();
+    for (let i = 0; i < H; i++) {
+      const view = views[i];
+      let group = viewGroups.get(view);
+      if (!group) {
+        let sumSq = 0;
+        const w = view.weights;
+        for (let j = 0; j < N; j++) sumSq += w[j] * w[j];
+        group = {
+          weights: w,
+          count: 0,
+          norm: Math.sqrt(sumSq),
+        };
+        viewGroups.set(view, group);
+      }
+      group.count++;
+    }
+    const groups = Array.from(viewGroups.values());
+    let agreementSum = 0;
+    let agreementPairs = 0;
+    for (let a = 0; a < groups.length; a++) {
+      const ga = groups[a];
+      if (!(ga.norm > 0)) continue;
+      if (ga.count > 1) {
+        const pairs = (ga.count * (ga.count - 1)) / 2;
+        agreementSum += pairs;
+        agreementPairs += pairs;
+      }
+      for (let b = a + 1; b < groups.length; b++) {
+        const gb = groups[b];
+        if (!(gb.norm > 0)) continue;
+        const pairs = ga.count * gb.count;
+        const aWeights = ga.weights;
+        const bWeights = gb.weights;
+        let dot = 0;
+        for (let k = 0; k < N; k++) dot += aWeights[k] * bWeights[k];
+        agreementSum += pairs * (dot / (ga.norm * gb.norm));
+        agreementPairs += pairs;
+      }
+    }
+    const avgSybilShare = H > 0 ? sybilMassSum / H : 0;
+    const avgHonestShare = 1 - avgSybilShare;
+    const populationShare = N > 0 ? S / N : 0;
+    const honestPerNode = H > 0 ? avgHonestShare / H : 0;
+    const sybilPerNode = S > 0 ? avgSybilShare / S : 0;
+    const value = {
+      totalHonest: H,
+      totalSybils: S,
+      avgSybilShare,
+      avgHonestShare,
+      populationShare,
+      sybilOverrep: avgSybilShare - populationShare,
+      sybilOverrepFactor:
+        populationShare > 0 ? avgSybilShare / populationShare : 0,
+      honestPerNode,
+      sybilPerNode,
+      honestPerNodeRatio:
+        sybilPerNode > 0 ? honestPerNode / sybilPerNode : null,
+      topK,
+      avgTop10HonestShare:
+        H > 0 && topK > 0 ? topHonestSlots / (H * topK) : 1,
+      peerHonestBaseline: N > 1 ? (H - 1) / (N - 1) : 1,
+      worstObserver: { index: worstIndex, share: Math.max(0, worstSybilShare) },
+      avgReachedHonest: H > 0 ? reachedHonestSum / H : 0,
+      avgReachedSybils: H > 0 ? reachedSybilSum / H : 0,
+      avgSeedSize: H > 0 ? seedSizeSum / H : 0,
+      noSeedHonest: noSeedCount,
+      uniqueViews: uniqueKeys.size,
+      avgViewAgreement: agreementPairs > 0 ? agreementSum / agreementPairs : 1,
+      convergence: {
+        avgIterations: H > 0 ? iterationsSum / H : 0,
+        maxIterations,
+        residualMax,
+      },
+    };
+    state.seedAggregateCache = { key, value };
+    return value;
+  }
+
   // ---------- controls sync ----------
 
   function applyPolicyOutputs(settings) {
@@ -1759,6 +2502,61 @@
     for (const [el, count, frac] of entries) {
       el.textContent = `${pctText(frac)} · ${formatCount(count)} nodes`;
     }
+  }
+
+  function syncSeedControlOutputs(settings) {
+    ui.seedHonestOut.textContent = `${formatCount(settings.honest)} nodes`;
+    ui.seedMultOut.textContent = `×${formatMultiplier(settings.mult)} · ${formatCount(settings.sybilCount)} Sybils`;
+    const globalCount = Math.min(settings.globalSeedCount, settings.honest);
+    ui.seedGlobalCountOut.textContent = `${globalCount} global ${globalCount === 1 ? "seed" : "seeds"}`;
+    ui.seedGlobalDropOut.textContent = `${settings.globalDropPct}% drop`;
+    ui.seedFriendsOut.textContent =
+      settings.friendMean === 0
+        ? "0 avg friends"
+        : `${settings.friendMean} avg ${settings.friendMean === 1 ? "friend" : "friends"}`;
+    ui.seedReciprocityOut.textContent = `${settings.reciprocityPct}% reciprocal`;
+    ui.seedSybilSeedsOut.textContent =
+      settings.sybilSeedNodes === 0
+        ? "0 honest nodes"
+        : `${formatCount(settings.sybilSeedNodes)} honest ${settings.sybilSeedNodes === 1 ? "node" : "nodes"}`;
+    ui.seedAlphaOut.textContent = `${settings.alphaPct}%`;
+    ui.seedPingsOut.textContent = `${settings.pingMean} ${settings.pingMean === 1 ? "peer" : "peers"}`;
+    ui.seedMemoryOut.textContent = `${settings.memoryRounds} ${settings.memoryRounds === 1 ? "round" : "rounds"}`;
+    if (
+      settings.memoryRounds > 1 ||
+      settings.sybilHistory < settings.memoryRounds
+    ) {
+      const exposure = Math.min(
+        1,
+        settings.sybilHistory / Math.max(1, settings.memoryRounds),
+      );
+      ui.seedHistoryOut.textContent = `${settings.sybilHistory} ${settings.sybilHistory === 1 ? "round" : "rounds"} · ${formatMassPercent(exposure)} of memory`;
+    } else {
+      ui.seedHistoryOut.textContent = `${settings.sybilHistory} ${settings.sybilHistory === 1 ? "round" : "rounds"}`;
+    }
+    ui.seedSybilQualityOut.textContent =
+      settings.sybilQualityGapPct === 0
+        ? "same quality"
+        : `−${settings.sybilQualityGapPct} pts`;
+    ui.seedSybilFailureOut.textContent = `${settings.sybilFailurePct}% fail`;
+    ui.seedHonestBiasOut.textContent = `${settings.honestObsBiasPct}% honest peers`;
+    for (const btn of ui.seedPresetBtns) {
+      const preset = SEED_DISADVANTAGE_PRESETS[btn.dataset.preset];
+      btn.classList.toggle(
+        "is-active",
+        !!preset &&
+          preset.memory === settings.memoryRounds &&
+          preset.history === settings.sybilHistory &&
+          preset.gap === settings.sybilQualityGapPct &&
+          preset.failure === settings.sybilFailurePct &&
+          preset.bias === settings.honestObsBiasPct,
+      );
+    }
+    ui.bucketKOut.textContent = String(settings.bucketSize);
+    ui.minSupportOut.textContent =
+      settings.minSupportPct === 0
+        ? "0% · all positive"
+        : `${settings.minSupportPct}% of max`;
   }
 
   function syncControlOutputs(settings) {
@@ -1980,16 +2778,26 @@
     edgeCtx.clearRect(0, 0, width, height);
     const graph = state.graph;
     const maxW = Math.max(0.001, graph.maxWeight);
-    let edges = [];
+    let honestEdges = [];
+    let sybilEdges = [];
     for (let u = 0; u < graph.N; u++) {
-      for (const e of graph.outList[u]) edges.push({ u, v: e.to, w: e.weight });
+      const target = u < graph.H ? honestEdges : sybilEdges;
+      for (const e of graph.outList[u]) {
+        target.push({ u, v: e.to, w: e.weight });
+      }
     }
-    if (edges.length > MAX_BG_EDGES) {
-      const step = edges.length / MAX_BG_EDGES;
+    const sampleEdges = (list, cap) => {
+      if (list.length <= cap) return list;
+      const step = list.length / cap;
       const sampled = [];
-      for (let i = 0; i < MAX_BG_EDGES; i++) sampled.push(edges[Math.floor(i * step)]);
-      edges = sampled;
-    }
+      for (let i = 0; i < cap; i++) sampled.push(list[Math.floor(i * step)]);
+      return sampled;
+    };
+    const halfCap = Math.floor(MAX_BG_EDGES / 2);
+    const edges = [
+      ...sampleEdges(honestEdges, halfCap),
+      ...sampleEdges(sybilEdges, MAX_BG_EDGES - halfCap),
+    ];
     const honestPaths = [];
     const sybilPaths = [];
     for (const e of edges) {
@@ -2162,8 +2970,657 @@
     ctx.stroke();
   }
 
+  // ---------- seed + observation lab canvas (force layout, curved links) ----------
+
+  function seedScoreWeights() {
+    const selected = state.selected;
+    if (selected) {
+      const global = globalIndex(selected.side, selected.index);
+      return weightsForNode(global).weights;
+    }
+    return averageHonestWeights();
+  }
+
+  function seedGeometryFor(width, height) {
+    const w = Math.max(1, width);
+    const h = Math.max(1, height);
+    const pad = Math.max(12, Math.min(34, Math.min(w, h) * 0.045));
+    return {
+      w,
+      h,
+      pad,
+      plotRect: {
+        x: pad,
+        y: pad,
+        w: Math.max(1, w - pad * 2),
+        h: Math.max(1, h - pad * 2),
+      },
+    };
+  }
+
+  function seedPointForGlobal(global, geo) {
+    const H = state.settings.honest;
+    const pos =
+      global < H
+        ? state.honestPositions[global]
+        : state.sybilPositions[global - H];
+    return {
+      x: geo.plotRect.x + pos.x * geo.plotRect.w,
+      y: geo.plotRect.y + pos.y * geo.plotRect.h,
+    };
+  }
+
+  function seedNodeBaseRadius(geo) {
+    const count = Math.max(1, state.graph.N);
+    const area = Math.max(1, geo.plotRect.w * geo.plotRect.h);
+    return clamp(0.155 * Math.sqrt(area / count), 1.1, 18);
+  }
+
+  function computeSeedRadii(geo, weights) {
+    const graph = state.graph;
+    const H = graph.H;
+    const S = graph.S;
+    const N = graph.N;
+    let maxWeight = 0;
+    for (let j = 0; j < N; j++) {
+      if (weights[j] > maxWeight) maxWeight = weights[j];
+    }
+    if (!(maxWeight > 0)) maxWeight = 1;
+    const base = seedNodeBaseRadius(geo);
+    const honest = new Float32Array(H);
+    const sybil = new Float32Array(S);
+    for (let i = 0; i < H; i++) {
+      const share = clamp(weights[i] / maxWeight, 0, 1);
+      honest[i] = base * (0.45 + 1.25 * Math.sqrt(share));
+    }
+    for (let i = 0; i < S; i++) {
+      const share = clamp(weights[H + i] / maxWeight, 0, 1);
+      sybil[i] = base * (0.45 + 1.25 * Math.sqrt(share));
+    }
+    return { honest, sybil, maxWeight, base };
+  }
+
+  function seedRadiusForGlobal(global, radii) {
+    const H = state.settings.honest;
+    return global < H ? radii.honest[global] : radii.sybil[global - H];
+  }
+
+  function seedRenderInfo() {
+    if (
+      state.seedRenderCache &&
+      state.seedRenderCache.graphVersion === state.graphVersion
+    ) {
+      return state.seedRenderCache;
+    }
+    const graph = state.graph;
+    const H = graph.H;
+    const N = graph.N;
+    let maxShare = 0;
+    const raw = { honest: [], sybil: [] };
+    const forceLinks = [];
+    const pairSeen = new Set();
+    const buildLinks = N <= SEED_FORCE_MAX_TOTAL;
+    for (let u = 0; u < N; u++) {
+      const sum = graph.outSum[u];
+      if (!(sum > 0)) continue;
+      const sourceSide = u < H ? "honest" : "sybil";
+      const list = raw[sourceSide];
+      for (const e of graph.outList[u]) {
+        const share = e.weight / sum;
+        if (share > maxShare) maxShare = share;
+        list.push({ u, v: e.to, share });
+        if (buildLinks) {
+          const a = Math.min(u, e.to);
+          const b = Math.max(u, e.to);
+          const keyPair = a * 100000 + b;
+          if (!pairSeen.has(keyPair)) {
+            pairSeen.add(keyPair);
+            forceLinks.push([a, b]);
+          }
+        }
+      }
+    }
+    if (!(maxShare > 0)) maxShare = 1;
+    const prepare = (items) => {
+      let chosen = items;
+      if (items.length > SEED_BG_EDGE_CAP_PER_SIDE) {
+        const step = items.length / SEED_BG_EDGE_CAP_PER_SIDE;
+        chosen = [];
+        for (let i = 0; i < SEED_BG_EDGE_CAP_PER_SIDE; i++) {
+          chosen.push(items[Math.floor(i * step)]);
+        }
+      }
+      return chosen.map((item) => ({
+        u: item.u,
+        v: item.v,
+        strength: clamp(item.share / maxShare, 0, 1),
+      }));
+    };
+    const info = {
+      graphVersion: state.graphVersion,
+      maxShare,
+      honest: prepare(raw.honest),
+      sybil: prepare(raw.sybil),
+      forceLinks,
+    };
+    state.seedRenderCache = info;
+    return info;
+  }
+
+  function seedPreTrustInfo() {
+    if (
+      state.seedPreTrustCache &&
+      state.seedPreTrustCache.graphVersion === state.graphVersion
+    ) {
+      return state.seedPreTrustCache;
+    }
+    const graph = state.graph;
+    const N = graph.N;
+    let maxShare = 0;
+    const raw = [];
+    for (let u = 0; u < N; u++) {
+      const seeds = state.nodeSeeds[u] || [];
+      if (seeds.length === 0) continue;
+      const share = 1 / seeds.length;
+      if (share > maxShare) maxShare = share;
+      for (const v of seeds) raw.push({ u, v, share });
+    }
+    if (!(maxShare > 0)) maxShare = 1;
+    const info = {
+      graphVersion: state.graphVersion,
+      maxShare,
+      edges: raw.map((item) => ({
+        u: item.u,
+        v: item.v,
+        strength: clamp(item.share / maxShare, 0, 1),
+      })),
+    };
+    state.seedPreTrustCache = info;
+    return info;
+  }
+
+  function curveGeometry(from, to, rFrom, rTo) {
+    const dx = to.x - from.x;
+    const dy = to.y - from.y;
+    const dist = Math.hypot(dx, dy);
+    if (dist < 0.01) return null;
+    const bend = Math.min(34, dist * 0.16);
+    const mx = (from.x + to.x) / 2 - (dy / dist) * bend;
+    const my = (from.y + to.y) / 2 + (dx / dist) * bend;
+    let sx = mx - from.x;
+    let sy = my - from.y;
+    let sl = Math.hypot(sx, sy);
+    if (sl < 0.001) {
+      sx = dx;
+      sy = dy;
+      sl = dist;
+    }
+    let ex = to.x - mx;
+    let ey = to.y - my;
+    let el = Math.hypot(ex, ey);
+    if (el < 0.001) {
+      ex = dx;
+      ey = dy;
+      el = dist;
+    }
+    return {
+      x1: from.x + (sx / sl) * (rFrom + 2),
+      y1: from.y + (sy / sl) * (rFrom + 2),
+      cx: mx,
+      cy: my,
+      x2: to.x - (ex / el) * (rTo + 4),
+      y2: to.y - (ey / el) * (rTo + 4),
+      ux: ex / el,
+      uy: ey / el,
+      dist,
+    };
+  }
+
+  function strokeCurve(g) {
+    ctx.beginPath();
+    ctx.moveTo(g.x1, g.y1);
+    ctx.quadraticCurveTo(g.cx, g.cy, g.x2, g.y2);
+    ctx.stroke();
+  }
+
+  function fillCurvedArrow(g, size) {
+    const tipX = g.x2 + g.ux * 1.4;
+    const tipY = g.y2 + g.uy * 1.4;
+    const baseX = tipX - g.ux * size;
+    const baseY = tipY - g.uy * size;
+    const half = size * 0.52;
+    const px = -g.uy * half;
+    const py = g.ux * half;
+    ctx.beginPath();
+    ctx.moveTo(tipX, tipY);
+    ctx.lineTo(baseX + px, baseY + py);
+    ctx.lineTo(baseX - px, baseY - py);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  function ensureSeedBuffer(count) {
+    const sim = state.seedSim;
+    const buf = sim.buffer;
+    if (!buf || buf.cap < count) {
+      const cap = Math.max(count, 64);
+      sim.buffer = {
+        cap,
+        x: new Float64Array(cap),
+        y: new Float64Array(cap),
+        vx: new Float64Array(cap),
+        vy: new Float64Array(cap),
+      };
+    }
+    return sim.buffer;
+  }
+
+  function stepSeedForce(geo, radii) {
+    const graph = state.graph;
+    const sim = state.seedSim;
+    const heat = clamp(sim.heat, 0, 1);
+    if (!(heat > 0)) return;
+    const N = graph.N;
+    if (N <= 1 || N > SEED_FORCE_MAX_TOTAL) return;
+    const H = graph.H;
+    const plot = geo.plotRect;
+    const w = plot.w;
+    const h = plot.h;
+    const buf = ensureSeedBuffer(N);
+    const x = buf.x;
+    const y = buf.y;
+    const vx = buf.vx;
+    const vy = buf.vy;
+    for (let i = 0; i < N; i++) {
+      const pos =
+        i < H ? state.honestPositions[i] : state.sybilPositions[i - H];
+      x[i] = plot.x + pos.x * w;
+      y[i] = plot.y + pos.y * h;
+    }
+    const radiusOf = (i) =>
+      i < H ? radii.honest[i] : radii.sybil[i - H];
+    const springLength = clamp(
+      Math.sqrt((w * h) / Math.max(1, N)) * 1.18,
+      22,
+      140,
+    );
+    for (let i = 0; i < N; i++) {
+      const ra = radiusOf(i);
+      for (let j = i + 1; j < N; j++) {
+        let dx = x[i] - x[j];
+        let dy = y[i] - y[j];
+        let d2 = dx * dx + dy * dy;
+        if (d2 < 0.01) {
+          const angle = (i * 12.9898 + j * 78.233) * 0.017;
+          dx = Math.cos(angle) * 0.5;
+          dy = Math.sin(angle) * 0.5;
+          d2 = 0.25;
+        }
+        const minD = ra + radiusOf(j) + 5;
+        const d = Math.sqrt(d2);
+        const f =
+          ((springLength * springLength * 0.22 + minD * minD * 1.5) / d2) *
+          0.55;
+        const fx = (dx / d) * f;
+        const fy = (dy / d) * f;
+        vx[i] += fx;
+        vy[i] += fy;
+        vx[j] -= fx;
+        vy[j] -= fy;
+      }
+    }
+    const info = seedRenderInfo();
+    for (const [a, b] of info.forceLinks) {
+      const dx = x[b] - x[a];
+      const dy = y[b] - y[a];
+      const d = Math.hypot(dx, dy) || 1;
+      const f = (d - springLength) * 0.022;
+      const fx = (dx / d) * f;
+      const fy = (dy / d) * f;
+      vx[a] += fx;
+      vy[a] += fy;
+      vx[b] -= fx;
+      vy[b] -= fy;
+    }
+    const cx = plot.x + w * 0.5;
+    const cy = plot.y + h * 0.5;
+    for (let i = 0; i < N; i++) {
+      vx[i] += (cx - x[i]) * 0.0009;
+      vy[i] += (cy - y[i]) * 0.0012;
+      x[i] += clamp(vx[i] * heat, -24, 24);
+      y[i] += clamp(vy[i] * heat, -24, 24);
+      vx[i] *= 0.55;
+      vy[i] *= 0.55;
+    }
+    // Hard collision relaxation so nodes do not pile on top of each other.
+    for (let i = 0; i < N; i++) {
+      const ri = radiusOf(i);
+      for (let j = i + 1; j < N; j++) {
+        const minD = ri + radiusOf(j) + 3;
+        let dx = x[i] - x[j];
+        let dy = y[i] - y[j];
+        let d2 = dx * dx + dy * dy;
+        if (d2 >= minD * minD) continue;
+        let d = Math.sqrt(d2);
+        if (d < 0.001) {
+          const angle = (i * 12.9898 + j * 78.233) * 0.017;
+          dx = Math.cos(angle);
+          dy = Math.sin(angle);
+          d = 1;
+        }
+        const push = (minD - d) * 0.5;
+        const ux = dx / d;
+        const uy = dy / d;
+        x[i] += ux * push;
+        y[i] += uy * push;
+        x[j] -= ux * push;
+        y[j] -= uy * push;
+      }
+    }
+    for (let i = 0; i < N; i++) {
+      const margin = radiusOf(i) + 3;
+      const minX = plot.x + margin;
+      const maxX = Math.max(minX, plot.x + w - margin);
+      const minY = plot.y + margin;
+      const maxY = Math.max(minY, plot.y + h - margin);
+      x[i] = clamp(x[i], minX, maxX);
+      y[i] = clamp(y[i], minY, maxY);
+      const pos =
+        i < H ? state.honestPositions[i] : state.sybilPositions[i - H];
+      pos.x = clamp((x[i] - plot.x) / w, 0, 1);
+      pos.y = clamp((y[i] - plot.y) / h, 0, 1);
+    }
+    sim.heat *= 0.985;
+  }
+
+  function seedForceAnyEligible() {
+    const settings = state.settings;
+    if (!settings || !state.graph || state.graph.N > SEED_FORCE_MAX_TOTAL) {
+      return false;
+    }
+    return state.graph.N > 1;
+  }
+
+  function wakeSeedAnimation() {
+    const sim = state.seedSim;
+    if (state.view !== "seeds" || !state.settings) return;
+    if (sim.reducedMotion || !seedForceAnyEligible()) return;
+    if (sim.frame) return;
+    sim.frame = requestAnimationFrame(tickSeeds);
+  }
+
+  function stopSeedAnimation() {
+    const sim = state.seedSim;
+    if (sim.frame) {
+      cancelAnimationFrame(sim.frame);
+      sim.frame = 0;
+    }
+  }
+
+  function prepareSeedsCanvas() {
+    if (!state.settings) return null;
+    const rect = ui.canvas.getBoundingClientRect();
+    const width = Math.max(1, rect.width);
+    const height = Math.max(1, rect.height);
+    const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+    const pixelWidth = Math.max(1, Math.round(width * dpr));
+    const pixelHeight = Math.max(1, Math.round(height * dpr));
+    if (ui.canvas.width !== pixelWidth || ui.canvas.height !== pixelHeight) {
+      ui.canvas.width = pixelWidth;
+      ui.canvas.height = pixelHeight;
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, width, height);
+    const geo = seedGeometryFor(width, height);
+    return { width, height, dpr, pixelWidth, pixelHeight, geo };
+  }
+
+  function drawSeedNodes(geo, weights, radii) {
+    const settings = state.settings;
+    for (const side of ["honest", "sybil"]) {
+      const count = side === "honest" ? settings.honest : settings.sybilCount;
+      if (count <= 0) continue;
+      const positions =
+        side === "honest" ? state.honestPositions : state.sybilPositions;
+      const sideRadii = side === "honest" ? radii.honest : radii.sybil;
+      const offset = side === "honest" ? 0 : settings.honest;
+      ctx.fillStyle = side === "honest" ? HONEST_COLOR : SYBIL_COLOR;
+      for (let i = 0; i < count; i++) {
+        const p = seedPointForGlobal(offset + i, geo);
+        ctx.globalAlpha = eigenTrustNodeAlpha(weights[offset + i]);
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, sideRadii[i], 0, TAU);
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  function drawSeedRingsVariable(seeds, geo, radii) {
+    if (!seeds.length) return;
+    const seen = new Set();
+    const list = seeds.length > 200 ? seeds.slice(0, 200) : seeds;
+    ctx.save();
+    ctx.setLineDash([3, 2]);
+    ctx.strokeStyle = SEED_COLOR;
+    ctx.lineWidth = 1.6;
+    for (const seed of list) {
+      if (seen.has(seed)) continue;
+      seen.add(seed);
+      const p = seedPointForGlobal(seed, geo);
+      const r = seedRadiusForGlobal(seed, radii) + 3.4;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, r, 0, TAU);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  function drawSeedLabels(globals, geo, radii) {
+    ctx.save();
+    ctx.font = '600 10px ui-monospace, "SFMono-Regular", Menlo, monospace';
+    ctx.textAlign = "center";
+    ctx.textBaseline = "bottom";
+    const H = state.settings.honest;
+    const seen = new Set();
+    for (const g of globals) {
+      if (seen.has(g)) continue;
+      seen.add(g);
+      const p = seedPointForGlobal(g, geo);
+      const r = seedRadiusForGlobal(g, radii) + 4;
+      const label = nodeLabel(g);
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = "rgba(251, 250, 247, 0.92)";
+      ctx.strokeText(label, p.x, p.y - r);
+      ctx.fillStyle = g < H ? "#2d5f8b" : "#b42323";
+      ctx.fillText(label, p.x, p.y - r);
+    }
+    ctx.restore();
+  }
+
+  function drawSeedSelectionOverlay(selected, geo, radii) {
+    const global = globalIndex(selected.side, selected.index);
+    const pos = seedPointForGlobal(global, geo);
+    const radius = seedRadiusForGlobal(global, radii);
+    const halo = Math.max(radius + 4.5, 6);
+    ctx.beginPath();
+    ctx.arc(pos.x, pos.y, halo, 0, TAU);
+    ctx.strokeStyle = "rgba(251, 250, 247, 0.92)";
+    ctx.lineWidth = 5;
+    ctx.stroke();
+    ctx.strokeStyle = INK;
+    ctx.lineWidth = 1.8;
+    ctx.stroke();
+  }
+
+  function drawSeedSelectedEdges(global, geo, radii, edgeInfo, view) {
+    let edges;
+    let color;
+    if (view === "seed") {
+      const seeds = state.nodeSeeds[global] || [];
+      if (seeds.length === 0) return;
+      const share = 1 / seeds.length;
+      edges = seeds.map((to) => ({ to, share }));
+      color = SEED_COLOR;
+    } else {
+      const graph = state.graph;
+      const sum = graph.outSum[global] || 1;
+      edges = (graph.outList[global] || []).map((e) => ({
+        to: e.to,
+        share: e.weight / sum,
+      }));
+      color = global < graph.H ? HONEST_TRUST_COLOR : SYBIL_TRUST_COLOR;
+    }
+    if (edges.length === 0) return;
+    const from = seedPointForGlobal(global, geo);
+    const rFrom = seedRadiusForGlobal(global, radii);
+    ctx.save();
+    ctx.lineCap = "round";
+    ctx.strokeStyle = color;
+    ctx.fillStyle = color;
+    for (const e of edges) {
+      const strength = clamp(e.share / edgeInfo.maxShare, 0, 1);
+      const to = seedPointForGlobal(e.to, geo);
+      const rTo = seedRadiusForGlobal(e.to, radii);
+      const g = curveGeometry(from, to, rFrom, rTo);
+      if (!g) continue;
+      ctx.globalAlpha = 0.55 + 0.35 * strength;
+      ctx.lineWidth = 1.05 + 2.0 * strength;
+      strokeCurve(g);
+      ctx.globalAlpha = 0.68 + 0.25 * strength;
+      fillCurvedArrow(g, 4.2 + 2.0 * strength);
+    }
+    ctx.restore();
+  }
+
+  function renderSeedsCanvas(info, weights, radii) {
+    const settings = state.settings;
+    const geo = info.geo;
+    const width = info.width;
+    const height = info.height;
+    const selected = state.selected;
+    const selectedGlobal = selected
+      ? globalIndex(selected.side, selected.index)
+      : null;
+
+    if (settings.sybilCount === 0) {
+      const centerX = width / 2;
+      const centerY = height - 34;
+      ctx.save();
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillStyle = "rgba(95, 93, 85, 0.72)";
+      ctx.font = '600 12px ui-monospace, "SFMono-Regular", Menlo, monospace';
+      ctx.fillText("No Sybil identities in this run", centerX, centerY);
+      ctx.restore();
+    }
+
+    if (state.seedEdgeView === "seed") {
+      const seedInfo = seedPreTrustInfo();
+      const fade = selected ? 0.34 : 1;
+      ctx.save();
+      ctx.lineCap = "round";
+      ctx.strokeStyle = SEED_COLOR;
+      ctx.fillStyle = SEED_COLOR;
+      for (const edge of seedInfo.edges) {
+        const from = seedPointForGlobal(edge.u, geo);
+        const to = seedPointForGlobal(edge.v, geo);
+        const rFrom = seedRadiusForGlobal(edge.u, radii);
+        const rTo = seedRadiusForGlobal(edge.v, radii);
+        const g = curveGeometry(from, to, rFrom, rTo);
+        if (!g) continue;
+        const strength = edge.strength;
+        const alpha = fade * 0.62 * (0.32 + 0.68 * strength);
+        ctx.globalAlpha = alpha;
+        ctx.lineWidth = 0.65 + 0.95 * strength;
+        strokeCurve(g);
+        ctx.globalAlpha = alpha * 1.08;
+        fillCurvedArrow(g, 3.4 + 1.6 * strength);
+      }
+      ctx.restore();
+      if (selected) {
+        drawSeedSelectedEdges(selectedGlobal, geo, radii, seedInfo, "seed");
+      }
+    } else {
+      const edgeInfo = seedRenderInfo();
+      const fade = selected ? 0.2 : 1;
+      const groups = [
+        { items: edgeInfo.honest, color: HONEST_TRUST_COLOR, base: 0.42 },
+        { items: edgeInfo.sybil, color: SYBIL_TRUST_COLOR, base: 0.36 },
+      ];
+      ctx.save();
+      ctx.lineCap = "round";
+      for (const group of groups) {
+        ctx.strokeStyle = group.color;
+        for (const edge of group.items) {
+          const from = seedPointForGlobal(edge.u, geo);
+          const to = seedPointForGlobal(edge.v, geo);
+          const rFrom = seedRadiusForGlobal(edge.u, radii);
+          const rTo = seedRadiusForGlobal(edge.v, radii);
+          const g = curveGeometry(from, to, rFrom, rTo);
+          if (!g) continue;
+          const strength = edge.strength;
+          ctx.globalAlpha = fade * group.base * (0.25 + 0.75 * strength);
+          ctx.lineWidth = 0.5 + 0.8 * strength;
+          strokeCurve(g);
+        }
+      }
+      ctx.restore();
+      if (selected) {
+        drawSeedSelectedEdges(
+          selectedGlobal,
+          geo,
+          radii,
+          edgeInfo,
+          "observed",
+        );
+      }
+    }
+
+    drawSeedNodes(geo, weights, radii);
+
+    if (selected) {
+      const seeds = state.nodeSeeds[selectedGlobal] || [];
+      drawSeedRingsVariable(seeds, geo, radii);
+      drawSeedLabels([selectedGlobal, ...seeds.slice(0, 40)], geo, radii);
+      drawSeedSelectionOverlay(selected, geo, radii);
+    }
+  }
+
+  function drawSeeds() {
+    if (!state.settings) return;
+    const info = prepareSeedsCanvas();
+    if (!info) return;
+    const weights = seedScoreWeights();
+    const radii = computeSeedRadii(info.geo, weights);
+    state.seedSim.radii = radii;
+    renderSeedsCanvas(info, weights, radii);
+  }
+
+  function tickSeeds() {
+    const sim = state.seedSim;
+    sim.frame = 0;
+    if (state.view !== "seeds" || !state.settings) return;
+    const info = prepareSeedsCanvas();
+    if (!info) return;
+    const weights = seedScoreWeights();
+    const radii = computeSeedRadii(info.geo, weights);
+    sim.radii = radii;
+    if (sim.heat > 0.02) {
+      stepSeedForce(info.geo, radii);
+    }
+    renderSeedsCanvas(info, weights, radii);
+    if (sim.heat > 0.02) {
+      sim.frame = requestAnimationFrame(tickSeeds);
+    }
+  }
+
   function draw() {
     if (!state.settings) return;
+    if (state.view === "seeds") {
+      drawSeeds();
+      return;
+    }
     const rect = ui.canvas.getBoundingClientRect();
     const width = Math.max(1, rect.width);
     const height = Math.max(1, rect.height);
@@ -2230,8 +3687,13 @@
     drawSelectedNodeEdges(global, geo);
     drawSideNodes("honest", geo, scoreWeights);
     drawSideNodes("sybil", geo, scoreWeights);
-    drawSeedRings(seeds, geo);
-    drawLabelsFor([global, ...seeds], geo);
+    if (seeds.length > 256) {
+      drawSeedRings(seeds.slice(0, 256), geo);
+      drawLabelsFor([global, ...seeds.slice(0, 12)], geo);
+    } else {
+      drawSeedRings(seeds, geo);
+      drawLabelsFor([global, ...seeds], geo);
+    }
     drawSelectionOverlay(selected, geo);
   }
 
@@ -2298,8 +3760,201 @@
     return `<button type="button" class="target-chip attack-chip" data-side="honest" data-index="${index}"${attackAttr} title="${title}">${label}</button>`;
   }
 
+  function observerChipHtml(index, title, className = "weighted") {
+    const label = nodeLabel(index);
+    return `<button type="button" class="target-chip ${className}" data-side="honest" data-index="${index}" title="${title}">${label}</button>`;
+  }
+
+  function renderSeedsQualityPanel() {
+    const settings = state.settings;
+    const graph = state.graph;
+    const agg = getSeedAggregateStats();
+    const H = settings.honest;
+    const S = graph.S;
+    const avgFormat = (v) =>
+      v === 0 ? "0" : v < 1 ? v.toFixed(2) : v.toFixed(1);
+    const reachTone = (ratio) =>
+      ratio >= 0.66 ? "good" : ratio >= 0.33 ? "warn" : "bad";
+    const sybilReachTone = (ratio) =>
+      S === 0 || ratio <= 0.05 ? "good" : ratio <= 0.25 ? "warn" : "bad";
+    const shareTone = (share) => {
+      if (S === 0) return "good";
+      const pop = H + S > 0 ? S / (H + S) : 0;
+      if (!(pop > 0)) return share > 0.01 ? "bad" : "good";
+      const ratio = share / pop;
+      return ratio <= 1.25 ? "good" : ratio <= 2.5 ? "warn" : "bad";
+    };
+    const worstTone = (share) => {
+      if (S === 0) return "good";
+      return share <= 0.35 ? "good" : share <= 0.6 ? "warn" : "bad";
+    };
+    const topTone =
+      S === 0
+        ? "good"
+        : agg.avgTop10HonestShare >= 0.6
+          ? "good"
+          : agg.avgTop10HonestShare >= 0.33
+            ? "warn"
+            : "bad";
+    const perNodeTone =
+      S === 0
+        ? "good"
+        : agg.honestPerNodeRatio == null
+          ? null
+          : agg.honestPerNodeRatio >= 1
+            ? "good"
+            : agg.honestPerNodeRatio >= 0.7
+              ? "warn"
+              : "bad";
+    const reachPct = H > 0 ? agg.avgReachedHonest / H : 0;
+    const popPct = formatMassPercent(agg.populationShare);
+    const sharePct = formatMassPercent(agg.avgSybilShare);
+    const overFactor =
+      agg.populationShare > 0
+        ? `${agg.sybilOverrepFactor.toFixed(2)}×`
+        : "—";
+    const worst = agg.worstObserver;
+    const worstLabel = nodeLabel(worst.index);
+    const worstPct = formatMassPercent(worst.share);
+    const worstSeeds = (state.nodeSeeds[worst.index] || []).length;
+    const conv = agg.convergence;
+    let convergenceTone = "good";
+    if (
+      conv.maxIterations >= FLOW_MAX_ITERATIONS ||
+      conv.residualMax > 1e-6
+    ) {
+      convergenceTone = "bad";
+    } else if (conv.avgIterations > 200 || conv.residualMax > 1e-8) {
+      convergenceTone = "warn";
+    }
+    const noSeedPct = H > 0 ? agg.noSeedHonest / H : 0;
+    const cutoffNote =
+      settings.minSupportPct > 0
+        ? `above ${settings.minSupportPct}% support cutoff`
+        : "positive-weight nodes";
+    const cards = [
+      {
+        label: "Sybil trust share",
+        value: sharePct,
+        note:
+          S === 0
+            ? "no Sybils in this run"
+            : `avg across ${formatCount(H)} honest observers · fair share ${popPct} · ${overFactor} fair share`,
+        tone: shareTone(agg.avgSybilShare),
+      },
+      {
+        label: "Worst observer Sybil share",
+        value: worstPct,
+        note: `${worstLabel} · ${formatCount(worstSeeds)} seeds · click chip to inspect`,
+        tone: worstTone(worst.share),
+        extra: `<div class="metric-chips">${observerChipHtml(worst.index, `${worstLabel} has the highest Sybil trust share (${worstPct}) among honest observers`, "weighted sybil")}</div>`,
+      },
+      {
+        label: "Avg reached honest",
+        value: `${avgFormat(agg.avgReachedHonest)} / ${formatCount(H)}`,
+        note: `${formatMassPercent(reachPct)} visible · ${cutoffNote} · mean across honest observers · includes self`,
+        tone: reachTone(reachPct),
+      },
+      {
+        label: "Avg reached Sybils",
+        value:
+          S === 0
+            ? "—"
+            : `${avgFormat(agg.avgReachedSybils)} / ${formatCount(S)}`,
+        note: S === 0 ? "no Sybils in this run" : cutoffNote,
+        tone: sybilReachTone(S > 0 ? agg.avgReachedSybils / S : 0),
+      },
+      {
+        label: `Top-${agg.topK || 10} peer honesty`,
+        value: S === 0 ? "100%" : formatMassPercent(agg.avgTop10HonestShare),
+        note: `mean across ${formatCount(H)} observers · random-mix baseline ${formatMassPercent(agg.peerHonestBaseline)} · excludes self`,
+        tone: topTone,
+      },
+      {
+        label: "Honest trust per node",
+        value:
+          agg.honestPerNodeRatio == null
+            ? "—"
+            : `${agg.honestPerNodeRatio.toFixed(2)}× Sybil`,
+        note:
+          agg.honestPerNodeRatio == null
+            ? "no Sybils in this run"
+            : "avg raw trust per honest identity vs per Sybil identity · 1× = equal per-node score",
+        tone: perNodeTone,
+      },
+      {
+        label: "View agreement",
+        value: agg.avgViewAgreement.toFixed(2),
+        note: `pairwise cosine across honest observers · ${formatCount(agg.uniqueViews)} unique seed sets`,
+        tone: reachTone(agg.avgViewAgreement),
+      },
+      {
+        label: "Seed sets / node",
+        value: agg.avgSeedSize.toFixed(1),
+        note: `avg ${graph.seedStats.avgGlobalRetained.toFixed(1)} global · ${graph.seedStats.avgFriends.toFixed(1)} friends · ${formatMassPercent(noSeedPct)} no seeds → uniform over all ${formatCount(graph.N)}`,
+        tone: null,
+      },
+      {
+        label: "Honest→Sybil seeds",
+        value: `${formatCount(graph.seedStats.sybilSeedNodes)} / ${formatCount(H)}`,
+        note: `honest nodes each adding 1 random Sybil to pre-trust · ${formatCount(graph.seedStats.requestedSybilSeedNodes)} requested · ${formatCount(S)} Sybils`,
+        tone:
+          graph.seedStats.sybilSeedNodes === 0
+            ? "good"
+            : graph.seedStats.sybilSeedNodes / H > 0.1
+              ? "warn"
+              : null,
+      },
+      {
+        label: "Convergence",
+        value: `${conv.avgIterations.toFixed(0)} iters avg`,
+        note: `${formatCount(conv.maxIterations)} max · residual ≤${conv.residualMax.toExponential(1)}`,
+        tone: convergenceTone,
+      },
+    ];
+    ui.qualityGrid.innerHTML = cards
+      .map(
+        (card) => `
+          <div class="metric${card.tone ? ` metric-${card.tone}` : ""}">
+            <span>${card.label}</span>
+            <strong>${card.value}</strong>
+            <small>${card.note}</small>
+            ${card.extra || ""}
+          </div>`,
+      )
+      .join("");
+    for (const btn of ui.dominanceBtns) {
+      const value = Number(btn.dataset.mult);
+      btn.classList.toggle(
+        "is-active",
+        Number.isFinite(value) && Math.abs(settings.mult - value) < 1e-9,
+      );
+    }
+    const stats = graph.seedStats;
+    const qualityModelText =
+      stats.sybilQualityGapPct === 0 && stats.sybilFailurePct === 0
+        ? "target service quality is identical for honest and Sybil identities"
+        : `target service quality is normal for honest identities${
+            stats.sybilQualityGapPct > 0
+              ? `, Sybil mean quality is ${stats.sybilQualityGapPct} points lower`
+              : ", Sybil mean quality is equal"
+          }${
+            stats.sybilFailurePct > 0
+              ? `, and ${stats.sybilFailurePct}% of Sybil-target observations fail to near-zero`
+              : ""
+          }`;
+    const qualitySentence =
+      qualityModelText[0].toUpperCase() + qualityModelText.slice(1);
+    ui.qualityNote.textContent =
+      `Seed lab model: seeds define only each observer's pre-trust p_i — ${formatCount(stats.globalSeedCount)} global honest seed identities (${settings.globalDropPct}% independent drop per node; avg ${stats.avgGlobalRetained.toFixed(1)} retained), Poisson local friends mean ${settings.friendMean} (avg ${stats.avgFriends.toFixed(1)} directed after ${settings.reciprocityPct}% reciprocity), plus ${formatCount(stats.sybilSeedNodes)} honest ${stats.sybilSeedNodes === 1 ? "node" : "nodes"} each adding one random Sybil pre-trust seed. Local trust C_ij comes from service observations of routing-table/ping peers, independent of seeds: each honest observer remembers ~${settings.pingMean} observation slots over ${stats.memoryRounds} memory ${stats.memoryRounds === 1 ? "round" : "rounds"}; Sybil history is ${stats.sybilHistory} ${stats.sybilHistory === 1 ? "round" : "rounds"}, so Sybils appear in ${formatMassPercent(stats.honestMemorySybilExposure)} of honest memory; honest peer bias is ${stats.honestObsBiasPct}%. Each remembered observation adds target service quality + noise; ${qualitySentence}. Sybil nodes observe across all identities, seed no one, and rate observed Sybil peers at max 1.00 (${formatCount(stats.sybilMaxEdgeCount)} max-trust links). Every honest observer runs personalized EigenTrust x = αp_i + (1−α)Cᵀx with α=${settings.alphaPct}%; empty seed sets use uniform pre-trust over all ${formatCount(graph.N)} identities (PageRank baseline). ${cutoffNote[0].toUpperCase() + cutoffNote.slice(1)} for reached counts; trust shares use full raw score mass.`;
+  }
+
   function renderQualityPanel() {
     if (!state.settings) return;
+    if (state.view === "seeds") {
+      renderSeedsQualityPanel();
+      return;
+    }
     const settings = state.settings;
     const mode = settings.mode;
     const agg = getAggregateStats();
@@ -2500,7 +4155,208 @@
     return `<button type="button" class="target-chip ${cls}" data-side="${side}" data-index="${index}" title="${label} score ${formatWeightPercent(weight)} relative to strongest">${label} <span class="chip-weight">${formatWeightPercent(weight)}</span></button>`;
   }
 
+  function seedServiceModelText(settings) {
+    const gap = settings.sybilQualityGapPct;
+    const fail = settings.sybilFailurePct;
+    if (gap === 0 && fail === 0) {
+      return "honest and Sybil service-quality distributions are identical";
+    }
+    const parts = [];
+    if (gap > 0) {
+      parts.push(`Sybil mean service quality is ${gap} points lower than honest`);
+    } else {
+      parts.push("honest and Sybil service-quality means are equal");
+    }
+    if (fail > 0) {
+      parts.push(`${fail}% of Sybil-target observations fail to near-zero quality`);
+    }
+    return parts.join(" and ");
+  }
+
+  function seedHistoryText(settings) {
+    const stats = state.graph.seedStats;
+    const exposure = formatMassPercent(stats.honestMemorySybilExposure);
+    const sybilMemory = Math.min(settings.memoryRounds, settings.sybilHistory);
+    const sybilPart =
+      settings.sybilCount > 0
+        ? ` Sybil identities have ${sybilMemory} ${sybilMemory === 1 ? "round" : "rounds"} of observation history.`
+        : "";
+    return `Honest memory is ${settings.memoryRounds} ${settings.memoryRounds === 1 ? "round" : "rounds"}, Sybil history is ${settings.sybilHistory} ${settings.sybilHistory === 1 ? "round" : "rounds"} (Sybils appear in ${exposure} of honest memory), and honest peer bias is ${settings.honestObsBiasPct}%.${sybilPart}`;
+  }
+
+  function renderSeedsSelection() {
+    const selected = state.selected;
+    ui.clearSelection.hidden = !selected;
+    if (!selected) {
+      ui.selectionBody.innerHTML = `
+        <p class="selection-empty">
+          Click any node to inspect its seed set, remembered observation
+          links, and personalized EigenTrust scores. Seeds define only
+          pre-trust (global seeds + random local friends + a few honest→Sybil
+          seeds); links and local-trust weights come from service observations
+          of routing-table / ping peers. Defaults use identical honest/Sybil
+          service quality; the history controls can make Sybils late,
+          inconsistent, or lower quality, and bias honest observation slots
+          toward established honest peers. Sybils seed no one and rate
+          observed Sybil peers at max 1.00. Node size and opacity show
+          personalized score for the selected node, otherwise the average
+          across honest observers. Select a node to see its seeds as dotted
+          rings; use the Links switch above to show observed trust or seed
+          pre-trust pointers without moving nodes.
+        </p>`;
+      return;
+    }
+    const settings = state.settings;
+    const graph = state.graph;
+    const global = globalIndex(selected.side, selected.index);
+    const result = weightsForNode(global);
+    const raw = result.raw;
+    const seeds = state.nodeSeeds[global] || [];
+    const globalSet = new Set(graph.globalSeeds || []);
+    const localEdges = graph.outList[global];
+    const topLocal = localEdges.slice(0, 14);
+    const localRest = localEdges.length - topLocal.length;
+    const localChips = topLocal
+      .map((e) => localTrustChipHtml(e.to, e.weight))
+      .join("");
+    const isSybilNode = selected.side === "sybil";
+    const localBlock = `
+      <span class="chip-label">Service-observation weights (${formatCount(localEdges.length)} ${localEdges.length === 1 ? "edge" : "edges"})</span>
+      <div class="target-chips">${
+        localEdges.length > 0
+          ? `${localChips}${
+              localRest > 0
+                ? `<span class="more-note">+${formatCount(localRest)} more edges</span>`
+                : ""
+            }`
+          : `<span class="more-note">No observation links</span>`
+      }</div>`;
+    let globalSeedCount = 0;
+    let friendSeedCount = 0;
+    let sybilSeedCount = 0;
+    for (const s of seeds) {
+      if (globalSet.has(s)) globalSeedCount++;
+      else if (s >= graph.H) sybilSeedCount++;
+      else friendSeedCount++;
+    }
+    const seedParts = [];
+    if (globalSeedCount > 0)
+      seedParts.push(`${formatCount(globalSeedCount)} global`);
+    if (friendSeedCount > 0)
+      seedParts.push(
+        `${formatCount(friendSeedCount)} local friend${friendSeedCount === 1 ? "" : "s"}`,
+      );
+    if (sybilSeedCount > 0)
+      seedParts.push(`${formatCount(sybilSeedCount)} Sybil`);
+    const SEED_CHIP_LIMIT = 24;
+    const shownSeeds = seeds.slice(0, SEED_CHIP_LIMIT);
+    const seedChips = shownSeeds
+      .map((s) => {
+        if (globalSet.has(s)) {
+          return chipHtml(
+            s,
+            "seed-chip global-seed",
+            "★G",
+            `${nodeLabel(s)} is a global bootstrap seed for ${nodeLabel(global)}`,
+          );
+        }
+        if (s >= graph.H) {
+          return chipHtml(
+            s,
+            "seed-chip sybil",
+            "★S",
+            `${nodeLabel(s)} is a Sybil seed in ${nodeLabel(global)}'s pre-trust set`,
+          );
+        }
+        return chipHtml(
+          s,
+          "seed-chip",
+          "★",
+          `${nodeLabel(s)} is a local friend seed for ${nodeLabel(global)}`,
+        );
+      })
+      .join("");
+    const seedHiddenNote =
+      seeds.length > shownSeeds.length
+        ? `<span class="more-note">+${formatCount(seeds.length - shownSeeds.length)} more seeds</span>`
+        : "";
+    const seedBlock =
+      seeds.length > 0
+        ? `<span class="chip-label">Seeds used (${formatCount(seeds.length)}${seedParts.length ? ` · ${seedParts.join(", ")}` : ""})</span>
+           <div class="target-chips">${seedChips}${seedHiddenNote}</div>`
+        : `<span class="chip-label">Seeds used (0)</span>
+           <div class="target-chips"><span class="more-note">No seeds — uniform pre-trust over all ${formatCount(graph.N)} identities, including Sybils (PageRank baseline)</span></div>`;
+    const scored = [];
+    for (let j = 0; j < graph.N; j++) {
+      if (j === global) continue;
+      const w = result.weights[j];
+      if (w > 0) scored.push({ global: j, weight: w });
+    }
+    scored.sort((a, b) => b.weight - a.weight || a.global - b.global);
+    const topScored = scored.slice(0, 24);
+    const scoredChips = topScored
+      .map((item) => weightedChipHtml(item.global, item.weight))
+      .join("");
+    const scoredBlock =
+      scored.length > 0
+        ? `<span class="chip-label">Top scored peers (${formatCount(scored.length)} above cutoff)</span>
+           <div class="target-chips">${scoredChips}${
+             scored.length > topScored.length
+               ? `<span class="more-note">+${formatCount(scored.length - topScored.length)} more</span>`
+               : ""
+           }</div>`
+        : "";
+    const totalMass = raw.rawHonestMass + raw.rawSybilMass;
+    const honestShare = totalMass > 0 ? raw.rawHonestMass / totalMass : 0;
+    const sybilShare = totalMass > 0 ? raw.rawSybilMass / totalMass : 0;
+    const qualityPct = graph.obsQuality
+      ? formatWeightPercent(graph.obsQuality[global])
+      : "—";
+    const seedText =
+      seeds.length === 0
+        ? `no seeds, so pre-trust is uniform over all ${formatCount(graph.N)} identities (PageRank baseline)`
+        : `pre-trust uniform over ${formatCount(seeds.length)} seed${seeds.length === 1 ? "" : "s"}${seedParts.length ? ` (${seedParts.join(", ")})` : ""}`;
+    let summary;
+    const maxTrustCount = localEdges.reduce(
+      (n, e) => (e.to >= graph.H && e.weight >= 0.999 ? n + 1 : n),
+      0,
+    );
+    const serviceModel = seedServiceModelText(settings);
+    const historyText = seedHistoryText(settings);
+    if (isSybilNode) {
+      summary = `Sybil identity ${nodeLabel(global)} pretending honest. Observed service quality: ${qualityPct}; ${serviceModel}. Its seed set is empty — Sybils seed no one, so its own pre-trust is uniform over all ${formatCount(graph.N)} identities. It remembers ${formatCount(localEdges.length)} routing-table/ping peer${localEdges.length === 1 ? "" : "s"}: ${formatCount(maxTrustCount)} Sybil peer${maxTrustCount === 1 ? "" : "s"} rated at max 1.00 and ${formatCount(localEdges.length - maxTrustCount)} honest peer${localEdges.length - maxTrustCount === 1 ? "" : "s"} by observed service quality. ${historyText} With α=${settings.alphaPct}% its personalized EigenTrust view gives ${formatMassPercent(sybilShare)} of score mass to Sybils (honest hold ${formatMassPercent(honestShare)}) and reaches ${formatCount(result.honestReached)} / ${formatCount(graph.H)} honest and ${formatCount(result.sybilReached)} / ${formatCount(graph.S)} Sybils above cutoff (converged in ${formatCount(result.iterations)} iterations).`;
+    } else {
+      summary = `Honest observer ${nodeLabel(global)}. Observed service quality: ${qualityPct}; ${serviceModel}. ${historyText} It has ${seedText}. Local trust comes from ${formatCount(localEdges.length)} remembered observation link${localEdges.length === 1 ? "" : "s"} and gives ${formatMassPercent(sybilShare)} of raw local-trust mass to Sybils. With α=${settings.alphaPct}% its personalized EigenTrust view gives ${formatMassPercent(sybilShare)} of score mass to Sybils (honest hold ${formatMassPercent(honestShare)}) and reaches ${formatCount(result.honestReached)} / ${formatCount(graph.H)} honest and ${formatCount(result.sybilReached)} / ${formatCount(graph.S)} Sybils above cutoff (converged in ${formatCount(result.iterations)} iterations).`;
+    }
+    const seedNote =
+      seeds.length === 0
+        ? `No seeds: pre-trust p_i is uniform over all ${formatCount(graph.N)} identities — the PageRank baseline.`
+        : `Seeds define only pre-trust p_i (uniform over the seed set); links and local trust weights C_ij come from service observations of routing-table/ping peers, not from seeds.`;
+    const obsNote =
+      graph.S > 1
+        ? `${serviceModel[0].toUpperCase() + serviceModel.slice(1)}; Sybils rate observed Sybil peers at max 1.00. ${historyText}`
+        : `${serviceModel[0].toUpperCase() + serviceModel.slice(1)}. ${historyText}`;
+    ui.selectionBody.innerHTML = `
+      <div class="selection-head">
+        <span class="node-badge ${selected.side}">${nodeLabel(global)}</span>
+        <strong>${selected.side === "honest" ? "Honest" : "Sybil"} node #${selected.index + 1}</strong>
+        <span class="tag policy">seed lab</span>
+        ${isSybilNode ? '<span class="tag sybil">Sybil</span>' : ""}
+        ${seeds.length === 0 ? '<span class="tag no-seed">no seeds → uniform</span>' : `<span class="tag seed">${formatCount(seeds.length)} seed${seeds.length === 1 ? "" : "s"}</span>`}
+        <span class="tag">service ${qualityPct}</span>
+      </div>
+      <p class="selection-summary">${summary}</p>
+      ${seedBlock}
+      ${localBlock}
+      ${scoredBlock}
+      <p class="selection-note">${obsNote} ${seedNote} Click a chip to inspect that node.</p>`;
+  }
+
   function renderSelection() {
+    if (state.view === "seeds") {
+      renderSeedsSelection();
+      return;
+    }
     const selected = state.selected;
     ui.clearSelection.hidden = !selected;
     if (!selected) {
@@ -2638,6 +4494,138 @@
       <p class="selection-note">${modeNote} ${seedNote} Click a chip to inspect that node.</p>`;
   }
 
+  function renderRankingPanel() {
+    if (!state.settings || state.view !== "seeds") return;
+    const graph = state.graph;
+    const H = graph.H;
+    const N = graph.N;
+    const selected = state.selected;
+    const selectedGlobal = selected
+      ? globalIndex(selected.side, selected.index)
+      : null;
+    let weights;
+    let raw = null;
+    if (selected) {
+      const result = weightsForNode(selectedGlobal);
+      weights = result.weights;
+      raw = result.raw;
+    } else {
+      weights = averageHonestWeights();
+    }
+    const entries = [];
+    for (let j = 0; j < N; j++) {
+      if (weights[j] > 0) entries.push({ global: j, weight: weights[j] });
+    }
+    entries.sort((a, b) => b.weight - a.weight || a.global - b.global);
+    const positive = entries.length;
+    const topLimit = 20;
+    let shown = entries.slice(0, topLimit);
+    if (selected && selectedGlobal != null) {
+      const idx = entries.findIndex((item) => item.global === selectedGlobal);
+      if (idx >= topLimit) {
+        shown = shown.concat([{ ...entries[idx], pinnedRank: idx + 1 }]);
+      }
+    }
+    const observerResults = [];
+    if (!raw) {
+      for (let observer = 0; observer < H; observer++) {
+        observerResults.push(weightsForNode(observer));
+      }
+    }
+    const shareCache = new Map();
+    const shareFor = (global) => {
+      if (raw) return raw.x[global] || 0;
+      let sum = 0;
+      for (let observer = 0; observer < H; observer++) {
+        sum += observerResults[observer].raw.x[global] || 0;
+      }
+      return H > 0 ? sum / H : 0;
+    };
+    const getShare = (global) => {
+      let value = shareCache.get(global);
+      if (value === undefined) {
+        value = shareFor(global);
+        shareCache.set(global, value);
+      }
+      return value;
+    };
+    const maxWeight = shown.length
+      ? Math.max(...shown.map((item) => item.weight))
+      : 1;
+    const sybilShare = selected
+      ? raw.rawSybilMass /
+        Math.max(1e-12, raw.rawHonestMass + raw.rawSybilMass)
+      : getSeedAggregateStats().avgSybilShare;
+    let linkCount = graph.edgeCount;
+    if (state.seedEdgeView === "seed") {
+      linkCount = 0;
+      for (let i = 0; i < N; i++) {
+        linkCount += (state.nodeSeeds[i] || []).length;
+      }
+    }
+    ui.rankingStats.textContent =
+      `peers ${formatCount(N)} · links ${formatCount(linkCount)} · Sybils hold ${formatMassPercent(sybilShare)}`;
+    if (shown.length === 0) {
+      ui.rankingBody.innerHTML =
+        '<p class="routing-empty">No positive-weight peers above the support cutoff.</p>';
+      ui.rankingNote.textContent =
+        "Lower Min support or adjust the seed weight to include more peers.";
+      return;
+    }
+    ui.rankingBody.innerHTML = shown
+      .map((item, i) => {
+        const global = item.global;
+        const { side, index } = nodeSideIndex(global);
+        const rank = item.pinnedRank != null ? item.pinnedRank : i + 1;
+        const isSel = selected && selectedGlobal === global;
+        const share = getShare(global);
+        const barPct = clamp((item.weight / maxWeight) * 100, 2, 100);
+        let whiskerHtml = "";
+        let rangeText = "selected observer view";
+        if (!selected && H > 1) {
+          let sum = 0;
+          let sumSq = 0;
+          for (let observer = 0; observer < H; observer++) {
+            const value = observerResults[observer].weights[global] || 0;
+            sum += value;
+            sumSq += value * value;
+          }
+          const meanWeight = sum / H;
+          if (meanWeight > 0) {
+            const variance = Math.max(0, sumSq / H - meanWeight * meanWeight);
+            const se = Math.sqrt(variance) / Math.sqrt(H);
+            const scale =
+              (item.weight / Math.max(1e-9, maxWeight) / meanWeight) * 100;
+            const meanPct = (item.weight / maxWeight) * 100;
+            const half = 1.96 * se * scale;
+            const lo = clamp(meanPct - half, 0, 99.8);
+            const hi = clamp(meanPct + half, 0, 99.8);
+            whiskerHtml = `<span class="ranking-whisker" style="left:${lo.toFixed(1)}%;width:${Math.max(0, hi - lo).toFixed(1)}%"><b></b><b></b></span>`;
+            rangeText = `95% CI ${formatWeightPercent(lo / 100)}–${formatWeightPercent(hi / 100)} relative`;
+          }
+        }
+        const title = `${nodeLabel(global)} · rank ${rank} · relative score ${formatWeightPercent(item.weight / maxWeight)} · ${rangeText} · ${formatMassPercent(share)} of raw trust mass`;
+        return `<button type="button" class="ranking-row${isSel ? " is-selected" : ""}" data-side="${side}" data-index="${index}" title="${title}">
+          <span class="ranking-rank">${rank}</span>
+          <span class="ranking-label ${side}">${nodeLabel(global)}</span>
+          <span class="ranking-bar"><i style="width:${barPct.toFixed(1)}%"></i>${whiskerHtml}</span>
+          <span class="ranking-score">${formatMassPercent(share)}</span>
+        </button>`;
+      })
+      .join("");
+    const viewLabel = selected
+      ? `${nodeLabel(selectedGlobal)} personalized view`
+      : `Average across ${formatCount(H)} honest observers`;
+    const pinned = selected && shown.some((item) => item.pinnedRank != null);
+    const spreadNote = selected
+      ? "Single observer view — no cross-observer whisker."
+      : H > 1
+        ? `Bar = mean relative score; whisker = ±95% CI across ${formatCount(H)} honest observers.`
+        : "";
+    ui.rankingNote.textContent =
+      `${viewLabel} · top ${Math.min(topLimit, positive)} of ${formatCount(positive)} positive-weight peers${pinned ? ` · selected peer pinned below top ${topLimit}` : ""} · share is of raw trust mass. ${spreadNote} Click a row to inspect.`;
+  }
+
   function renderRoutingPanel() {
     const selected = state.selected;
     const settings = state.settings;
@@ -2648,8 +4636,12 @@
     if (!selected) {
       ui.routingContext.textContent =
         attackView === "current" ? "" : `Attack model · ${attackView}`;
+      const modelContext =
+        state.view === "seeds"
+          ? "current seed + observation lab scores"
+          : `current Mode (${settings.mode})`;
       ui.routingBody.innerHTML =
-        `<p class="routing-empty">Select any node to build its routing table under the current Mode (${settings.mode}). Each of the ${BUCKET_COUNT} ring buckets holds up to K=${K} positive-weight nodes, ranked by that node's scores with ties broken by node ID; nodes below the support cutoff are ignored. Use Routing view to switch between the current IDs table and the hypothetical attack-model tables.</p>`;
+        `<p class="routing-empty">Select any node to build its routing table under the ${modelContext}. Each of the ${BUCKET_COUNT} ring buckets holds up to K=${K} positive-weight nodes, ranked by that node's scores with ties broken by node ID; nodes below the support cutoff are ignored. Use Routing view to switch between the current IDs table and the hypothetical attack-model tables.</p>`;
       return;
     }
     const global = globalIndex(selected.side, selected.index);
@@ -2671,11 +4663,13 @@
     const viewShort =
       attackView === "current" ? "current IDs" : `${attackView} model`;
     const context =
-      mode === "open"
-        ? `local ${label} · Open · ${viewShort} · K=${K}`
-        : mode === "combined"
-          ? `local ${label} · Combined ${settings.combineMethod} · ${viewShort} · K=${K}`
-          : `local ${label} · ${policyLabel} · ${viewShort} · K=${K}`;
+      state.view === "seeds"
+        ? `local ${label} · seed lab · ${viewShort} · K=${K}`
+        : mode === "open"
+          ? `local ${label} · Open · ${viewShort} · K=${K}`
+          : mode === "combined"
+            ? `local ${label} · Combined ${settings.combineMethod} · ${viewShort} · K=${K}`
+            : `local ${label} · ${policyLabel} · ${viewShort} · K=${K}`;
     ui.routingContext.textContent = context;
     const populated = BUCKET_COUNT - table.emptyBuckets;
     const tableShare =
@@ -2720,7 +4714,9 @@
         ? "uniform pre-trust over all peers"
         : `${formatCount(seeds.length)} seed ${seeds.length === 1 ? "peer" : "peers"}`;
     let scoreNote;
-    if (mode === "open") {
+    if (state.view === "seeds") {
+      scoreNote = `Seed lab ranks by personalized EigenTrust over service-observation links between routing-table/ping peers (α=${settings.alphaPct}%; seed set: ${seedLabel}; Sybils seed no one and rate observed Sybil peers at max 1.00).`;
+    } else if (mode === "open") {
       scoreNote = `Open mode ranks by personalized EigenTrust over observation-based local trust weights (service quality × history maturity; Sybils ${settings.sybilArrivalPct}% late). Seed set: ${seedLabel} · seed weight α=${settings.alphaPct}%.`;
     } else if (mode === "combined") {
       scoreNote = `Combined mode ranks by personalized EigenTrust over local trust weights = ${combineLabel(settings.combineMethod, settings.trustWeightPct)} of explicit trust chosen by users (${topologyLabel(settings)}) and observed service weights (Sybils ${settings.sybilArrivalPct}% late). Seed set: ${seedLabel} · seed weight α=${settings.alphaPct}%.`;
@@ -2787,6 +4783,139 @@
         : '<span class="more-note">No protocol seeds</span>';
   }
 
+  function renderSeedGlobalList(seeds) {
+    ui.seedGlobalList.innerHTML =
+      seeds.length > 0
+        ? seeds
+            .map((seed) =>
+              chipHtml(
+                seed,
+                "seed-chip global-seed",
+                "★G",
+                `${nodeLabel(seed)} is a global bootstrap seed identity`,
+              ),
+            )
+            .join("")
+        : '<span class="more-note">No global seeds</span>';
+  }
+
+  function seedSummaryText(graph) {
+    const H = graph.H;
+    const stats = graph.seedStats;
+    const unique = new Set();
+    for (let i = 0; i < H; i++) {
+      unique.add(seedKey(state.nodeSeeds[i] || []));
+    }
+    const advantageBits = [];
+    if (stats.memoryRounds > 1 || stats.sybilHistory < stats.memoryRounds) {
+      advantageBits.push(
+        `memory ${stats.memoryRounds}r · Sybil history ${stats.sybilHistory}r`,
+      );
+    }
+    if (stats.sybilQualityGapPct > 0) {
+      advantageBits.push(`Sybil quality −${stats.sybilQualityGapPct} pts`);
+    }
+    if (stats.sybilFailurePct > 0) {
+      advantageBits.push(`Sybil failures ${stats.sybilFailurePct}%`);
+    }
+    if (stats.honestObsBiasPct > 0) {
+      advantageBits.push(`honest peer bias ${stats.honestObsBiasPct}%`);
+    }
+    return [
+      `${formatCount(H)} honest observers`,
+      `avg ${stats.avgSeedSize.toFixed(1)} seeds/node`,
+      `${formatCount(stats.noSeedHonest)} no-seed (${formatMassPercent(H > 0 ? stats.noSeedHonest / H : 0)}) → uniform over all ${formatCount(graph.N)}`,
+      `avg ${stats.avgFriends.toFixed(1)} local friends`,
+      `${formatCount(stats.sybilSeedNodes)} honest→Sybil seed${stats.sybilSeedNodes === 1 ? "" : "s"}`,
+      `avg ${stats.avgHonestObs.toFixed(1)} observation links/node`,
+      ...advantageBits,
+      `${formatCount(unique.size)} unique seed sets`,
+    ].join(" · ");
+  }
+
+  function rebuildSeeds() {
+    cancelScheduledUpdate();
+    const settings = readSeedSettings();
+    const graph = generateSeedGraph(settings);
+    ensureIds(settings);
+    state.settings = settings;
+    state.graph = graph;
+    state.protocolSeeds = graph.globalSeeds || [];
+    state.nodeSeeds = graph.nodeSeeds;
+    state.nodePolicies = new Array(graph.N).fill("seed-lab");
+    state.policyCounts = [0, 0, 0, 0];
+    renderSeedGlobalList(graph.globalSeeds || []);
+    const sim = state.seedSim;
+    let layoutReset = false;
+    if (
+      !state.honestPositions ||
+      state.honestPositions.length !== settings.honest
+    ) {
+      state.honestPositions = makeLayout(settings.honest, "honest");
+      layoutReset = true;
+    }
+    if (
+      !state.sybilPositions ||
+      state.sybilPositions.length !== settings.sybilCount
+    ) {
+      state.sybilPositions = makeLayout(settings.sybilCount, "sybil");
+      layoutReset = true;
+    }
+    if (layoutReset && sim.buffer) {
+      sim.buffer.vx.fill(0);
+      sim.buffer.vy.fill(0);
+    }
+    state.graphVersion++;
+    state.seedRenderCache = null;
+    state.seedPreTrustCache = null;
+    clearSolveCaches();
+    if (state.selected) {
+      if (
+        (state.selected.side === "honest" &&
+          state.selected.index >= settings.honest) ||
+        (state.selected.side === "sybil" &&
+          state.selected.index >= settings.sybilCount)
+      ) {
+        state.selected = null;
+      }
+    }
+    syncSeedControlOutputs(settings);
+    ui.seedSummary.textContent = seedSummaryText(graph);
+    const stats = graph.seedStats;
+    const historyBit =
+      stats.memoryRounds > 1 || stats.sybilHistory < stats.memoryRounds
+        ? ` · memory ${stats.memoryRounds}r / Sybil history ${stats.sybilHistory}r`
+        : "";
+    ui.honestPaneSub.textContent = `${formatCount(settings.honest)} nodes · avg ${stats.avgSeedSize.toFixed(1)} seeds/node · avg ${stats.avgHonestObs.toFixed(1)} observation links/node${historyBit} · ${formatCount(stats.noSeedHonest)} no-seed`;
+    const disadvantageBits = [];
+    if (stats.sybilQualityGapPct > 0) {
+      disadvantageBits.push(`quality −${stats.sybilQualityGapPct} pts`);
+    }
+    if (stats.sybilFailurePct > 0) {
+      disadvantageBits.push(`${stats.sybilFailurePct}% failures`);
+    }
+    if (stats.honestObsBiasPct > 0) {
+      disadvantageBits.push(`honest bias ${stats.honestObsBiasPct}%`);
+    }
+    ui.sybilPaneSub.textContent =
+      settings.sybilCount === 0
+        ? "0 Sybil identities"
+        : `${formatCount(settings.sybilCount)} Sybil ${settings.sybilCount === 1 ? "identity" : "identities"} · one entity · no seeds · observed Sybil peers at max 1.00${disadvantageBits.length ? ` · ${disadvantageBits.join(" · ")}` : ""}`;
+    ui.canvas.setAttribute(
+      "aria-label",
+      `Seed and observation lab: ${formatCount(settings.honest)} honest observer nodes and ${formatCount(settings.sybilCount)} Sybil identities in one force-directed graph. Node size and opacity encode personalized EigenTrust score; select a node to inspect its seeds and service observations.`,
+    );
+    renderQualityPanel();
+    renderSelection();
+    renderRoutingPanel();
+    renderRankingPanel();
+    draw();
+    sim.heat = Math.max(sim.heat, 0.9);
+    if (!sim.reducedMotion && seedForceAnyEligible()) {
+      wakeSeedAnimation();
+    }
+  }
+
   let scheduledUpdate = null;
 
   function cancelScheduledUpdate() {
@@ -2805,6 +4934,10 @@
   }
 
   function previewControlOutputs() {
+    if (state.view === "seeds") {
+      syncSeedControlOutputs(readSeedSettings());
+      return;
+    }
     syncControlOutputs(readSettings());
   }
 
@@ -2821,6 +4954,10 @@
 
   function rebuild() {
     cancelScheduledUpdate();
+    if (state.view === "seeds") {
+      rebuildSeeds();
+      return;
+    }
     const settings = readSettings();
     const protocolSeeds = chooseProtocolSeeds(
       settings.honest,
@@ -2892,6 +5029,24 @@
     draw();
   }
 
+  function updateSeedAlpha() {
+    cancelScheduledUpdate();
+    if (!state.settings || state.view !== "seeds") return rebuild();
+    const alphaPct = clampInt(ui.seedAlpha.value, 1, 100, ALPHA_DEFAULT);
+    if (state.settings.alphaPct === alphaPct) {
+      syncSeedControlOutputs(state.settings);
+      return;
+    }
+    state.settings = { ...state.settings, alphaPct };
+    clearSolveCaches();
+    syncSeedControlOutputs(state.settings);
+    renderQualityPanel();
+    renderSelection();
+    renderRoutingPanel();
+    renderRankingPanel();
+    draw();
+  }
+
   function updateMinSupport() {
     cancelScheduledUpdate();
     if (!state.settings) return rebuild();
@@ -2900,11 +5055,14 @@
     state.settings = { ...state.settings, minSupportPct };
     state.resultCache = new Map();
     state.aggregateCache = { key: "", value: null };
+    state.seedAggregateCache = { key: "", value: null };
     state.averageWeightsCache = { key: "", weights: null };
-    syncControlOutputs(state.settings);
+    if (state.view === "seeds") syncSeedControlOutputs(state.settings);
+    else syncControlOutputs(state.settings);
     renderQualityPanel();
     renderSelection();
     renderRoutingPanel();
+    renderRankingPanel();
     draw();
   }
 
@@ -2916,6 +5074,7 @@
     renderQualityPanel();
     renderSelection();
     renderRoutingPanel();
+    renderRankingPanel();
     draw();
   }
 
@@ -2925,11 +5084,40 @@
     renderQualityPanel();
     renderSelection();
     renderRoutingPanel();
+    renderRankingPanel();
     draw();
+  }
+
+  function findSeedNodeAt(clientX, clientY) {
+    const rect = ui.canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    const x = clientX - rect.left;
+    const y = clientY - rect.top;
+    if (x < 0 || y < 0 || x > rect.width || y > rect.height) return null;
+    const geo = seedGeometryFor(rect.width, rect.height);
+    const radii = state.seedSim.radii;
+    const H = state.settings.honest;
+    const N = state.graph.N;
+    let best = null;
+    let bestDistSq = Infinity;
+    for (let g = 0; g < N; g++) {
+      const p = seedPointForGlobal(g, geo);
+      const radius = radii ? seedRadiusForGlobal(g, radii) : 4;
+      const threshold = Math.max(radius + 4, 7);
+      const dx = p.x - x;
+      const dy = p.y - y;
+      const distSq = dx * dx + dy * dy;
+      if (distSq <= threshold * threshold && distSq < bestDistSq) {
+        bestDistSq = distSq;
+        best = g < H ? { side: "honest", index: g } : { side: "sybil", index: g - H };
+      }
+    }
+    return best;
   }
 
   function findNodeAt(clientX, clientY) {
     if (!state.settings) return null;
+    if (state.view === "seeds") return findSeedNodeAt(clientX, clientY);
     const rect = ui.canvas.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return null;
     const x = clientX - rect.left;
@@ -2957,6 +5145,70 @@
     return best;
   }
 
+  function syncSeedEdgeViewChrome() {
+    const seedsView = state.view === "seeds";
+    for (const input of ui.edgeViewInputs) {
+      input.checked = input.value === state.seedEdgeView;
+    }
+    if (ui.edgeViewField) ui.edgeViewField.hidden = !seedsView;
+    const seedMode = seedsView && state.seedEdgeView === "seed";
+    const obsMode = !seedMode;
+    if (ui.legendObsHonest) ui.legendObsHonest.hidden = !obsMode;
+    if (ui.legendObsSybil) ui.legendObsSybil.hidden = !obsMode;
+    if (ui.legendSeedEdge) ui.legendSeedEdge.hidden = !seedMode;
+  }
+
+  function setView(view) {
+    const next = view === "seeds" ? "seeds" : "explorer";
+    if (state.view === next && state.settings) return;
+    cancelScheduledUpdate();
+    stopSeedAnimation();
+    ui.canvas.style.cursor = "default";
+    state.view = next;
+    if (ui.stagePanel) {
+      ui.stagePanel.classList.toggle("seeds-view", next === "seeds");
+    }
+    syncSeedEdgeViewChrome();
+    for (const tab of ui.viewTabs) {
+      const active = tab.dataset.view === next;
+      tab.classList.toggle("is-active", active);
+      tab.setAttribute("aria-selected", active ? "true" : "false");
+      tab.tabIndex = active ? 0 : -1;
+    }
+    if (ui.explorerForm) ui.explorerForm.hidden = next !== "explorer";
+    if (ui.seedForm) ui.seedForm.hidden = next !== "seeds";
+    if (ui.rankingPanel) ui.rankingPanel.hidden = next !== "seeds";
+    if (ui.dominancePresets) ui.dominancePresets.hidden = next !== "seeds";
+    if (ui.qualityHeading) {
+      ui.qualityHeading.textContent =
+        next === "seeds"
+          ? "Seed + observation outcome"
+          : "Solution quality at a glance";
+    }
+    if (ui.legendHonestEdge) {
+      ui.legendHonestEdge.textContent =
+        next === "seeds" ? "honest observation" : "honest local trust";
+    }
+    if (ui.legendSybilEdge) {
+      ui.legendSybilEdge.textContent =
+        next === "seeds" ? "Sybil observation / max" : "Sybil local trust";
+    }
+    if (ui.legendScoreKey) {
+      ui.legendScoreKey.textContent =
+        next === "seeds"
+          ? "size & opacity = EigenTrust score"
+          : "opacity = EigenTrust score";
+    }
+    if (ui.brandSubtitle) {
+      ui.brandSubtitle.textContent =
+        next === "seeds"
+          ? "EigenTrust · subjective seeds · service observations · Sybil collusion"
+          : "EigenTrust · explicit trust · service observations · Sybil exposure";
+    }
+    state.selected = null;
+    rebuild();
+  }
+
   for (const input of [
     ui.honest,
     ui.mult,
@@ -2972,6 +5224,72 @@
   }
   bindLiveRange(ui.alpha, updateAlpha);
   bindLiveRange(ui.minSupport, updateMinSupport);
+  for (const input of [
+    ui.seedHonest,
+    ui.seedMult,
+    ui.seedGlobalCount,
+    ui.seedGlobalDrop,
+    ui.seedFriends,
+    ui.seedReciprocity,
+    ui.seedSybilSeeds,
+    ui.seedPings,
+    ui.seedMemory,
+    ui.seedHistory,
+    ui.seedSybilQuality,
+    ui.seedSybilFailure,
+    ui.seedHonestBias,
+  ]) {
+    bindLiveRange(input, rebuild);
+  }
+  bindLiveRange(ui.seedAlpha, updateSeedAlpha);
+  for (const btn of ui.dominanceBtns) {
+    btn.addEventListener("click", () => {
+      if (state.view !== "seeds") return;
+      const value = Number(btn.dataset.mult);
+      if (!Number.isFinite(value)) return;
+      ui.seedMult.value = String(indexForMultiplier(value));
+      rebuild();
+    });
+  }
+  for (const btn of ui.seedPresetBtns) {
+    btn.addEventListener("click", () => {
+      if (state.view !== "seeds") return;
+      const preset = SEED_DISADVANTAGE_PRESETS[btn.dataset.preset];
+      if (!preset) return;
+      ui.seedMemory.value = String(preset.memory);
+      ui.seedHistory.value = String(preset.history);
+      ui.seedSybilQuality.value = String(preset.gap);
+      ui.seedSybilFailure.value = String(preset.failure);
+      ui.seedHonestBias.value = String(preset.bias);
+      rebuild();
+    });
+  }
+  for (const input of ui.edgeViewInputs) {
+    input.addEventListener("change", () => {
+      if (!input.checked) return;
+      state.seedEdgeView = input.value === "seed" ? "seed" : "observed";
+      stopSeedAnimation();
+      state.seedSim.heat = 0;
+      syncSeedEdgeViewChrome();
+      if (state.view === "seeds" && state.settings) {
+        renderRankingPanel();
+        drawSeeds();
+      }
+    });
+  }
+  for (const tab of ui.viewTabs) {
+    tab.addEventListener("click", () => setView(tab.dataset.view));
+    tab.addEventListener("keydown", (event) => {
+      if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+      event.preventDefault();
+      const idx = ui.viewTabs.indexOf(tab);
+      const delta = event.key === "ArrowRight" ? 1 : -1;
+      const next =
+        ui.viewTabs[(idx + delta + ui.viewTabs.length) % ui.viewTabs.length];
+      next.focus();
+      setView(next.dataset.view);
+    });
+  }
   ui.scoreMode.addEventListener("change", rebuild);
   for (const input of ui.topologyPresetInputs) {
     input.addEventListener("change", () => {
@@ -3040,7 +5358,21 @@
   }
   ui.selectionBody.addEventListener("click", handleNodeChipClick);
   ui.qualityGrid.addEventListener("click", handleNodeChipClick);
+  if (ui.rankingBody) {
+    ui.rankingBody.addEventListener("click", (event) => {
+      const row = event.target.closest(".ranking-row");
+      if (!row) return;
+      const side = row.dataset.side;
+      const index = Number.parseInt(row.dataset.index, 10);
+      if (!Number.isFinite(index)) return;
+      ui.routingAttackView.value = "current";
+      selectNode(side, index);
+    });
+  }
   ui.protocolSeedList.addEventListener("click", handleNodeChipClick);
+  if (ui.seedGlobalList) {
+    ui.seedGlobalList.addEventListener("click", handleNodeChipClick);
+  }
 
   ui.canvas.addEventListener("click", (event) => {
     const hit = findNodeAt(event.clientX, event.clientY);
@@ -3085,5 +5417,5 @@
     });
   }
 
-  rebuild();
+  setView("seeds");
 })();

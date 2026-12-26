@@ -1608,3 +1608,299 @@ button {
   stroke: currentColor;
   stroke-width: 1.4;
 }
+
+/* Model view switch and seed + observation lab */
+
+.view-switch {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.view-switch-label {
+  margin-right: 2px;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 0.58rem;
+  font-weight: 600;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+}
+
+.view-tab {
+  padding: 5px 9px;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  color: var(--muted);
+  background: var(--surface-2);
+  font-family: var(--mono);
+  font-size: 0.65rem;
+  font-weight: 600;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.view-tab:hover {
+  border-color: var(--line-strong);
+  color: var(--ink);
+}
+
+.view-tab.is-active {
+  border-color: var(--accent);
+  color: var(--ink);
+  background: var(--accent-soft);
+}
+
+.view-tab:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.seed-intro {
+  display: grid;
+  gap: 7px;
+  align-content: start;
+}
+
+.seed-intro-text {
+  margin: 0;
+  color: var(--text);
+  font-size: 0.73rem;
+  line-height: 1.5;
+}
+
+.seed-intro .preset-note {
+  flex: none;
+  margin: 0;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 0.61rem;
+  line-height: 1.45;
+}
+
+.seed-intro .protocol-seeds-row {
+  flex: none;
+}
+
+.target-chip.seed-chip.global-seed {
+  border-style: dashed;
+}
+
+@media (max-width: 640px) {
+  .view-switch {
+    gap: 4px;
+  }
+
+  .seed-intro-text {
+    font-size: 0.7rem;
+  }
+}
+
+/* Seed + observation lab: edge view switch and unified graph */
+.edge-view-switch {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+}
+
+.edge-view-switch .preset-tab > span {
+  padding: 4px 7px;
+  font-size: 0.6rem;
+}
+
+.edge-view-switch .field-title {
+  font-size: 0.56rem;
+}
+
+.legend-line.seed {
+  border-color: #6d4bb8;
+}
+
+.stage-panel.seeds-view .split-head {
+  border-bottom: 1px solid var(--line-soft);
+}
+
+/* Ranking panel */
+.detail-grid .ranking-panel {
+  grid-column: 1 / -1;
+}
+
+.ranking-stats {
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 0.6rem;
+  line-height: 1.4;
+  text-align: right;
+}
+
+.ranking-list {
+  display: grid;
+  gap: 3px;
+  margin-top: 9px;
+}
+
+.ranking-row {
+  display: grid;
+  grid-template-columns: 2em 3.6em minmax(0, 1fr) 4em;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 4px 7px;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 0.68rem;
+  text-align: left;
+  cursor: pointer;
+}
+
+.ranking-row:hover {
+  border-color: var(--line-soft);
+  background: var(--surface-2);
+}
+
+.ranking-row.is-selected {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.ranking-rank {
+  color: var(--muted);
+  font-size: 0.6rem;
+  text-align: right;
+}
+
+.ranking-label {
+  font-weight: 700;
+}
+
+.ranking-label.honest {
+  color: var(--blue);
+}
+
+.ranking-label.sybil {
+  color: var(--red);
+}
+
+.ranking-bar {
+  position: relative;
+  display: block;
+  height: 8px;
+  overflow: visible;
+  border-radius: 2px;
+  background: var(--line-soft);
+}
+
+.ranking-bar > i {
+  display: block;
+  height: 100%;
+  border-radius: 2px;
+  background: var(--blue);
+}
+
+.ranking-row[data-side="sybil"] .ranking-bar > i {
+  background: var(--red);
+}
+
+.ranking-whisker {
+  position: absolute;
+  top: 50%;
+  height: 0;
+  border-top: 1.5px solid rgba(23, 23, 19, 0.72);
+  transform: translateY(-50%);
+  pointer-events: none;
+}
+
+.ranking-whisker b {
+  position: absolute;
+  top: -4.5px;
+  width: 1.5px;
+  height: 9px;
+  background: rgba(23, 23, 19, 0.72);
+}
+
+.ranking-whisker b:first-child {
+  left: 0;
+}
+
+.ranking-whisker b:last-child {
+  right: 0;
+}
+
+.ranking-score {
+  font-weight: 600;
+  text-align: right;
+  white-space: nowrap;
+}
+
+@media (max-width: 640px) {
+  .ranking-row {
+    grid-template-columns: 1.6em 3.3em minmax(0, 1fr) 3.7em;
+    gap: 6px;
+    padding: 4px 5px;
+  }
+}
+
+/* Seed lab history / diagnostics */
+.dominance-presets {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+}
+
+.dominance-presets[hidden] {
+  display: none;
+}
+
+.dominance-btn {
+  padding: 3px 6px;
+  font-size: 0.6rem;
+  cursor: pointer;
+}
+
+.dominance-btn.is-active {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.seed-extension-note {
+  background: var(--surface-2);
+}
+
+.seed-extension-note .preset-note {
+  flex-basis: 100%;
+}
+
+@media (max-width: 640px) {
+  .dominance-presets {
+    justify-content: flex-start;
+  }
+}
+
+
+.seed-preset-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  flex-basis: 100%;
+}
+
+.seed-preset-btn {
+  padding: 3px 6px;
+  font-size: 0.6rem;
+  cursor: pointer;
+}
+
+.seed-preset-btn.is-active {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
+}
