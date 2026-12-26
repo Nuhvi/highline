@@ -14,7 +14,7 @@
           <div class="brand-mark" aria-hidden="true">H</div>
           <div>
             <h1>Highline</h1>
-            <p id="brand-subtitle">EigenTrust · subjective seeds · service observations · Sybil collusion</p>
+            <p id="brand-subtitle">EigenTrust · explicit trust · service observations · Sybil exposure</p>
           </div>
         </div>
         <nav class="view-nav" aria-label="Other simulations">
@@ -24,11 +24,11 @@
 
       <div class="view-switch" role="tablist" aria-label="EigenTrust view">
         <span class="view-switch-label">View</span>
-        <button id="view-tab-explorer" class="view-tab" type="button" role="tab" aria-selected="false" aria-controls="trust-controls" data-view="explorer" tabindex="-1">Explorer</button>
-        <button id="view-tab-seeds" class="view-tab is-active" type="button" role="tab" aria-selected="true" aria-controls="seed-controls" data-view="seeds">Seed + observation lab</button>
+        <button id="view-tab-explorer" class="view-tab is-active" type="button" role="tab" aria-selected="true" aria-controls="trust-controls" data-view="explorer">Explorer</button>
+        <button id="view-tab-seeds" class="view-tab" type="button" role="tab" aria-selected="false" aria-controls="seed-controls" data-view="seeds" tabindex="-1">Seed + observation lab</button>
       </div>
 
-      <form id="trust-controls" class="controls" autocomplete="off" onsubmit="return false" hidden>
+      <form id="trust-controls" class="controls" autocomplete="off" onsubmit="return false">
         <label class="control" title="Number of honest identities in the network (up to 2,000; large networks take longer to recompute).">
           <span class="control-head">
             <span class="control-title">Honest nodes</span>
@@ -44,6 +44,23 @@
           </span>
           <input id="sybil-mult" type="range" min="0" max="33" step="1" value="2">
         </label>
+
+        <div class="preset-strip maturity-strip">
+          <div class="preset-field">
+            <span class="field-title">Maturity preset</span>
+            <div class="preset-tabs" role="radiogroup" aria-label="DHT maturity preset">
+              <label class="preset-tab" title="Scale seed policy, seed counts, and explicit-trust topology from the honest node count as a DHT maturity proxy (H=10 early → H=2,000 mature). Reapplies automatically when honest nodes changes while active.">
+                <input type="radio" name="explorer-maturity-preset" value="maturity">
+                <span>Maturity curve</span>
+              </label>
+              <label class="preset-tab" title="Manual seed policy and explicit-trust topology; editing a maturity-controlled slider switches back here.">
+                <input type="radio" name="explorer-maturity-preset" value="custom" checked>
+                <span>Custom</span>
+              </label>
+            </div>
+          </div>
+          <p id="explorer-maturity-note" class="preset-note"></p>
+        </div>
 
         <div class="preset-strip">
           <div class="preset-field">
@@ -291,7 +308,7 @@
         </div>
       </form>
 
-      <form id="seed-controls" class="controls seed-controls" autocomplete="off" onsubmit="return false">
+      <form id="seed-controls" class="controls seed-controls" autocomplete="off" onsubmit="return false" hidden>
         <div class="preset-strip seed-intro">
           <p class="seed-intro-text">Seeds define only each node's EigenTrust pre-trust: honest nodes draw from a few global seed identities, random local friends, and a few honest→Sybil seeds. The links and actual local-trust weights come from service observations of routing-table/ping peers, not from seeds (or any IP mapping). Defaults keep equal-quality snapshot observations; Sybil nodes seed no one and rate observed Sybil peers at maximum 1.00. The controls below can make Sybils late or inconsistent, give honest nodes long observation memory, and bias honest observation slots toward established honest peers. EigenTrust then runs per observer; the layout settles once per change.</p>
           <p id="seed-summary" class="preset-note"></p>
@@ -299,6 +316,23 @@
             <span class="field-title">Global seed identities</span>
             <div id="seed-global-list" class="protocol-seed-list"></div>
           </div>
+        </div>
+
+        <div class="preset-strip maturity-strip">
+          <div class="preset-field">
+            <span class="field-title">Maturity preset</span>
+            <div class="preset-tabs" role="radiogroup" aria-label="DHT maturity preset">
+              <label class="preset-tab" title="Scale seed pre-trust, preconfigured-seed retention, local friend seeds, and reciprocity from the honest node count as a DHT maturity proxy (H=10 early → H=2,000 mature). Reapplies automatically when honest nodes changes while active.">
+                <input type="radio" name="seed-maturity-preset" value="maturity">
+                <span>Maturity curve</span>
+              </label>
+              <label class="preset-tab" title="Manual seed pre-trust and connection parameters; editing a maturity-controlled slider switches back here.">
+                <input type="radio" name="seed-maturity-preset" value="custom" checked>
+                <span>Custom</span>
+              </label>
+            </div>
+          </div>
+          <p id="seed-maturity-note" class="preset-note"></p>
         </div>
 
         <label class="control" title="Number of honest observer nodes in the network (up to 2,000; large networks with subjective seeds take longer to recompute).">
@@ -434,11 +468,11 @@
             <span><i class="legend-dot sybil"></i>Sybil (pretending honest)</span>
             <span><i class="legend-seed"></i>selected node's seeds</span>
             <span title="Node size and opacity show EigenTrust score relative to the strongest node: larger and more opaque = strongly trusted, small and faint = unreached or below the support cutoff. With a node selected, it uses that node's personalized view; with none selected, it uses the average across honest observers."><i class="legend-dot opacity-key"></i><span id="legend-score-key">size &amp; opacity = EigenTrust score</span></span>
-            <span id="legend-obs-honest" title="Curved lines are service-observation local trust links between routing-table/ping peers; width and opacity scale with normalized local trust share. Select a node to highlight its outgoing links and show seed rings."><i class="legend-line one-way"></i><span id="legend-honest-edge">honest observation</span></span>
-            <span id="legend-obs-sybil" title="Curved lines are service-observation local trust links between routing-table/ping peers; Sybil nodes rate observed Sybil peers at max 1.00. Select a node to highlight its outgoing links."><i class="legend-line sybil"></i><span id="legend-sybil-edge">Sybil observation / max</span></span>
+            <span id="legend-obs-honest" title="Curved arrows are explicit-trust links chosen by users (hub/spoke and peer trust). Width and opacity scale with trust weight. Select a node to highlight incoming and outgoing trust."><i class="legend-line one-way"></i><span id="legend-honest-edge">honest local trust</span></span>
+            <span id="legend-obs-sybil" title="Curved arrows are explicit-trust links from Sybil identities; Sybils spend trust only inside their own cluster. Select a node to highlight incoming and outgoing trust."><i class="legend-line sybil"></i><span id="legend-sybil-edge">Sybil local trust</span></span>
             <span id="legend-seed-edge" hidden title="Seed view shows pre-trust pointers: each node points to the peers in its seed set (global seeds, local friends, and honest→Sybil seeds). Sybil nodes seed no one."><i class="legend-line seed"></i>seed pointer (pre-trust)</span>
           </div>
-          <div id="edge-view-field" class="edge-view-switch" role="radiogroup" aria-label="Displayed links">
+          <div id="edge-view-field" class="edge-view-switch" role="radiogroup" aria-label="Displayed links" hidden>
             <span class="field-title">Links</span>
             <div class="preset-tabs">
               <label class="preset-tab" title="Show local-trust observation links from routing-table / ping peers (default).">
@@ -466,6 +500,7 @@
 
         <div class="canvas-shell">
           <canvas id="trust-canvas" tabindex="0" aria-label="Seeded local trust network">Your browser does not support canvas.</canvas>
+          <button type="button" id="tidy-layout" class="canvas-tool" title="Scatter the nodes again and let the force layout settle.">Tidy layout</button>
         </div>
       </section>
 
@@ -481,8 +516,8 @@
 
         <article class="panel quality-panel" aria-label="Solution quality at a glance">
           <div class="panel-head-row">
-            <h2 id="quality-heading">Seed + observation outcome</h2>
-            <div id="dominance-presets" class="dominance-presets" aria-label="Sybil dominance stress presets">
+            <h2 id="quality-heading">Solution quality at a glance</h2>
+            <div id="dominance-presets" class="dominance-presets" aria-label="Sybil dominance stress presets" hidden>
               <span class="field-title">Stress ratio</span>
               <button type="button" class="mini-btn dominance-btn" data-mult="1" title="Set Sybil multiplier to ×1">×1</button>
               <button type="button" class="mini-btn dominance-btn" data-mult="5" title="Set Sybil multiplier to ×5">×5</button>
@@ -520,7 +555,7 @@
                   <option value="eclipse">Attack model · Eclipse occupied buckets</option>
                 </select>
               </label>
-              <label class="routing-k-row" title="DHT K: bucket capacity and small-network threshold. When N-1 <= K every node trusts every other node; above that each node's local trust degree follows a normal distribution around log2(N).">
+              <label class="routing-k-row" title="DHT K: routing-table bucket capacity and open-observation small-network threshold. When N-1 <= K, open observations include every peer; explicit-trust topology always follows the hub, reciprocity, and infiltration controls.">
                 <span>K / bucket</span>
                 <input id="bucket-k" type="range" min="1" max="64" step="1" value="20">
                 <output id="bucket-k-out" for="bucket-k">20</output>

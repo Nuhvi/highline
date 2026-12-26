@@ -40,6 +40,7 @@
   const HONEST_TRUST_COLOR = "rgba(47, 125, 79, 0.9)";
   const SYBIL_TRUST_COLOR = "rgba(180, 35, 35, 0.85)";
   const SEED_COLOR = "rgba(109, 75, 184, 0.92)";
+  const NODE_SURFACE = "#fbfaf7";
   const INK = "#171713";
 
   const POLICY_ORDER = ["protocol-only", "protocol-extra", "disjoint", "none"];
@@ -139,6 +140,10 @@
     presetInputs: Array.from(
       document.querySelectorAll('input[name="policy-preset"]'),
     ),
+    explorerMaturityInputs: Array.from(
+      document.querySelectorAll('input[name="explorer-maturity-preset"]'),
+    ),
+    explorerMaturityNote: document.getElementById("explorer-maturity-note"),
     presetStrip: document.querySelector(".preset-strip"),
     presetNote: document.getElementById("policy-note"),
     protocolSeedList: document.getElementById("protocol-seed-list"),
@@ -206,6 +211,10 @@
     seedHonestBias: document.getElementById("seed-honest-bias"),
     seedHonestBiasOut: document.getElementById("seed-honest-bias-out"),
     seedPresetBtns: Array.from(document.querySelectorAll(".seed-preset-btn")),
+    seedMaturityInputs: Array.from(
+      document.querySelectorAll('input[name="seed-maturity-preset"]'),
+    ),
+    seedMaturityNote: document.getElementById("seed-maturity-note"),
     seedGlobalList: document.getElementById("seed-global-list"),
     seedSummary: document.getElementById("seed-summary"),
     legendHonestEdge: document.getElementById("legend-honest-edge"),
@@ -227,6 +236,7 @@
     dominancePresets: document.getElementById("dominance-presets"),
     dominanceBtns: Array.from(document.querySelectorAll(".dominance-btn")),
     brandSubtitle: document.getElementById("brand-subtitle"),
+    tidyLayout: document.getElementById("tidy-layout"),
   };
 
   const ctx = ui.canvas.getContext("2d");
@@ -236,7 +246,7 @@
 
   let idCache = { key: "", ids: [] };
   const state = {
-    view: "seeds",
+    view: "explorer",
     settings: null,
     graph: null,
     allIds: [],
@@ -247,6 +257,7 @@
     honestPositions: [],
     sybilPositions: [],
     selected: null,
+    hoverGlobal: null,
     graphVersion: 0,
     rawSolveCache: new Map(),
     resultCache: new Map(),
@@ -270,8 +281,13 @@
     },
     seedRenderCache: null,
     seedPreTrustCache: null,
+    explorerIncidentCache: null,
     seedEdgeView: "observed",
+    maturityActive: { explorer: false, seeds: false },
   };
+
+  let seedDrag = null;
+  let suppressCanvasClickUntil = 0;
 
   // ---------- deterministic randomness ----------
 
@@ -358,6 +374,118 @@
     if (pct < 0.1) return `${pct.toFixed(2)}%`;
     if (pct < 1) return `${pct.toFixed(1)}%`;
     return `${Math.round(pct * 10) / 10}%`;
+  }
+
+  function maturityProfile(honest) {
+    const raw = Number(honest);
+    const H = clamp(
+      Math.round(Number.isFinite(raw) ? raw : 120),
+      HONEST_MIN,
+      HONEST_MAX,
+    );
+    const t = clamp(
+      Math.log(H / HONEST_MIN) / Math.log(HONEST_MAX / HONEST_MIN),
+      0,
+      1,
+    );
+    const pct = (value) => clamp(Math.round(value), 0, 100);
+    const n = pct(5 * t);
+    const d = pct(5 + 20 * t);
+    const pe = pct(10 + 30 * t);
+    const po = clamp(100 - n - d - pe, 0, 100);
+    const reciprocityPct = pct(50 + 35 * t);
+    const seed = {
+      globalSeedCount: 3,
+      globalDropPct: pct(5 + 25 * t),
+      friendMean: clamp(Math.round(1 + 6 * t), 0, 20),
+      reciprocityPct,
+    };
+    const explorer = {
+      protocolSeedCount: 3,
+      extraSeedCount: clamp(Math.round(1 + 4 * t), 1, 10),
+      po,
+      pe,
+      d,
+      n,
+      hubPct: pct(80 - 55 * t),
+      reciprocityPct,
+    };
+    return { H, t, seed, explorer };
+  }
+
+  function maturityMatches(view, settings) {
+    const p = maturityProfile(settings.honest);
+    if (view === "explorer") {
+      return (
+        settings.protocolSeedCount === p.explorer.protocolSeedCount &&
+        settings.extraSeedCount === p.explorer.extraSeedCount &&
+        settings.po === p.explorer.po &&
+        settings.pe === p.explorer.pe &&
+        settings.d === p.explorer.d &&
+        settings.n === p.explorer.n &&
+        settings.hubPct === p.explorer.hubPct &&
+        settings.reciprocityPct === p.explorer.reciprocityPct
+      );
+    }
+    return (
+      settings.globalSeedCount === p.seed.globalSeedCount &&
+      settings.globalDropPct === p.seed.globalDropPct &&
+      settings.friendMean === p.seed.friendMean &&
+      settings.reciprocityPct === p.seed.reciprocityPct
+    );
+  }
+
+  function maturityNoteText(view, settings, active) {
+    if (!active) {
+      return "Maps honest node count (DHT maturity proxy) to seed pre-trust and node connections. Select Maturity curve to apply; editing a maturity-controlled slider switches back to Custom.";
+    }
+    const p = maturityProfile(settings.honest);
+    const base = `Maturity H=${formatCount(p.H)} (t=${p.t.toFixed(2)})`;
+    if (view === "explorer") {
+      return `${base}: ${p.explorer.protocolSeedCount} protocol seeds · ${p.explorer.extraSeedCount} own seeds · policy ${p.explorer.po}% protocol-only / ${p.explorer.pe}% protocol+extra / ${p.explorer.d}% disjoint / ${p.explorer.n}% none · ${p.explorer.hubPct}% hub-and-spoke · ${p.explorer.reciprocityPct}% two-way.`;
+    }
+    const retained =
+      p.seed.globalSeedCount * (1 - p.seed.globalDropPct / 100);
+    return `${base}: ${p.seed.globalSeedCount} global seeds · ${p.seed.globalDropPct}% drop each (≈${retained.toFixed(2)} retained) · ${p.seed.friendMean} local friends/node · ${p.seed.reciprocityPct}% friend reciprocity.`;
+  }
+
+  function syncMaturityChrome(view, settings) {
+    const active =
+      !!state.maturityActive[view] && maturityMatches(view, settings);
+    if (state.maturityActive[view] && !active) {
+      state.maturityActive[view] = false;
+    }
+    const inputs =
+      view === "explorer" ? ui.explorerMaturityInputs : ui.seedMaturityInputs;
+    for (const input of inputs) {
+      input.checked = input.value === (active ? "maturity" : "custom");
+    }
+    const note =
+      view === "explorer" ? ui.explorerMaturityNote : ui.seedMaturityNote;
+    if (note) note.textContent = maturityNoteText(view, settings, active);
+  }
+
+  function applyMaturityProfile(view, honestRaw) {
+    const p = maturityProfile(honestRaw);
+    if (view === "explorer") {
+      ui.protocolSeeds.value = String(p.explorer.protocolSeedCount);
+      ui.extraSeeds.value = String(p.explorer.extraSeedCount);
+      ui.po.value = String(p.explorer.po);
+      ui.pe.value = String(p.explorer.pe);
+      ui.d.value = String(p.explorer.d);
+      ui.n.value = String(p.explorer.n);
+      ui.hub.value = String(p.explorer.hubPct);
+      ui.reciprocity.value = String(p.explorer.reciprocityPct);
+    } else {
+      ui.seedGlobalCount.value = String(p.seed.globalSeedCount);
+      ui.seedGlobalDrop.value = String(p.seed.globalDropPct);
+      ui.seedFriends.value = String(p.seed.friendMean);
+      ui.seedReciprocity.value = String(p.seed.reciprocityPct);
+    }
+  }
+
+  function markMaturityCustom(view) {
+    state.maturityActive[view] = false;
   }
 
   function padHonest(index) {
@@ -981,6 +1109,7 @@
   }
 
   function matchingPreset(settings) {
+    if (state.maturityActive.explorer) return "custom";
     for (const key of Object.keys(PRESETS)) {
       const p = PRESETS[key];
       if (
@@ -1046,14 +1175,10 @@
 
   function pickTrustHubs(H, protocolSeeds) {
     if (H <= 0) return [];
-    const minByDegree = Math.min(4, Math.floor(Math.max(0, H - 1) / 2));
     const seedSet = new Set(
       (protocolSeeds || []).filter((seed) => seed >= 0 && seed < H),
     );
-    const baseCount = Math.min(
-      H,
-      Math.max(1, Math.round(H * 0.1), minByDegree),
-    );
+    const baseCount = Math.min(H, Math.max(1, Math.round(H * 0.1)));
     const count = Math.min(H, Math.max(baseCount, seedSet.size));
     const rng = makeRng(["trust-hubs", SEED, H]);
     const ids = Array.from({ length: H }, (_, i) => i);
@@ -1145,6 +1270,74 @@
         return true;
       }
       return false;
+    }
+
+    if (hubMix >= 0.9999) {
+      const addHubMutualPair = () => {
+        const options = [];
+        for (let a = 0; a < H; a++) {
+          for (let b = a + 1; b < H; b++) {
+            if ((!hubFlag[a] && !hubFlag[b]) || adj[a][b] || adj[b][a]) {
+              continue;
+            }
+            options.push([a, b]);
+          }
+        }
+        if (options.length === 0) return false;
+        const [a, b] = options[Math.floor(rng() * options.length)];
+        adj[a][b] = 1;
+        adj[b][a] = 1;
+        return true;
+      };
+      const addHubSingle = () => {
+        const options = [];
+        for (let a = 0; a < H; a++) {
+          for (const b of hubIds) {
+            if (a === b || adj[a][b] || adj[b][a]) continue;
+            options.push([a, b]);
+          }
+        }
+        if (options.length === 0) return false;
+        const [a, b] = options[Math.floor(rng() * options.length)];
+        adj[a][b] = 1;
+        return true;
+      };
+      // Hub-only: mutual pairs touch a hub; single trust arrows target hubs.
+      let hubPairsAdded = 0;
+      while (hubPairsAdded < mutualPairs) {
+        if (!addHubMutualPair()) break;
+        hubPairsAdded++;
+      }
+      let hubSinglesAdded = 0;
+      while (hubSinglesAdded < singlesTotal) {
+        if (!addHubSingle()) break;
+        hubSinglesAdded++;
+      }
+      // Every non-hub should trust at least one hub. A lone hub may keep
+      // out-degree zero: a pure star of spoke->hub arrows has no reverse edge
+      // that would violate 0% reciprocity.
+      for (;;) {
+        const outDegree = new Uint16Array(H);
+        for (let u = 0; u < H; u++) {
+          for (let v = 0; v < H; v++) if (adj[u][v]) outDegree[u]++;
+        }
+        let repaired = false;
+        for (let u = 0; u < H; u++) {
+          if (outDegree[u] > 0 || (hubFlag[u] && hubIds.length === 1)) {
+            continue;
+          }
+          for (const v of hubIds) {
+            if (u === v || adj[u][v] || adj[v][u]) continue;
+            if (!hubFlag[u] && !hubFlag[v]) continue;
+            adj[u][v] = 1;
+            repaired = true;
+            break;
+          }
+          if (repaired) break;
+        }
+        if (!repaired) break;
+      }
+      return adj;
     }
 
     let pairsAdded = 0;
@@ -1295,11 +1488,8 @@
     const mode = settings.mode;
     const useTrust = mode !== "open";
     const useOpen = mode !== "trust";
-    const completeTrust = N - 1 <= K;
     const completeObs = N - 1 <= K;
-    const meanTrustDegree = completeTrust
-      ? N - 1
-      : Math.max(1, Math.log2(Math.max(2, N)));
+    const meanTrustDegree = Math.max(1, Math.log2(Math.max(2, N)));
     const meanObsDegree = completeObs
       ? N - 1
       : Math.max(1, Math.log2(Math.max(2, N)));
@@ -1336,41 +1526,32 @@
     if (useTrust) {
       const inf = S > 0 ? settings.infiltrationPct / 100 : 0;
       const hubs = pickTrustHubs(H, protocolSeeds);
-      if (completeTrust) {
-        for (let u = 0; u < H; u++) {
-          for (let v = 0; v < H; v++) {
-            if (u === v) continue;
-            addTrust(u, v, normal(honestRng, 0.8, 0.12));
-          }
-        }
-      } else {
-        const baseHonestDegree = Math.min(
-          Math.max(0, H - 1),
-          Math.round(meanTrustDegree * (1 - inf)),
-        );
-        const hubMix = settings.hubPct / 100;
-        const honestDegree =
-          hubs.length > 0
-            ? Math.max(
-                1,
-                Math.round(
-                  baseHonestDegree * (1 - hubMix) +
-                    Math.min(baseHonestDegree, hubs.length) * hubMix,
-                ),
-              )
-            : baseHonestDegree;
-        const adj = buildHonestAdjacency(
-          H,
-          honestDegree,
-          settings.reciprocityPct / 100,
-          hubMix,
-          hubs,
-          honestRng,
-        );
-        for (let u = 0; u < H; u++) {
-          for (let v = 0; v < H; v++) {
-            if (adj[u][v]) addTrust(u, v, normal(honestRng, 0.8, 0.12));
-          }
+      const baseHonestDegree = Math.min(
+        Math.max(0, H - 1),
+        Math.round(meanTrustDegree * (1 - inf)),
+      );
+      const hubMix = settings.hubPct / 100;
+      const honestDegree =
+        hubs.length > 0
+          ? Math.max(
+              1,
+              Math.round(
+                baseHonestDegree * (1 - hubMix) +
+                  Math.min(baseHonestDegree, hubs.length) * hubMix,
+              ),
+            )
+          : baseHonestDegree;
+      const adj = buildHonestAdjacency(
+        H,
+        honestDegree,
+        settings.reciprocityPct / 100,
+        hubMix,
+        hubs,
+        honestRng,
+      );
+      for (let u = 0; u < H; u++) {
+        for (let v = 0; v < H; v++) {
+          if (adj[u][v]) addTrust(u, v, normal(honestRng, 0.8, 0.12));
         }
       }
       if (S > 0 && inf > 0) {
@@ -1404,13 +1585,6 @@
       // explicit trust stays inside the Sybil cluster.
       if (S > 1) {
         for (let u = H; u < N; u++) {
-          if (completeTrust) {
-            for (let v = H; v < N; v++) {
-              if (v === u) continue;
-              addTrust(u, v, normal(sybilRng, 0.85, 0.1));
-            }
-            continue;
-          }
           const deg = Math.min(
             S - 1,
             sampleDegree(sybilRng, meanTrustDegree, N - 1),
@@ -1543,7 +1717,6 @@
       N,
       K,
       mode,
-      complete: mode === "open" ? completeObs : completeTrust,
       meanDegree: mode === "open" ? meanObsDegree : meanTrustDegree,
       outList,
       outSum,
@@ -2557,6 +2730,7 @@
       settings.minSupportPct === 0
         ? "0% · all positive"
         : `${settings.minSupportPct}% of max`;
+    syncMaturityChrome("seeds", settings);
   }
 
   function syncControlOutputs(settings) {
@@ -2642,15 +2816,17 @@
     const showTrustTopology = settings.mode !== "open";
     ui.topologyPresetField.hidden = !showTrustTopology;
     let topologyPresetKey = "custom";
-    for (const key of Object.keys(TOPOLOGY_PRESETS)) {
-      const p = TOPOLOGY_PRESETS[key];
-      if (
-        settings.hubPct === p.hubPct &&
-        settings.reciprocityPct === p.reciprocityPct &&
-        settings.infiltrationPct === p.infiltrationPct
-      ) {
-        topologyPresetKey = key;
-        break;
+    if (!state.maturityActive.explorer) {
+      for (const key of Object.keys(TOPOLOGY_PRESETS)) {
+        const p = TOPOLOGY_PRESETS[key];
+        if (
+          settings.hubPct === p.hubPct &&
+          settings.reciprocityPct === p.reciprocityPct &&
+          settings.infiltrationPct === p.infiltrationPct
+        ) {
+          topologyPresetKey = key;
+          break;
+        }
       }
     }
     for (const input of ui.topologyPresetInputs) {
@@ -2673,6 +2849,7 @@
       presetKey === "custom"
         ? "Manual seed-policy mix."
         : PRESETS[presetKey].note;
+    syncMaturityChrome("explorer", settings);
   }
 
   // ---------- geometry and rendering ----------
@@ -3040,6 +3217,103 @@
     return { honest, sybil, maxWeight, base };
   }
 
+  function computeExplorerRadii(geo, weights) {
+    const graph = state.graph;
+    const H = graph.H;
+    const S = graph.S;
+    const N = graph.N;
+    let maxWeight = 0;
+    for (let j = 0; j < N; j++) {
+      if (weights[j] > maxWeight) maxWeight = weights[j];
+    }
+    if (!(maxWeight > 0)) maxWeight = 1;
+    const area = Math.max(1, geo.plotRect.w * geo.plotRect.h);
+    const base = clamp(0.2 * Math.sqrt(area / Math.max(1, N)), 1.8, 16);
+    const honest = new Float32Array(H);
+    const sybil = new Float32Array(S);
+    for (let i = 0; i < H; i++) {
+      const share = clamp(weights[i] / maxWeight, 0, 1);
+      honest[i] = base * (0.38 + 1.45 * Math.sqrt(share));
+    }
+    for (let i = 0; i < S; i++) {
+      const share = clamp(weights[H + i] / maxWeight, 0, 1);
+      sybil[i] = base * (0.38 + 1.45 * Math.sqrt(share));
+    }
+    return { honest, sybil, maxWeight, base };
+  }
+
+  function syncRadiiForCanvas(geo, weights, advance) {
+    const target =
+      state.view === "explorer"
+        ? computeExplorerRadii(geo, weights)
+        : computeSeedRadii(geo, weights);
+    const sim = state.seedSim;
+    const animatable =
+      !sim.reducedMotion &&
+      state.graph &&
+      state.graph.N <= SEED_FORCE_MAX_TOTAL;
+    let radii = sim.radii;
+    const invalid =
+      !radii ||
+      !radii.honest ||
+      !radii.sybil ||
+      radii.view !== state.view ||
+      radii.honest.length !== target.honest.length ||
+      radii.sybil.length !== target.sybil.length;
+    if (!animatable) {
+      if (invalid) {
+        radii = {
+          view: state.view,
+          honest: target.honest.slice(),
+          sybil: target.sybil.slice(),
+          maxWeight: target.maxWeight,
+          base: target.base,
+        };
+        sim.radii = radii;
+      } else {
+        radii.honest.set(target.honest);
+        radii.sybil.set(target.sybil);
+        radii.maxWeight = target.maxWeight;
+        radii.base = target.base;
+      }
+      return { radii, settled: true };
+    }
+    if (invalid) {
+      radii = {
+        view: state.view,
+        honest: target.honest.slice(),
+        sybil: target.sybil.slice(),
+        maxWeight: target.maxWeight,
+        base: target.base,
+      };
+      sim.radii = radii;
+      return { radii, settled: true };
+    }
+    if (!advance) return { radii, settled: false };
+    let settled = true;
+    const ease = (cur, want) => {
+      for (let i = 0; i < want.length; i++) {
+        const diff = want[i] - cur[i];
+        if (Math.abs(diff) <= 0.04) {
+          if (cur[i] !== want[i]) cur[i] = want[i];
+          continue;
+        }
+        const next = cur[i] + diff * 0.18;
+        if (Math.abs(want[i] - next) <= 0.04) {
+          cur[i] = want[i];
+        } else {
+          cur[i] = next;
+          settled = false;
+        }
+      }
+    };
+    ease(radii.honest, target.honest);
+    ease(radii.sybil, target.sybil);
+    radii.maxWeight = target.maxWeight;
+    radii.base = target.base;
+    return { radii, settled };
+  }
+
   function seedRadiusForGlobal(global, radii) {
     const H = state.settings.honest;
     return global < H ? radii.honest[global] : radii.sybil[global - H];
@@ -3058,6 +3332,7 @@
     let maxShare = 0;
     const raw = { honest: [], sybil: [] };
     const forceLinks = [];
+    const explorerLinks = [];
     const pairSeen = new Set();
     const buildLinks = N <= SEED_FORCE_MAX_TOTAL;
     for (let u = 0; u < N; u++) {
@@ -3068,7 +3343,7 @@
       for (const e of graph.outList[u]) {
         const share = e.weight / sum;
         if (share > maxShare) maxShare = share;
-        list.push({ u, v: e.to, share });
+        list.push({ u, v: e.to, share, weight: e.weight });
         if (buildLinks) {
           const a = Math.min(u, e.to);
           const b = Math.max(u, e.to);
@@ -3077,6 +3352,7 @@
             pairSeen.add(keyPair);
             forceLinks.push([a, b]);
           }
+          explorerLinks.push({ a: u, b: e.to, weight: e.weight });
         }
       }
     }
@@ -3093,6 +3369,8 @@
       return chosen.map((item) => ({
         u: item.u,
         v: item.v,
+        share: item.share,
+        weight: item.weight,
         strength: clamp(item.share / maxShare, 0, 1),
       }));
     };
@@ -3102,6 +3380,7 @@
       honest: prepare(raw.honest),
       sybil: prepare(raw.sybil),
       forceLinks,
+      explorerLinks,
     };
     state.seedRenderCache = info;
     return info;
@@ -3239,6 +3518,7 @@
     }
     const radiusOf = (i) =>
       i < H ? radii.honest[i] : radii.sybil[i - H];
+    const dragged = seedDrag ? seedDrag.global : -1;
     const springLength = clamp(
       Math.sqrt((w * h) / Math.max(1, N)) * 1.18,
       22,
@@ -3285,6 +3565,11 @@
     const cx = plot.x + w * 0.5;
     const cy = plot.y + h * 0.5;
     for (let i = 0; i < N; i++) {
+      if (i === dragged) {
+        vx[i] = 0;
+        vy[i] = 0;
+        continue;
+      }
       vx[i] += (cx - x[i]) * 0.0009;
       vy[i] += (cy - y[i]) * 0.0012;
       x[i] += clamp(vx[i] * heat, -24, 24);
@@ -3308,16 +3593,173 @@
           dy = Math.sin(angle);
           d = 1;
         }
-        const push = (minD - d) * 0.5;
+        const gap = minD - d;
         const ux = dx / d;
         const uy = dy / d;
-        x[i] += ux * push;
-        y[i] += uy * push;
-        x[j] -= ux * push;
-        y[j] -= uy * push;
+        if (i === dragged) {
+          x[j] -= ux * gap;
+          y[j] -= uy * gap;
+        } else if (j === dragged) {
+          x[i] += ux * gap;
+          y[i] += uy * gap;
+        } else {
+          const push = gap * 0.5;
+          x[i] += ux * push;
+          y[i] += uy * push;
+          x[j] -= ux * push;
+          y[j] -= uy * push;
+        }
       }
     }
     for (let i = 0; i < N; i++) {
+      if (i === dragged) continue;
+      const margin = radiusOf(i) + 3;
+      const minX = plot.x + margin;
+      const maxX = Math.max(minX, plot.x + w - margin);
+      const minY = plot.y + margin;
+      const maxY = Math.max(minY, plot.y + h - margin);
+      x[i] = clamp(x[i], minX, maxX);
+      y[i] = clamp(y[i], minY, maxY);
+      const pos =
+        i < H ? state.honestPositions[i] : state.sybilPositions[i - H];
+      pos.x = clamp((x[i] - plot.x) / w, 0, 1);
+      pos.y = clamp((y[i] - plot.y) / h, 0, 1);
+    }
+    sim.heat *= 0.985;
+  }
+
+  function stepExplorerForce(geo, radii, weights) {
+    const graph = state.graph;
+    const sim = state.seedSim;
+    const heat = clamp(sim.heat, 0, 1);
+    if (!(heat > 0)) return;
+    const N = graph.N;
+    if (N <= 1 || N > SEED_FORCE_MAX_TOTAL) return;
+    const H = graph.H;
+    const plot = geo.plotRect;
+    const w = plot.w;
+    const h = plot.h;
+    const buf = ensureSeedBuffer(N);
+    const x = buf.x;
+    const y = buf.y;
+    const vx = buf.vx;
+    const vy = buf.vy;
+    for (let i = 0; i < N; i++) {
+      const pos =
+        i < H ? state.honestPositions[i] : state.sybilPositions[i - H];
+      x[i] = plot.x + pos.x * w;
+      y[i] = plot.y + pos.y * h;
+    }
+    const radiusOf = (i) =>
+      i < H ? radii.honest[i] : radii.sybil[i - H];
+    const dragged = seedDrag ? seedDrag.global : -1;
+    let maxWeight = 0;
+    for (let i = 0; i < N; i++) {
+      if (weights[i] > maxWeight) maxWeight = weights[i];
+    }
+    if (!(maxWeight > 0)) maxWeight = 1;
+    const springLength = clamp(Math.min(w, h) / 5, 90, 190);
+
+    // Long-range repulsion + radius-based collision spacing.
+    for (let i = 0; i < N; i++) {
+      const ra = radiusOf(i);
+      for (let j = i + 1; j < N; j++) {
+        let dx = x[i] - x[j];
+        let dy = y[i] - y[j];
+        let d2 = dx * dx + dy * dy;
+        if (d2 < 0.01) {
+          const angle = (i * 12.9898 + j * 78.233) * 0.017;
+          dx = Math.cos(angle) * 0.5;
+          dy = Math.sin(angle) * 0.5;
+          d2 = 0.25;
+        }
+        const minD = ra + radiusOf(j) + 10;
+        const d = Math.sqrt(d2);
+        const force =
+          ((springLength * springLength * 0.25 + minD * minD * 2) / d2) *
+          0.55;
+        const fx = (dx / d) * force;
+        const fy = (dy / d) * force;
+        vx[i] += fx;
+        vy[i] += fy;
+        vx[j] -= fx;
+        vy[j] -= fy;
+      }
+    }
+
+    // Trust-edge springs (each directed trust edge contributes).
+    const info = seedRenderInfo();
+    for (const edge of info.explorerLinks || []) {
+      const a = edge.a;
+      const b = edge.b;
+      const dx = x[b] - x[a];
+      const dy = y[b] - y[a];
+      const d = Math.hypot(dx, dy) || 1;
+      const f = (d - springLength) * 0.035;
+      const fx = (dx / d) * f;
+      const fy = (dy / d) * f;
+      vx[a] += fx;
+      vy[a] += fy;
+      vx[b] -= fx;
+      vy[b] -= fy;
+    }
+
+    // Center gravity, mildly stronger for high-trust nodes.
+    const cx = plot.x + w * 0.5;
+    const cy = plot.y + h * 0.5;
+    for (let i = 0; i < N; i++) {
+      if (i === dragged) {
+        vx[i] = 0;
+        vy[i] = 0;
+        continue;
+      }
+      const root = Math.sqrt(clamp(weights[i] / maxWeight, 0, 1));
+      const gx = 0.009 + 0.004 * root;
+      const gy = 0.011 + 0.006 * root;
+      vx[i] += (cx - x[i]) * gx;
+      vy[i] += (cy - y[i]) * gy;
+      x[i] += clamp(vx[i] * heat, -30, 30);
+      y[i] += clamp(vy[i] * heat, -30, 30);
+      vx[i] *= 0.55;
+      vy[i] *= 0.55;
+    }
+
+    // Hard collision relaxation so nodes do not overlap visually.
+    for (let i = 0; i < N; i++) {
+      const ri = radiusOf(i);
+      for (let j = i + 1; j < N; j++) {
+        const minD = ri + radiusOf(j) + 2;
+        let dx = x[i] - x[j];
+        let dy = y[i] - y[j];
+        let d2 = dx * dx + dy * dy;
+        if (d2 >= minD * minD) continue;
+        let d = Math.sqrt(d2);
+        if (d < 0.001) {
+          const angle = (i * 12.9898 + j * 78.233) * 0.017;
+          dx = Math.cos(angle);
+          dy = Math.sin(angle);
+          d = 1;
+        }
+        const gap = minD - d;
+        const ux = dx / d;
+        const uy = dy / d;
+        if (i === dragged) {
+          x[j] -= ux * gap;
+          y[j] -= uy * gap;
+        } else if (j === dragged) {
+          x[i] += ux * gap;
+          y[i] += uy * gap;
+        } else {
+          const push = gap * 0.5;
+          x[i] += ux * push;
+          y[i] += uy * push;
+          x[j] -= ux * push;
+          y[j] -= uy * push;
+        }
+      }
+    }
+    for (let i = 0; i < N; i++) {
+      if (i === dragged) continue;
       const margin = radiusOf(i) + 3;
       const minX = plot.x + margin;
       const maxX = Math.max(minX, plot.x + w - margin);
@@ -3343,7 +3785,7 @@
 
   function wakeSeedAnimation() {
     const sim = state.seedSim;
-    if (state.view !== "seeds" || !state.settings) return;
+    if (!state.settings) return;
     if (sim.reducedMotion || !seedForceAnyEligible()) return;
     if (sim.frame) return;
     sim.frame = requestAnimationFrame(tickSeeds);
@@ -3493,6 +3935,295 @@
     ctx.restore();
   }
 
+  function explorerIncidentEdges(global) {
+    const key = `${state.graphVersion}:${global}`;
+    if (
+      state.explorerIncidentCache &&
+      state.explorerIncidentCache.key === key
+    ) {
+      return state.explorerIncidentCache.edges;
+    }
+    const graph = state.graph;
+    const edges = [];
+    for (let u = 0; u < graph.N; u++) {
+      for (const e of graph.outList[u]) {
+        if (u === global || e.to === global) {
+          edges.push({ from: u, to: e.to, weight: e.weight });
+        }
+      }
+    }
+    state.explorerIncidentCache = { key, edges };
+    return edges;
+  }
+
+  function drawExplorerIncidentEdges(global, geo, radii, maxW) {
+    const graph = state.graph;
+    const H = graph.H;
+    const incident = explorerIncidentEdges(global);
+    if (incident.length === 0) return;
+    const from = seedPointForGlobal(global, geo);
+    const rFrom = seedRadiusForGlobal(global, radii);
+    ctx.save();
+    ctx.lineCap = "round";
+    // Draw incoming first, then outgoing, so focused trust edges read clearly.
+    for (let pass = 0; pass < 2; pass++) {
+      for (const e of incident) {
+        const outgoing = e.from === global;
+        if ((pass === 0) === outgoing) continue;
+        const a = outgoing ? from : seedPointForGlobal(e.from, geo);
+        const b = outgoing ? seedPointForGlobal(e.to, geo) : from;
+        const ra = outgoing ? rFrom : seedRadiusForGlobal(e.from, radii);
+        const rb = outgoing ? seedRadiusForGlobal(e.to, radii) : rFrom;
+        const g = curveGeometry(a, b, ra, rb);
+        if (!g) continue;
+        const strength = clamp(e.weight / maxW, 0, 1);
+        const color = e.from < H ? HONEST_TRUST_COLOR : SYBIL_TRUST_COLOR;
+        ctx.strokeStyle = color;
+        ctx.fillStyle = color;
+        ctx.globalAlpha = outgoing
+          ? 0.68 + 0.3 * strength
+          : 0.5 + 0.3 * strength;
+        ctx.lineWidth = outgoing
+          ? 1.0 + 1.6 * strength
+          : 0.8 + 1.2 * strength;
+        strokeCurve(g);
+        ctx.globalAlpha = outgoing
+          ? 0.78 + 0.22 * strength
+          : 0.58 + 0.25 * strength;
+        fillCurvedArrow(g, outgoing ? 4.8 + 2.4 * strength : 4.2 + 1.9 * strength);
+      }
+    }
+    ctx.restore();
+  }
+
+  function drawHoverOverlay(global, geo, radii) {
+    const pos = seedPointForGlobal(global, geo);
+    const radius = seedRadiusForGlobal(global, radii);
+    ctx.beginPath();
+    ctx.arc(pos.x, pos.y, Math.max(radius + 4, 6), 0, TAU);
+    ctx.strokeStyle = INK;
+    ctx.lineWidth = 1.4;
+    ctx.stroke();
+  }
+
+  // Explorer nodes are opaque discs (so edges never show through them) with
+  // opacity and size both tracking the current EigenTrust score view.
+  function drawExplorerNodes(geo, weights, radii) {
+    const settings = state.settings;
+    const graph = state.graph;
+    let maxWeight = 0;
+    for (let j = 0; j < graph.N; j++) {
+      if (weights[j] > maxWeight) maxWeight = weights[j];
+    }
+    if (!(maxWeight > 0)) maxWeight = 1;
+    const sides = [
+      {
+        count: settings.honest,
+        offset: 0,
+        color: "#2d5f8b",
+        radius: radii.honest,
+      },
+      {
+        count: settings.sybilCount,
+        offset: settings.honest,
+        color: "#b42323",
+        radius: radii.sybil,
+      },
+    ];
+    for (const side of sides) {
+      for (let i = 0; i < side.count; i++) {
+        const global = side.offset + i;
+        const p = seedPointForGlobal(global, geo);
+        const r = side.radius[i];
+        const share = clamp(weights[global] / maxWeight, 0, 1);
+        const alpha = 0.18 + 0.82 * Math.sqrt(share);
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, r, 0, TAU);
+        ctx.fillStyle = NODE_SURFACE;
+        ctx.fill();
+        ctx.globalAlpha = alpha;
+        ctx.fillStyle = side.color;
+        ctx.fill();
+        ctx.globalAlpha = 1;
+      }
+    }
+  }
+
+  function drawExplorerLabel(text, x, y, global, emphasis) {
+    const H = state.settings.honest;
+    ctx.lineWidth = 3.5;
+    ctx.lineJoin = "round";
+    ctx.strokeStyle = "rgba(251, 250, 247, 0.94)";
+    ctx.strokeText(text, x, y);
+    ctx.fillStyle =
+      emphasis > 0 ? INK : global < H ? "#2d5f8b" : "#b42323";
+    ctx.fillText(text, x, y);
+  }
+
+  function drawExplorerLabels(geo, weights, radii, selectedGlobal, hoverGlobal) {
+    const graph = state.graph;
+    const N = graph.N;
+    const order = Array.from({ length: N }, (_, i) => i);
+    order.sort((a, b) => weights[b] - weights[a] || a - b);
+    const limit = geo.w < 560 ? 6 : 11;
+    const candidates = [];
+    const byGlobal = new Map();
+    const push = (global, emphasis) => {
+      if (global == null) return;
+      const current = byGlobal.get(global);
+      if (current) {
+        current.emphasis = Math.max(current.emphasis, emphasis);
+        return;
+      }
+      const item = { global, emphasis };
+      byGlobal.set(global, item);
+      candidates.push(item);
+    };
+    const selectedSeeds =
+      selectedGlobal != null
+        ? (state.nodeSeeds[selectedGlobal] || []).slice(0, 40)
+        : [];
+    if (selectedGlobal != null) push(selectedGlobal, 2);
+    // Selected node and its seed labels stay highest priority.
+    for (const seed of selectedSeeds) push(seed, 0);
+    if (hoverGlobal != null) push(hoverGlobal, 1);
+    if (N <= 40) {
+      for (const g of order) push(g, 0);
+    } else if (selectedGlobal == null) {
+      for (let i = 0; i < Math.min(order.length, limit); i++) {
+        push(order[i], 0);
+      }
+    }
+
+    const placed = [];
+    const overlaps = (rect) => {
+      for (const other of placed) {
+        if (
+          rect.x < other.x + other.w &&
+          rect.x + rect.w > other.x &&
+          rect.y < other.y + other.h &&
+          rect.y + rect.h > other.y
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
+    ctx.save();
+    ctx.textAlign = "left";
+    ctx.textBaseline = "top";
+    for (const item of candidates) {
+      const global = item.global;
+      const emphasis = item.emphasis;
+      const p = seedPointForGlobal(global, geo);
+      const r = seedRadiusForGlobal(global, radii);
+      const label = nodeLabel(global);
+      ctx.font =
+        emphasis === 2
+          ? '700 11px ui-monospace, "SFMono-Regular", Menlo, monospace'
+          : '600 10.5px ui-monospace, "SFMono-Regular", Menlo, monospace';
+      const tw = ctx.measureText(label).width;
+      const lh = emphasis === 2 ? 12 : 11;
+      const spots = [
+        { x: p.x - tw / 2, y: p.y + r + 3 },
+        { x: p.x - tw / 2, y: p.y - r - 3 - lh },
+      ];
+      let spot = null;
+      for (const s of spots) {
+        if (s.x < 2 || s.y < 2 || s.x + tw > geo.w - 2 || s.y + lh > geo.h - 2) {
+          continue;
+        }
+        const rect = { x: s.x - 2, y: s.y - 1, w: tw + 4, h: lh + 2 };
+        if (!overlaps(rect)) {
+          spot = { x: s.x, y: s.y, rect };
+          break;
+        }
+      }
+      if (!spot) {
+        // Always keep the selected / hovered label; skip crowded rank labels.
+        if (emphasis === 0) continue;
+        const s = spots[0];
+        spot = {
+          x: s.x,
+          y: s.y,
+          rect: { x: s.x - 2, y: s.y - 1, w: tw + 4, h: lh + 2 },
+        };
+      }
+      placed.push(spot.rect);
+      drawExplorerLabel(label, spot.x, spot.y, global, emphasis);
+    }
+    ctx.restore();
+  }
+
+  // Explorer links are explicit-trust edges (or the selected mode's local-trust
+  // edges). They never use the seed lab's observation weights or seed view.
+  function renderExplorerCanvas(info, weights, radii) {
+    const settings = state.settings;
+    const geo = info.geo;
+    const width = info.width;
+    const height = info.height;
+    const selected = state.selected;
+    const selectedGlobal = selected
+      ? globalIndex(selected.side, selected.index)
+      : null;
+    const hoverGlobal = state.hoverGlobal;
+
+    const edgeInfo = seedRenderInfo();
+    const graph = state.graph;
+    const maxW = Math.max(0.001, graph.maxWeight);
+    const fade = selected ? 0.34 : 1;
+    const groups = [
+      { items: edgeInfo.honest, color: HONEST_TRUST_COLOR, base: 0.24 },
+      { items: edgeInfo.sybil, color: SYBIL_TRUST_COLOR, base: 0.2 },
+    ];
+    ctx.save();
+    ctx.lineCap = "round";
+    for (const group of groups) {
+      ctx.strokeStyle = group.color;
+      ctx.fillStyle = group.color;
+      for (const edge of group.items) {
+        if (
+          selectedGlobal != null &&
+          (edge.u === selectedGlobal || edge.v === selectedGlobal)
+        ) {
+          continue;
+        }
+        const from = seedPointForGlobal(edge.u, geo);
+        const to = seedPointForGlobal(edge.v, geo);
+        const rFrom = seedRadiusForGlobal(edge.u, radii);
+        const rTo = seedRadiusForGlobal(edge.v, radii);
+        const g = curveGeometry(from, to, rFrom, rTo);
+        if (!g) continue;
+        const strength = clamp(edge.weight / maxW, 0, 1);
+        ctx.globalAlpha = fade * group.base * (0.35 + 0.65 * strength);
+        ctx.lineWidth = 0.45 + 0.85 * strength;
+        strokeCurve(g);
+        ctx.globalAlpha = fade * group.base * (0.5 + 0.5 * strength);
+        fillCurvedArrow(g, 3.6 + 2.2 * strength);
+      }
+    }
+    ctx.restore();
+
+    if (selectedGlobal != null) {
+      drawExplorerIncidentEdges(selectedGlobal, geo, radii, maxW);
+    }
+    drawExplorerNodes(geo, weights, radii);
+    if (selected) {
+      const seeds = state.nodeSeeds[selectedGlobal] || [];
+      drawSeedRingsVariable(seeds, geo, radii);
+    }
+    if (
+      hoverGlobal != null &&
+      (!selected || selectedGlobal !== hoverGlobal)
+    ) {
+      drawHoverOverlay(hoverGlobal, geo, radii);
+    }
+    if (selected) {
+      drawSeedSelectionOverlay(selected, geo, radii);
+    }
+    drawExplorerLabels(geo, weights, radii, selectedGlobal, hoverGlobal);
+  }
+
   function renderSeedsCanvas(info, weights, radii) {
     const settings = state.settings;
     const geo = info.geo;
@@ -3502,20 +4233,27 @@
     const selectedGlobal = selected
       ? globalIndex(selected.side, selected.index)
       : null;
+    const seedsView = state.view === "seeds";
 
     if (settings.sybilCount === 0) {
       const centerX = width / 2;
-      const centerY = height - 34;
+      const centerY = height / 2;
       ctx.save();
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
       ctx.fillStyle = "rgba(95, 93, 85, 0.72)";
       ctx.font = '600 12px ui-monospace, "SFMono-Regular", Menlo, monospace';
-      ctx.fillText("No Sybil identities in this run", centerX, centerY);
+      if (seedsView) {
+        ctx.fillText("No Sybil identities in this run", centerX, centerY);
+      } else {
+        ctx.fillText("Sybil cluster is empty", centerX, centerY - 8);
+        ctx.font = '11px ui-monospace, "SFMono-Regular", Menlo, monospace';
+        ctx.fillText("Raise the Sybil multiplier to add nodes", centerX, centerY + 11);
+      }
       ctx.restore();
     }
 
-    if (state.seedEdgeView === "seed") {
+    if (seedsView && state.seedEdgeView === "seed") {
       const seedInfo = seedPreTrustInfo();
       const fade = selected ? 0.34 : 1;
       ctx.save();
@@ -3579,6 +4317,14 @@
 
     drawSeedNodes(geo, weights, radii);
 
+    if (
+      state.hoverGlobal != null &&
+      (!selected || selectedGlobal !== state.hoverGlobal)
+    ) {
+      drawSeedLabels([state.hoverGlobal], geo, radii);
+      drawHoverOverlay(state.hoverGlobal, geo, radii);
+    }
+
     if (selected) {
       const seeds = state.nodeSeeds[selectedGlobal] || [];
       drawSeedRingsVariable(seeds, geo, radii);
@@ -3592,109 +4338,51 @@
     const info = prepareSeedsCanvas();
     if (!info) return;
     const weights = seedScoreWeights();
-    const radii = computeSeedRadii(info.geo, weights);
+    const { radii } = syncRadiiForCanvas(info.geo, weights, false);
     state.seedSim.radii = radii;
     renderSeedsCanvas(info, weights, radii);
+  }
+
+  function drawExplorerCanvas() {
+    if (!state.settings) return;
+    const info = prepareSeedsCanvas();
+    if (!info) return;
+    const weights = seedScoreWeights();
+    const { radii } = syncRadiiForCanvas(info.geo, weights, false);
+    state.seedSim.radii = radii;
+    renderExplorerCanvas(info, weights, radii);
   }
 
   function tickSeeds() {
     const sim = state.seedSim;
     sim.frame = 0;
-    if (state.view !== "seeds" || !state.settings) return;
+    if (!state.settings) return;
     const info = prepareSeedsCanvas();
     if (!info) return;
     const weights = seedScoreWeights();
-    const radii = computeSeedRadii(info.geo, weights);
+    const { radii, settled } = syncRadiiForCanvas(info.geo, weights, true);
     sim.radii = radii;
     if (sim.heat > 0.02) {
-      stepSeedForce(info.geo, radii);
+      if (state.view === "explorer") {
+        stepExplorerForce(info.geo, radii, weights);
+      } else {
+        stepSeedForce(info.geo, radii);
+      }
     }
-    renderSeedsCanvas(info, weights, radii);
-    if (sim.heat > 0.02) {
+    if (state.view === "seeds") {
+      renderSeedsCanvas(info, weights, radii);
+    } else {
+      renderExplorerCanvas(info, weights, radii);
+    }
+    if (sim.heat > 0.02 || !settled) {
       sim.frame = requestAnimationFrame(tickSeeds);
     }
   }
 
   function draw() {
     if (!state.settings) return;
-    if (state.view === "seeds") {
-      drawSeeds();
-      return;
-    }
-    const rect = ui.canvas.getBoundingClientRect();
-    const width = Math.max(1, rect.width);
-    const height = Math.max(1, rect.height);
-    const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
-    const pixelWidth = Math.max(1, Math.round(width * dpr));
-    const pixelHeight = Math.max(1, Math.round(height * dpr));
-    if (ui.canvas.width !== pixelWidth || ui.canvas.height !== pixelHeight) {
-      ui.canvas.width = pixelWidth;
-      ui.canvas.height = pixelHeight;
-    }
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, width, height);
-    const geo = geometryFor(width, height);
-    ctx.fillStyle = "rgba(45, 95, 139, 0.045)";
-    ctx.fillRect(0, 0, width, geo.dividerY);
-    ctx.fillStyle = "rgba(180, 35, 35, 0.045)";
-    ctx.fillRect(0, geo.dividerY, width, Math.max(0, height - geo.dividerY));
-    ctx.strokeStyle = "rgba(23, 23, 19, 0.18)";
-    ctx.lineWidth = 1;
-    const dividerY = Math.round(geo.dividerY) + 0.5;
-    ctx.beginPath();
-    ctx.moveTo(0, dividerY);
-    ctx.lineTo(width, dividerY);
-    ctx.stroke();
-
-    if (state.settings.sybilCount === 0) {
-      const centerX = width / 2;
-      const centerY = geo.sybilRect.y + geo.sybilRect.h / 2;
-      ctx.save();
-      ctx.textAlign = "center";
-      ctx.textBaseline = "middle";
-      ctx.fillStyle = "rgba(95, 93, 85, 0.72)";
-      ctx.font = '600 12px ui-monospace, "SFMono-Regular", Menlo, monospace';
-      ctx.fillText("Sybil cluster is empty", centerX, centerY - 8);
-      ctx.font = '11px ui-monospace, "SFMono-Regular", Menlo, monospace';
-      ctx.fillText("Raise the Sybil multiplier to add nodes", centerX, centerY + 11);
-      ctx.restore();
-    }
-
-    const cacheKey = `${state.graphVersion}:${pixelWidth}x${pixelHeight}`;
-    if (edgeLayerKey !== cacheKey) {
-      renderBackgroundEdges(pixelWidth, pixelHeight, width, height, dpr, geo);
-      edgeLayerKey = cacheKey;
-    }
-    ctx.save();
-    ctx.globalAlpha = state.selected ? 0.24 : 1;
-    ctx.drawImage(edgeLayer, 0, 0, width, height);
-    ctx.restore();
-
-    const selected = state.selected;
-    const selectedGlobal = selected
-      ? globalIndex(selected.side, selected.index)
-      : null;
-    const scoreWeights = selected
-      ? weightsForNode(selectedGlobal).weights
-      : averageHonestWeights();
-    if (!selected) {
-      drawSideNodes("honest", geo, scoreWeights);
-      drawSideNodes("sybil", geo, scoreWeights);
-      return;
-    }
-    const global = selectedGlobal;
-    const seeds = state.nodeSeeds[global] || [];
-    drawSelectedNodeEdges(global, geo);
-    drawSideNodes("honest", geo, scoreWeights);
-    drawSideNodes("sybil", geo, scoreWeights);
-    if (seeds.length > 256) {
-      drawSeedRings(seeds.slice(0, 256), geo);
-      drawLabelsFor([global, ...seeds.slice(0, 12)], geo);
-    } else {
-      drawSeedRings(seeds, geo);
-      drawLabelsFor([global, ...seeds], geo);
-    }
-    drawSelectionOverlay(selected, geo);
+    if (state.view === "seeds") drawSeeds();
+    else drawExplorerCanvas();
   }
 
   // ---------- panels ----------
@@ -4495,7 +5183,7 @@
   }
 
   function renderRankingPanel() {
-    if (!state.settings || state.view !== "seeds") return;
+    if (!state.settings) return;
     const graph = state.graph;
     const H = graph.H;
     const N = graph.N;
@@ -4552,12 +5240,23 @@
     const maxWeight = shown.length
       ? Math.max(...shown.map((item) => item.weight))
       : 1;
-    const sybilShare = selected
-      ? raw.rawSybilMass /
-        Math.max(1e-12, raw.rawHonestMass + raw.rawSybilMass)
-      : getSeedAggregateStats().avgSybilShare;
+    let sybilShare = 0;
+    if (selected) {
+      sybilShare =
+        raw.rawSybilMass /
+        Math.max(1e-12, raw.rawHonestMass + raw.rawSybilMass);
+    } else {
+      let shareSum = 0;
+      for (let observer = 0; observer < H; observer++) {
+        const observerRaw = observerResults[observer].raw;
+        const total =
+          observerRaw.rawHonestMass + observerRaw.rawSybilMass;
+        if (total > 0) shareSum += observerRaw.rawSybilMass / total;
+      }
+      sybilShare = H > 0 ? shareSum / H : 0;
+    }
     let linkCount = graph.edgeCount;
-    if (state.seedEdgeView === "seed") {
+    if (state.view === "seeds" && state.seedEdgeView === "seed") {
       linkCount = 0;
       for (let i = 0; i < N; i++) {
         linkCount += (state.nodeSeeds[i] || []).length;
@@ -4613,14 +5312,16 @@
         </button>`;
       })
       .join("");
+    const observerWord =
+      state.view === "seeds" ? "honest observers" : "honest nodes";
     const viewLabel = selected
       ? `${nodeLabel(selectedGlobal)} personalized view`
-      : `Average across ${formatCount(H)} honest observers`;
+      : `Average across ${formatCount(H)} ${observerWord}`;
     const pinned = selected && shown.some((item) => item.pinnedRank != null);
     const spreadNote = selected
       ? "Single observer view — no cross-observer whisker."
       : H > 1
-        ? `Bar = mean relative score; whisker = ±95% CI across ${formatCount(H)} honest observers.`
+        ? `Bar = mean relative score; whisker = ±95% CI across ${formatCount(H)} ${observerWord}.`
         : "";
     ui.rankingNote.textContent =
       `${viewLabel} · top ${Math.min(topLimit, positive)} of ${formatCount(positive)} positive-weight peers${pinned ? ` · selected peer pinned below top ${topLimit}` : ""} · share is of raw trust mass. ${spreadNote} Click a row to inspect.`;
@@ -4835,6 +5536,7 @@
 
   function rebuildSeeds() {
     cancelScheduledUpdate();
+    resetCanvasInteraction();
     const settings = readSeedSettings();
     const graph = generateSeedGraph(settings);
     ensureIds(settings);
@@ -4954,6 +5656,7 @@
 
   function rebuild() {
     cancelScheduledUpdate();
+    resetCanvasInteraction();
     if (state.view === "seeds") {
       rebuildSeeds();
       return;
@@ -4973,9 +5676,29 @@
     state.nodePolicies = seedInfo.nodePolicies;
     state.policyCounts = seedInfo.policyCounts;
     renderProtocolSeedList();
-    state.honestPositions = makeLayout(settings.honest, "honest");
-    state.sybilPositions = makeLayout(settings.sybilCount, "sybil");
+    const sim = state.seedSim;
+    let layoutReset = false;
+    if (
+      !state.honestPositions ||
+      state.honestPositions.length !== settings.honest
+    ) {
+      state.honestPositions = makeLayout(settings.honest, "honest");
+      layoutReset = true;
+    }
+    if (
+      !state.sybilPositions ||
+      state.sybilPositions.length !== settings.sybilCount
+    ) {
+      state.sybilPositions = makeLayout(settings.sybilCount, "sybil");
+      layoutReset = true;
+    }
+    if (layoutReset && sim.buffer) {
+      sim.buffer.vx.fill(0);
+      sim.buffer.vy.fill(0);
+    }
     state.graphVersion++;
+    state.seedRenderCache = null;
+    state.seedPreTrustCache = null;
     clearSolveCaches();
     if (state.selected) {
       if (
@@ -4995,11 +5718,8 @@
           ? "0 Sybil identities"
           : `${formatCount(settings.sybilCount)} Sybil ${settings.sybilCount === 1 ? "identity" : "identities"} · ${settings.sybilArrivalPct}% late arrivals`;
     } else {
-      ui.honestPaneSub.textContent = `${formatCount(settings.honest)} nodes · explicit trust · hub ${settings.hubPct}% · ${settings.reciprocityPct}% two-way · ${settings.infiltrationPct}% Sybil · ${
-        graph.complete
-          ? `complete (N−1 ≤ K=${graph.K})`
-          : `degree ~${graph.meanDegree.toFixed(1)}`
-      }`;
+      const avgDegree = graph.edgeCount / Math.max(1, graph.N);
+      ui.honestPaneSub.textContent = `${formatCount(settings.honest)} nodes · explicit trust · hub ${settings.hubPct}% · ${settings.reciprocityPct}% two-way · ${settings.infiltrationPct}% Sybil · degree ~${avgDegree.toFixed(1)}`;
       ui.sybilPaneSub.textContent =
         settings.sybilCount === 0
           ? "0 Sybil identities"
@@ -5012,7 +5732,12 @@
     renderQualityPanel();
     renderSelection();
     renderRoutingPanel();
+    renderRankingPanel();
     draw();
+    sim.heat = Math.max(sim.heat, 0.9);
+    if (!sim.reducedMotion && seedForceAnyEligible()) {
+      wakeSeedAnimation();
+    }
   }
 
   function updateAlpha() {
@@ -5026,7 +5751,9 @@
     renderQualityPanel();
     renderSelection();
     renderRoutingPanel();
+    renderRankingPanel();
     draw();
+    wakeSeedAnimation();
   }
 
   function updateSeedAlpha() {
@@ -5045,6 +5772,7 @@
     renderRoutingPanel();
     renderRankingPanel();
     draw();
+    wakeSeedAnimation();
   }
 
   function updateMinSupport() {
@@ -5064,6 +5792,7 @@
     renderRoutingPanel();
     renderRankingPanel();
     draw();
+    wakeSeedAnimation();
   }
 
   function selectNode(side, index) {
@@ -5076,6 +5805,7 @@
     renderRoutingPanel();
     renderRankingPanel();
     draw();
+    wakeSeedAnimation();
   }
 
   function clearSelection() {
@@ -5086,9 +5816,11 @@
     renderRoutingPanel();
     renderRankingPanel();
     draw();
+    wakeSeedAnimation();
   }
 
-  function findSeedNodeAt(clientX, clientY) {
+  function findSeedGlobalAt(clientX, clientY) {
+    if (!state.settings || !state.graph) return null;
     const rect = ui.canvas.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return null;
     const x = clientX - rect.left;
@@ -5096,53 +5828,133 @@
     if (x < 0 || y < 0 || x > rect.width || y > rect.height) return null;
     const geo = seedGeometryFor(rect.width, rect.height);
     const radii = state.seedSim.radii;
-    const H = state.settings.honest;
     const N = state.graph.N;
     let best = null;
     let bestDistSq = Infinity;
     for (let g = 0; g < N; g++) {
       const p = seedPointForGlobal(g, geo);
-      const radius = radii ? seedRadiusForGlobal(g, radii) : 4;
-      const threshold = Math.max(radius + 4, 7);
+      let radius = 4;
+      if (radii && radii.honest && radii.sybil) {
+        const r = seedRadiusForGlobal(g, radii);
+        if (Number.isFinite(r)) radius = r;
+      }
+      const threshold = Math.max(radius, 12) + 4;
       const dx = p.x - x;
       const dy = p.y - y;
       const distSq = dx * dx + dy * dy;
       if (distSq <= threshold * threshold && distSq < bestDistSq) {
         bestDistSq = distSq;
-        best = g < H ? { side: "honest", index: g } : { side: "sybil", index: g - H };
+        best = g;
       }
     }
     return best;
   }
 
-  function findNodeAt(clientX, clientY) {
-    if (!state.settings) return null;
-    if (state.view === "seeds") return findSeedNodeAt(clientX, clientY);
-    const rect = ui.canvas.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return null;
-    const x = clientX - rect.left;
-    const y = clientY - rect.top;
-    if (x < 0 || y < 0 || x > rect.width || y > rect.height) return null;
-    const geo = geometryFor(rect.width, rect.height);
-    const side = y < geo.dividerY ? "honest" : "sybil";
-    const positions =
-      side === "honest" ? state.honestPositions : state.sybilPositions;
-    const radius = side === "honest" ? geo.honestRadius : geo.sybilRadius;
-    const threshold = Math.max(radius + 6, 11);
-    const thresholdSq = threshold * threshold;
-    let best = null;
-    let bestDistSq = Infinity;
-    for (let i = 0; i < positions.length; i++) {
-      const p = projectPoint(side, positions[i], geo);
-      const dx = p.x - x;
-      const dy = p.y - y;
-      const distSq = dx * dx + dy * dy;
-      if (distSq <= thresholdSq && distSq < bestDistSq) {
-        bestDistSq = distSq;
-        best = { side, index: i };
-      }
+  function resetCanvasInteraction() {
+    if (seedDrag && typeof ui.canvas.releasePointerCapture === "function") {
+      try {
+        ui.canvas.releasePointerCapture(seedDrag.pointerId);
+      } catch {}
     }
-    return best;
+    seedDrag = null;
+    state.hoverGlobal = null;
+    ui.canvas.style.cursor = "default";
+  }
+
+  function requestCanvasRedraw() {
+    const sim = state.seedSim;
+    if (sim.frame) return;
+    if (!sim.reducedMotion && sim.heat > 0.02 && seedForceAnyEligible()) {
+      wakeSeedAnimation();
+      return;
+    }
+    draw();
+  }
+
+  function moveDraggedNode(clientX, clientY) {
+    if (!seedDrag || !state.settings || !state.graph) return;
+    const rect = ui.canvas.getBoundingClientRect();
+    const geo = seedGeometryFor(rect.width, rect.height);
+    const plot = geo.plotRect;
+    const radii = state.seedSim.radii;
+    let radius = 4;
+    if (radii && radii.honest && radii.sybil) {
+      const r = seedRadiusForGlobal(seedDrag.global, radii);
+      if (Number.isFinite(r)) radius = r;
+    }
+    const margin = radius + 3;
+    const minX = plot.x + margin;
+    const maxX = Math.max(minX, plot.x + plot.w - margin);
+    const minY = plot.y + margin;
+    const maxY = Math.max(minY, plot.y + plot.h - margin);
+    const x = clamp(clientX - rect.left + seedDrag.offsetX, minX, maxX);
+    const y = clamp(clientY - rect.top + seedDrag.offsetY, minY, maxY);
+    const H = state.settings.honest;
+    const pos =
+      seedDrag.global < H
+        ? state.honestPositions[seedDrag.global]
+        : state.sybilPositions[seedDrag.global - H];
+    pos.x = clamp((x - plot.x) / plot.w, 0, 1);
+    pos.y = clamp((y - plot.y) / plot.h, 0, 1);
+  }
+
+  function endSeedDrag(event) {
+    if (
+      !seedDrag ||
+      (event &&
+        event.pointerId !== undefined &&
+        event.pointerId !== seedDrag.pointerId)
+    ) {
+      return;
+    }
+    const drag = seedDrag;
+    seedDrag = null;
+    if (drag.moved) {
+      suppressCanvasClickUntil = performance.now() + 350;
+    }
+    if (typeof ui.canvas.releasePointerCapture === "function") {
+      try {
+        ui.canvas.releasePointerCapture(drag.pointerId);
+      } catch {}
+    }
+    if (!state.settings) {
+      ui.canvas.style.cursor = "default";
+      return;
+    }
+    if (event && event.pointerType === "touch") {
+      state.hoverGlobal = null;
+      ui.canvas.style.cursor = "default";
+      draw();
+      return;
+    }
+    const hit = event ? findSeedGlobalAt(event.clientX, event.clientY) : null;
+    if (state.hoverGlobal !== hit) {
+      state.hoverGlobal = hit;
+      requestCanvasRedraw();
+    }
+    ui.canvas.style.cursor = hit == null ? "default" : "grab";
+    if (drag.moved && !state.seedSim.reducedMotion) wakeSeedAnimation();
+  }
+
+  function tidySeedLayout() {
+    if (!state.settings || !state.graph) return;
+    resetCanvasInteraction();
+    const scatter = (positions) => {
+      for (const pos of positions) {
+        pos.x = clamp(0.5 + (Math.random() - 0.5) * 0.62, 0.04, 0.96);
+        pos.y = clamp(0.5 + (Math.random() - 0.5) * 0.62, 0.04, 0.96);
+      }
+    };
+    scatter(state.honestPositions);
+    scatter(state.sybilPositions);
+    const sim = state.seedSim;
+    if (sim.buffer) {
+      sim.buffer.vx.fill(0);
+      sim.buffer.vy.fill(0);
+    }
+    sim.heat = 1;
+    draw();
+    if (!sim.reducedMotion) wakeSeedAnimation();
   }
 
   function syncSeedEdgeViewChrome() {
@@ -5163,7 +5975,7 @@
     if (state.view === next && state.settings) return;
     cancelScheduledUpdate();
     stopSeedAnimation();
-    ui.canvas.style.cursor = "default";
+    resetCanvasInteraction();
     state.view = next;
     if (ui.stagePanel) {
       ui.stagePanel.classList.toggle("seeds-view", next === "seeds");
@@ -5177,7 +5989,7 @@
     }
     if (ui.explorerForm) ui.explorerForm.hidden = next !== "explorer";
     if (ui.seedForm) ui.seedForm.hidden = next !== "seeds";
-    if (ui.rankingPanel) ui.rankingPanel.hidden = next !== "seeds";
+    if (ui.rankingPanel) ui.rankingPanel.hidden = false;
     if (ui.dominancePresets) ui.dominancePresets.hidden = next !== "seeds";
     if (ui.qualityHeading) {
       ui.qualityHeading.textContent =
@@ -5194,10 +6006,19 @@
         next === "seeds" ? "Sybil observation / max" : "Sybil local trust";
     }
     if (ui.legendScoreKey) {
-      ui.legendScoreKey.textContent =
+      ui.legendScoreKey.textContent = "size & opacity = EigenTrust score";
+    }
+    if (ui.legendObsHonest) {
+      ui.legendObsHonest.title =
         next === "seeds"
-          ? "size & opacity = EigenTrust score"
-          : "opacity = EigenTrust score";
+          ? "Curved lines are service-observation local trust links between routing-table/ping peers; width and opacity scale with normalized local trust share. Select a node to highlight its outgoing links and show seed rings."
+          : "Curved arrows are explicit-trust links chosen by users (hub/spoke and peer trust). Width and opacity scale with trust weight. Select a node to highlight incoming and outgoing trust.";
+    }
+    if (ui.legendObsSybil) {
+      ui.legendObsSybil.title =
+        next === "seeds"
+          ? "Curved lines are service-observation local trust links; Sybil nodes rate observed Sybil peers at max 1.00. Select a node to highlight its outgoing links."
+          : "Curved arrows are explicit-trust links from Sybil identities; Sybils spend trust only inside their own cluster. Select a node to highlight incoming and outgoing trust.";
     }
     if (ui.brandSubtitle) {
       ui.brandSubtitle.textContent =
@@ -5209,8 +6030,44 @@
     rebuild();
   }
 
+  function bindMaturityDeactivation(input, view) {
+    const deactivate = () => markMaturityCustom(view);
+    input.addEventListener("input", deactivate);
+    input.addEventListener("change", deactivate);
+  }
+
+  function bindMaturityHonest(input, view) {
+    const update = (delay) => {
+      if (state.maturityActive[view]) {
+        applyMaturityProfile(view, input.value);
+      }
+      previewControlOutputs();
+      scheduleUpdate(rebuild, delay);
+    };
+    input.addEventListener("input", () => update(140));
+    input.addEventListener("change", () => update(0));
+  }
+
+  function bindMaturityInputs(inputs, view) {
+    for (const input of inputs) {
+      input.addEventListener("change", () => {
+        if (!input.checked) return;
+        if (input.value === "maturity") {
+          state.maturityActive[view] = true;
+          const honestInput = view === "explorer" ? ui.honest : ui.seedHonest;
+          applyMaturityProfile(view, honestInput.value);
+          rebuild();
+        } else {
+          state.maturityActive[view] = false;
+          const settings =
+            view === "explorer" ? readSettings() : readSeedSettings();
+          syncMaturityChrome(view, settings);
+        }
+      });
+    }
+  }
+
   for (const input of [
-    ui.honest,
     ui.mult,
     ui.protocolSeeds,
     ui.extraSeeds,
@@ -5222,10 +6079,21 @@
   ]) {
     bindLiveRange(input, rebuild);
   }
+  bindMaturityHonest(ui.honest, "explorer");
+  for (const input of [
+    ui.protocolSeeds,
+    ui.extraSeeds,
+    ui.po,
+    ui.pe,
+    ui.d,
+    ui.n,
+  ]) {
+    bindMaturityDeactivation(input, "explorer");
+  }
+  bindMaturityInputs(ui.explorerMaturityInputs, "explorer");
   bindLiveRange(ui.alpha, updateAlpha);
   bindLiveRange(ui.minSupport, updateMinSupport);
   for (const input of [
-    ui.seedHonest,
     ui.seedMult,
     ui.seedGlobalCount,
     ui.seedGlobalDrop,
@@ -5241,6 +6109,16 @@
   ]) {
     bindLiveRange(input, rebuild);
   }
+  bindMaturityHonest(ui.seedHonest, "seeds");
+  for (const input of [
+    ui.seedGlobalCount,
+    ui.seedGlobalDrop,
+    ui.seedFriends,
+    ui.seedReciprocity,
+  ]) {
+    bindMaturityDeactivation(input, "seeds");
+  }
+  bindMaturityInputs(ui.seedMaturityInputs, "seeds");
   bindLiveRange(ui.seedAlpha, updateSeedAlpha);
   for (const btn of ui.dominanceBtns) {
     btn.addEventListener("click", () => {
@@ -5294,6 +6172,7 @@
   for (const input of ui.topologyPresetInputs) {
     input.addEventListener("change", () => {
       if (!input.checked) return;
+      markMaturityCustom("explorer");
       const preset = TOPOLOGY_PRESETS[input.value];
       if (!preset) {
         rebuild();
@@ -5305,6 +6184,8 @@
       rebuild();
     });
   }
+  bindMaturityDeactivation(ui.hub, "explorer");
+  bindMaturityDeactivation(ui.reciprocity, "explorer");
   bindLiveRange(ui.hub, rebuild);
   bindLiveRange(ui.infiltration, rebuild);
   bindLiveRange(ui.reciprocity, rebuild);
@@ -5321,6 +6202,7 @@
   for (const input of ui.presetInputs) {
     input.addEventListener("change", () => {
       if (!input.checked) return;
+      markMaturityCustom("explorer");
       const preset = PRESETS[input.value];
       if (!preset) {
         rebuild();
@@ -5342,6 +6224,9 @@
   });
 
   ui.clearSelection.addEventListener("click", clearSelection);
+  if (ui.tidyLayout) {
+    ui.tidyLayout.addEventListener("click", tidySeedLayout);
+  }
 
   function handleNodeChipClick(event) {
     const chip = event.target.closest(".target-chip");
@@ -5374,12 +6259,75 @@
     ui.seedGlobalList.addEventListener("click", handleNodeChipClick);
   }
 
+  ui.canvas.addEventListener("pointerdown", (event) => {
+    if (!state.settings || event.button !== 0) return;
+    const global = findSeedGlobalAt(event.clientX, event.clientY);
+    if (global == null) return;
+    const rect = ui.canvas.getBoundingClientRect();
+    const geo = seedGeometryFor(rect.width, rect.height);
+    const p = seedPointForGlobal(global, geo);
+    seedDrag = {
+      global,
+      pointerId: event.pointerId,
+      startClientX: event.clientX,
+      startClientY: event.clientY,
+      offsetX: p.x - (event.clientX - rect.left),
+      offsetY: p.y - (event.clientY - rect.top),
+      moved: false,
+    };
+    if (typeof ui.canvas.setPointerCapture === "function") {
+      try {
+        ui.canvas.setPointerCapture(event.pointerId);
+      } catch {}
+    }
+  });
+
+  ui.canvas.addEventListener("pointermove", (event) => {
+    if (seedDrag && event.pointerId === seedDrag.pointerId) {
+      if (!seedDrag.moved) {
+        const dx = event.clientX - seedDrag.startClientX;
+        const dy = event.clientY - seedDrag.startClientY;
+        if (Math.hypot(dx, dy) > 5) seedDrag.moved = true;
+      }
+      if (seedDrag.moved) {
+        moveDraggedNode(event.clientX, event.clientY);
+        state.hoverGlobal = seedDrag.global;
+        ui.canvas.style.cursor = "grabbing";
+        state.seedSim.heat = Math.max(state.seedSim.heat, 0.3);
+        if (!state.seedSim.reducedMotion) wakeSeedAnimation();
+        draw();
+      }
+      return;
+    }
+    if (event.pointerType === "touch") return;
+    const global = findSeedGlobalAt(event.clientX, event.clientY);
+    ui.canvas.style.cursor = global == null ? "default" : "grab";
+    if (global !== state.hoverGlobal) {
+      state.hoverGlobal = global;
+      requestCanvasRedraw();
+    }
+  });
+
+  ui.canvas.addEventListener("pointerup", endSeedDrag);
+  ui.canvas.addEventListener("pointercancel", endSeedDrag);
+
+  ui.canvas.addEventListener("pointerleave", () => {
+    if (seedDrag) return;
+    if (state.hoverGlobal !== null) {
+      state.hoverGlobal = null;
+      requestCanvasRedraw();
+    }
+    ui.canvas.style.cursor = "default";
+  });
+
   ui.canvas.addEventListener("click", (event) => {
-    const hit = findNodeAt(event.clientX, event.clientY);
-    if (!hit) {
+    if (performance.now() < suppressCanvasClickUntil) return;
+    const global = findSeedGlobalAt(event.clientX, event.clientY);
+    if (global == null) {
       clearSelection();
       return;
     }
+    const hit = nodeSideIndex(global);
     if (
       state.selected &&
       state.selected.side === hit.side &&
@@ -5392,30 +6340,24 @@
     selectNode(hit.side, hit.index);
   });
 
-  ui.canvas.addEventListener("pointermove", (event) => {
-    if (event.pointerType === "touch") return;
-    const hit = findNodeAt(event.clientX, event.clientY);
-    ui.canvas.style.cursor = hit ? "pointer" : "default";
-  });
-
-  ui.canvas.addEventListener("pointerleave", () => {
-    ui.canvas.style.cursor = "default";
-  });
-
   window.addEventListener("keydown", (event) => {
     if (event.key === "Escape") clearSelection();
   });
 
   if ("ResizeObserver" in window) {
     const observer = new ResizeObserver(() => {
-      if (state.settings) draw();
+      if (!state.settings) return;
+      draw();
+      if (!state.seedSim.reducedMotion) wakeSeedAnimation();
     });
     observer.observe(ui.canvas);
   } else {
     window.addEventListener("resize", () => {
-      if (state.settings) draw();
+      if (!state.settings) return;
+      draw();
+      if (!state.seedSim.reducedMotion) wakeSeedAnimation();
     });
   }
 
-  setView("seeds");
+  setView("explorer");
 })();
