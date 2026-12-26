@@ -81,36 +81,10 @@ button {
   border-bottom: 2px solid var(--ink);
 }
 
-.topline {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  flex-wrap: wrap;
-}
-
 .brand {
   display: flex;
   align-items: center;
   gap: 12px;
-}
-
-.view-nav a {
-  display: inline-block;
-  padding: 7px 11px;
-  border: 1px solid var(--line-strong);
-  border-radius: 3px;
-  color: var(--ink);
-  background: var(--surface);
-  font-family: var(--mono);
-  font-size: 0.7rem;
-  font-weight: 600;
-  text-decoration: none;
-}
-
-.view-nav a:hover {
-  border-color: var(--accent);
-  color: var(--accent);
 }
 
 .brand-mark {
