@@ -1610,7 +1610,7 @@ const GENERIC_ONLY_CONTROLS = [
 ];
 
 function syncSybilDefault() {
-  if (ui.scenario.value !== "sybil-target-eclipse") return;
+  if (ui.scenario.value !== "vertical-target-eclipse") return;
   const k = Math.max(1, Number(ui.k.value) || 1);
   ui.sybils.min = String(k);
   const current = Number(ui.sybils.value) || 0;
@@ -1622,8 +1622,8 @@ function syncSybilDefault() {
 
 function syncScenarioControls() {
   const scenario = ui.scenario.value;
-  const eclipse = scenario === "sybil-target-eclipse";
-  const saturation = scenario === "sybil-bucket-saturation";
+  const eclipse = scenario === "vertical-target-eclipse";
+  const saturation = scenario === "vertical-bucket-saturation";
   const attack = eclipse || saturation;
   for (const id of GENERIC_ONLY_CONTROLS) {
     const element = $(id);

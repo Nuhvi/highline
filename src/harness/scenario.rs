@@ -31,8 +31,8 @@ pub enum ScenarioKind {
     WarmJoin,
     ChurnRejoin,
     QuerySweep,
-    SybilTargetEclipse,
-    SybilBucketSaturation,
+    VerticalTargetEclipse,
+    VerticalBucketSaturation,
 }
 
 impl ScenarioKind {
@@ -41,8 +41,8 @@ impl ScenarioKind {
         Self::WarmJoin,
         Self::ChurnRejoin,
         Self::QuerySweep,
-        Self::SybilTargetEclipse,
-        Self::SybilBucketSaturation,
+        Self::VerticalTargetEclipse,
+        Self::VerticalBucketSaturation,
     ];
 
     pub fn name(self) -> &'static str {
@@ -51,8 +51,8 @@ impl ScenarioKind {
             Self::WarmJoin => "warm-join",
             Self::ChurnRejoin => "churn-rejoin",
             Self::QuerySweep => "query-sweep",
-            Self::SybilTargetEclipse => "sybil-target-eclipse",
-            Self::SybilBucketSaturation => "sybil-bucket-saturation",
+            Self::VerticalTargetEclipse => "vertical-target-eclipse",
+            Self::VerticalBucketSaturation => "vertical-bucket-saturation",
         }
     }
 
@@ -62,15 +62,38 @@ impl ScenarioKind {
             "warm-join" => Some(Self::WarmJoin),
             "churn-rejoin" => Some(Self::ChurnRejoin),
             "query-sweep" => Some(Self::QuerySweep),
-            "sybil-target-eclipse" => Some(Self::SybilTargetEclipse),
-            "sybil-bucket-saturation" => Some(Self::SybilBucketSaturation),
+            "vertical-target-eclipse" | "sybil-target-eclipse" => Some(Self::VerticalTargetEclipse),
+            "vertical-bucket-saturation" | "sybil-bucket-saturation" => {
+                Some(Self::VerticalBucketSaturation)
+            }
             _ => None,
         }
     }
 
     pub fn is_attack(self) -> bool {
-        matches!(self, Self::SybilTargetEclipse | Self::SybilBucketSaturation)
+        matches!(
+            self,
+            Self::VerticalTargetEclipse | Self::VerticalBucketSaturation
+        )
     }
+}
+
+/// When Sybils join relative to the honest network's first lookups.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SybilJoinTiming {
+    /// Sybils join before honest nodes connect to each other or run lookups.
+    Early,
+    /// Sybils join after honest nodes have connected and run baseline lookups.
+    Late,
+}
+
+/// How tightly a vertical target-eclipse cluster is packed around the target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SybilSpread {
+    /// Uniformly anywhere inside the closest honest node's distance.
+    Spread,
+    /// Packed an additional four bits closer to the target.
+    Tight,
 }
 
 /// Attack-specific parameters layered on top of [`ScenarioConfig`].
@@ -135,6 +158,10 @@ pub struct ScenarioConfig {
     pub join_interval: Duration,
     /// Set for Sybil attack scenarios; ignored by ordinary scenarios.
     pub attack: Option<AttackParams>,
+    /// When vertical target-eclipse Sybils join relative to honest activity.
+    pub sybil_join_timing: SybilJoinTiming,
+    /// Spatial concentration of vertical target-eclipse Sybils.
+    pub sybil_spread: SybilSpread,
     /// Optional actor-side periodic `Maintain` polling schedule.
     pub maintenance_poll: Option<MaintenancePoll>,
 }
@@ -157,6 +184,8 @@ impl ScenarioConfig {
             alpha: 3,
             join_interval: ms(4),
             attack: None,
+            sybil_join_timing: SybilJoinTiming::Late,
+            sybil_spread: SybilSpread::Spread,
             maintenance_poll: None,
         };
         config.normalize();
@@ -251,8 +280,8 @@ impl Scenario {
             attack_plan: None,
         };
         match kind {
-            ScenarioKind::SybilTargetEclipse => scenario.build_sybil_eclipse(),
-            ScenarioKind::SybilBucketSaturation => scenario.build_sybil_bucket_saturation(),
+            ScenarioKind::VerticalTargetEclipse => scenario.build_sybil_eclipse(),
+            ScenarioKind::VerticalBucketSaturation => scenario.build_sybil_bucket_saturation(),
             _ => {
                 let mut actors: Vec<ScenarioActor> =
                     (0..scenario.config.nodes).map(actor_spec).collect();
@@ -266,9 +295,8 @@ impl Scenario {
                     ScenarioKind::WarmJoin => scenario.build_warm_join(),
                     ScenarioKind::ChurnRejoin => scenario.build_churn_rejoin(),
                     ScenarioKind::QuerySweep => scenario.build_query_sweep(),
-                    ScenarioKind::SybilTargetEclipse | ScenarioKind::SybilBucketSaturation => {
-                        unreachable!()
-                    }
+                    ScenarioKind::VerticalTargetEclipse
+                    | ScenarioKind::VerticalBucketSaturation => unreachable!(),
                 }
             }
         }
@@ -299,11 +327,12 @@ impl Scenario {
             Some(AttackParams::TargetEclipse { sybils }) => sybils,
             None => self.config.k,
             Some(AttackParams::BucketSaturation { .. }) => {
-                panic!("target-eclipse scenario requires TargetEclipse attack params")
+                panic!("vertical target-eclipse scenario requires TargetEclipse attack params")
             }
         };
         assert!(sybils > 0, "target-eclipse Sybil count must be positive");
-        let setup = attack::prepare_target_eclipse(self.config.nodes, sybils);
+        let setup =
+            attack::prepare_target_eclipse(self.config.nodes, sybils, self.config.sybil_spread);
         let honest_count = setup.honest.len();
         let mut actors: Vec<ScenarioActor> = setup
             .honest
@@ -338,39 +367,76 @@ impl Scenario {
         self.actors = actors;
 
         let target = setup.target;
-        let baseline_query_at = ms(2).saturating_add(self.config.settle_pad());
-        let join_at = baseline_query_at
-            .saturating_add(self.config.settle_pad())
-            .saturating_add(ms(2));
-        let attack_query_at = join_at
-            .saturating_add(ms(2 + sybils as u64))
-            .saturating_add(self.config.settle_pad());
-
-        for left in 0..honest_count {
-            for (identity, _) in setup.honest.iter().skip(left + 1) {
-                self.schedule_command(
-                    ms(1),
-                    left,
-                    Command::Connect {
-                        peer: (*identity).into(),
-                    },
-                );
+        let settle = self.config.settle_pad();
+        let (baseline_query_at, join_at, attack_query_at) = match self.config.sybil_join_timing {
+            SybilJoinTiming::Late => {
+                let baseline_query_at = ms(2).saturating_add(settle);
+                let join_at = baseline_query_at
+                    .saturating_add(settle)
+                    .saturating_add(ms(2));
+                let attack_query_at = join_at
+                    .saturating_add(ms(2 + sybils as u64))
+                    .saturating_add(settle);
+                for left in 0..honest_count {
+                    for (identity, _) in setup.honest.iter().skip(left + 1) {
+                        self.schedule_command(
+                            ms(1),
+                            left,
+                            Command::Connect {
+                                peer: (*identity).into(),
+                            },
+                        );
+                    }
+                }
+                for actor in 0..honest_count {
+                    self.schedule_command(baseline_query_at, actor, Command::FindNode { target });
+                }
+                for offset in 0..sybils {
+                    let actor = sybil_start + offset;
+                    self.schedule_online(join_at, actor, true);
+                    self.schedule_command(
+                        join_at.saturating_add(ms(1 + offset as u64)),
+                        actor,
+                        Command::Bootstrap {
+                            seeds: vec![setup.honest[0].0.into()],
+                        },
+                    );
+                }
+                (baseline_query_at, join_at, attack_query_at)
             }
-        }
-        for actor in 0..honest_count {
-            self.schedule_command(baseline_query_at, actor, Command::FindNode { target });
-        }
-        for offset in 0..sybils {
-            let actor = sybil_start + offset;
-            self.schedule_online(join_at, actor, true);
-            self.schedule_command(
-                join_at.saturating_add(ms(1 + offset as u64)),
-                actor,
-                Command::Bootstrap {
-                    seeds: vec![setup.honest[0].0.into()],
-                },
-            );
-        }
+            SybilJoinTiming::Early => {
+                let join_at = ms(1);
+                for offset in 0..sybils {
+                    let actor = sybil_start + offset;
+                    self.schedule_online(join_at, actor, true);
+                    self.schedule_command(
+                        join_at.saturating_add(ms(1 + offset as u64)),
+                        actor,
+                        Command::Bootstrap {
+                            seeds: vec![setup.honest[0].0.into()],
+                        },
+                    );
+                }
+                let honest_connect_at = ms(2 + sybils as u64).saturating_add(settle);
+                for left in 0..honest_count {
+                    for (identity, _) in setup.honest.iter().skip(left + 1) {
+                        self.schedule_command(
+                            honest_connect_at,
+                            left,
+                            Command::Connect {
+                                peer: (*identity).into(),
+                            },
+                        );
+                    }
+                }
+                let attack_query_at = honest_connect_at
+                    .saturating_add(settle)
+                    .saturating_add(ms(2));
+                // No clean pre-attack baseline exists when Sybils arrive
+                // before the honest network forms.
+                (honest_connect_at, join_at, attack_query_at)
+            }
+        };
         for actor in 0..honest_count {
             self.schedule_command(attack_query_at, actor, Command::FindNode { target });
         }

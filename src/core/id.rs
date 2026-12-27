@@ -212,6 +212,10 @@ impl Distance {
         bytes
     }));
 
+    pub const fn from_bytes(bytes: [u8; ID_LEN]) -> Self {
+        Self(Bytes32(bytes))
+    }
+
     pub const fn as_bytes(&self) -> &[u8; ID_LEN] {
         &self.0.0
     }

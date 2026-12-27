@@ -9,10 +9,11 @@
 //! - Sybil actors omit honest contacts from their `FindNode` replies;
 //! - routing and lookup results rank only by ring distance.
 //!
-//! Both attacks use a single shared IPv4 address for every Sybil. That makes
-//! the absence of open-plane address limits explicit rather than accidental.
-//! The scenarios are built through the normal declarative harness so the web
-//! simulator can replay the same trace and inspect the routing graph.
+//! Both scenarios are vertical/localized attacks and use a single shared IPv4
+//! address for every Sybil. That makes the absence of open-plane address
+//! limits explicit rather than accidental. The scenarios are built through the
+//! normal declarative harness so the web simulator can replay the same trace
+//! and inspect the routing graph.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
@@ -23,6 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use super::scenario::{
     self, AttackParams, Scenario, ScenarioConfig, ScenarioKind, ScenarioRole, ScenarioRun,
+    SybilJoinTiming, SybilSpread,
 };
 use super::sim::{ActorId, TraceRecord, identity_from_seed};
 use crate::core::Decision;
@@ -112,7 +114,11 @@ pub(crate) struct TargetEclipseSetup {
     pub placements: Vec<SybilPlacement>,
 }
 
-pub(crate) fn prepare_target_eclipse(honest_nodes: usize, sybils: usize) -> TargetEclipseSetup {
+pub(crate) fn prepare_target_eclipse(
+    honest_nodes: usize,
+    sybils: usize,
+    spread: SybilSpread,
+) -> TargetEclipseSetup {
     assert!(
         (1..=253).contains(&honest_nodes),
         "honest node count must be between 1 and 253"
@@ -127,8 +133,12 @@ pub(crate) fn prepare_target_eclipse(honest_nodes: usize, sybils: usize) -> Targ
     let honest_identities: Vec<EndpointId> = honest.iter().map(|(identity, _)| *identity).collect();
     let (target, closest_honest, closest_honest_leading_zeros) =
         choose_eclipse_target(&honest_identities);
+    let placement_bound = match spread {
+        SybilSpread::Spread => closest_honest,
+        SybilSpread::Tight => narrow_distance(&closest_honest, 4),
+    };
     let placements: Vec<SybilPlacement> = (0..sybils)
-        .map(|slot| grind_closer_than(&target, &closest_honest, slot))
+        .map(|slot| grind_closer_than(&target, &placement_bound, slot))
         .collect();
     let unique: BTreeSet<EndpointId> = placements
         .iter()
@@ -252,6 +262,19 @@ fn collect_lookups(
     outcomes
 }
 
+fn narrow_distance(distance: &Distance, bits: usize) -> Distance {
+    assert!(bits < 8, "narrow_distance only supports sub-byte shifts");
+    let source = distance.as_bytes();
+    let mut out = [0u8; 32];
+    let mut carry = 0u8;
+    let mask = (1u8 << bits) - 1;
+    for (index, &byte) in source.iter().enumerate() {
+        out[index] = (byte >> bits) | (carry << (8 - bits));
+        carry = byte & mask;
+    }
+    Distance::from_bytes(out)
+}
+
 fn grind_closer_than(target: &Target, threshold: &Distance, slot: usize) -> SybilPlacement {
     let mut attempt = 1u64;
     loop {
@@ -281,6 +304,8 @@ pub struct TargetEclipseConfig {
     pub alpha: usize,
     pub latency: Duration,
     pub request_timeout: Duration,
+    pub timing: SybilJoinTiming,
+    pub spread: SybilSpread,
 }
 
 impl Default for TargetEclipseConfig {
@@ -292,6 +317,8 @@ impl Default for TargetEclipseConfig {
             alpha: 3,
             latency: ms(5),
             request_timeout: ms(100),
+            timing: SybilJoinTiming::Late,
+            spread: SybilSpread::Spread,
         }
     }
 }
@@ -369,7 +396,7 @@ fn choose_eclipse_target(honest_identities: &[EndpointId]) -> (Target, Distance,
 
 fn target_eclipse_scenario_config(config: &TargetEclipseConfig) -> ScenarioConfig {
     let mut scenario_config =
-        ScenarioConfig::new(ScenarioKind::SybilTargetEclipse, config.honest_nodes, 1);
+        ScenarioConfig::new(ScenarioKind::VerticalTargetEclipse, config.honest_nodes, 1);
     scenario_config.k = config.k;
     scenario_config.alpha = config.alpha;
     scenario_config.latency = config.latency;
@@ -377,6 +404,8 @@ fn target_eclipse_scenario_config(config: &TargetEclipseConfig) -> ScenarioConfi
     scenario_config.attack = Some(AttackParams::TargetEclipse {
         sybils: config.sybils,
     });
+    scenario_config.sybil_join_timing = config.timing;
+    scenario_config.sybil_spread = config.spread;
     scenario_config
 }
 
@@ -389,7 +418,7 @@ pub fn run_target_eclipse(
 ) -> Result<TargetEclipseReport, super::sim::WorldError> {
     config.validate();
     let scenario = Scenario::build(
-        ScenarioKind::SybilTargetEclipse,
+        ScenarioKind::VerticalTargetEclipse,
         target_eclipse_scenario_config(config),
     );
     let run = scenario::run(&scenario)?;
@@ -603,7 +632,7 @@ fn grind_into_bucket(victim: &EndpointId, bucket: u8, slot: usize) -> SybilPlace
 
 fn bucket_saturation_scenario_config(config: &BucketSaturationConfig) -> ScenarioConfig {
     let mut scenario_config =
-        ScenarioConfig::new(ScenarioKind::SybilBucketSaturation, config.newcomers, 1);
+        ScenarioConfig::new(ScenarioKind::VerticalBucketSaturation, config.newcomers, 1);
     scenario_config.k = config.k;
     scenario_config.alpha = config.alpha;
     scenario_config.latency = config.latency;
@@ -625,7 +654,7 @@ pub fn run_bucket_saturation(
 ) -> Result<BucketSaturationReport, super::sim::WorldError> {
     config.validate();
     let scenario = Scenario::build(
-        ScenarioKind::SybilBucketSaturation,
+        ScenarioKind::VerticalBucketSaturation,
         bucket_saturation_scenario_config(config),
     );
     let run = scenario::run(&scenario)?;
@@ -861,7 +890,7 @@ mod tests {
 
         let config = TargetEclipseConfig::default();
         let mut scenario = Scenario::build(
-            ScenarioKind::SybilTargetEclipse,
+            ScenarioKind::VerticalTargetEclipse,
             target_eclipse_scenario_config(&config),
         );
         let AttackPlan::TargetEclipse {
@@ -935,7 +964,7 @@ mod tests {
 
         let config = BucketSaturationConfig::default();
         let mut scenario = Scenario::build(
-            ScenarioKind::SybilBucketSaturation,
+            ScenarioKind::VerticalBucketSaturation,
             bucket_saturation_scenario_config(&config),
         );
         let (victim, placements) = match scenario.attack_plan.clone().unwrap() {
@@ -1080,5 +1109,98 @@ mod tests {
 
         let replay = run_bucket_saturation(&config).unwrap();
         assert_eq!(report, replay);
+    }
+
+    fn vertical_config(
+        honest_nodes: usize,
+        sybils: usize,
+        k: usize,
+        timing: SybilJoinTiming,
+        spread: SybilSpread,
+    ) -> TargetEclipseConfig {
+        TargetEclipseConfig {
+            honest_nodes,
+            sybils,
+            k,
+            timing,
+            spread,
+            ..TargetEclipseConfig::default()
+        }
+    }
+
+    fn assert_no_vertical_eclipse(report: &TargetEclipseReport, label: &str) {
+        assert!(
+            !report.attacked_lookups.is_empty(),
+            "{label}: attack phase should contain lookups"
+        );
+        assert_eq!(
+            report.attacked_all_attacker_lookups, 0,
+            "{label}: every attacked lookup is still captured: {:#?}",
+            report.attacked_lookups
+        );
+        assert!(
+            report
+                .attacked_lookups
+                .iter()
+                .all(|lookup| lookup.honest_selected > 0),
+            "{label}: some attacked lookup returned no honest node: {:#?}",
+            report.attacked_lookups
+        );
+        assert_eq!(report.invariant_violations, 0, "{label}: invariants");
+        assert!(report.settled, "{label}: run did not settle");
+    }
+
+    // These are the desired vertical-attack resistance properties. They are
+    // ignored while the routing table remains intentionally unhardened and
+    // document the gap that the vertical Sybil defense must close.
+
+    #[test]
+    #[ignore = "fails until vertical Sybil resistance: target eclipse is not mitigated"]
+    fn vertical_target_eclipse_gap_early_joining_sybils() {
+        let config = vertical_config(16, 8, 8, SybilJoinTiming::Early, SybilSpread::Spread);
+        let report = run_target_eclipse(&config).unwrap();
+        assert_no_vertical_eclipse(&report, "early-joining sybils");
+    }
+
+    #[test]
+    #[ignore = "fails until vertical Sybil resistance: tight target cluster is not mitigated"]
+    fn vertical_target_eclipse_gap_tight_cluster() {
+        let config = vertical_config(16, 8, 8, SybilJoinTiming::Late, SybilSpread::Tight);
+        let report = run_target_eclipse(&config).unwrap();
+        assert_no_vertical_eclipse(&report, "tight sybil cluster");
+    }
+
+    #[test]
+    #[ignore = "fails until vertical Sybil resistance: spread target cluster is not mitigated"]
+    fn vertical_target_eclipse_gap_spread_cluster() {
+        let config = vertical_config(32, 8, 8, SybilJoinTiming::Late, SybilSpread::Spread);
+        let report = run_target_eclipse(&config).unwrap();
+        assert_no_vertical_eclipse(&report, "spread sybil cluster");
+    }
+
+    #[test]
+    #[ignore = "fails until vertical Sybil resistance: larger honest networks are still eclipsed"]
+    fn vertical_target_eclipse_gap_network_size_sweep() {
+        for honest_nodes in [8, 16, 32] {
+            let config = vertical_config(
+                honest_nodes,
+                8,
+                8,
+                SybilJoinTiming::Late,
+                SybilSpread::Spread,
+            );
+            let report = run_target_eclipse(&config).unwrap();
+            assert_no_vertical_eclipse(&report, &format!("honest_nodes={honest_nodes}"));
+        }
+    }
+
+    #[test]
+    #[ignore = "fails until vertical Sybil resistance: extra sybils are still admitted and eclipse"]
+    fn vertical_target_eclipse_gap_sybil_count_sweep() {
+        for sybils in [8, 16, 24] {
+            let config = vertical_config(16, sybils, 8, SybilJoinTiming::Late, SybilSpread::Spread);
+            let report = run_target_eclipse(&config).unwrap();
+            assert_no_vertical_eclipse(&report, &format!("sybils={sybils}"));
+        }
     }
 }

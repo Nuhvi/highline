@@ -35,7 +35,7 @@ fn print_eclipse(report: &TargetEclipseReport) {
         .sum();
     let routes_total = report.attacker_route_entries + report.honest_route_entries;
 
-    println!("Target eclipse (ID clustering / grinding)");
+    println!("Vertical target eclipse (ID clustering / grinding)");
     println!(
         "  honest nodes: {}, Sybils: {} (all from {}), K: {}, alpha: {}",
         report.honest_nodes, report.sybils, report.sybil_address, report.k, report.alpha
@@ -105,7 +105,7 @@ fn print_bucket_saturation(report: &BucketSaturationReport) {
         .sum();
 
     println!();
-    println!("Bucket saturation (single-address inbound Sybils)");
+    println!("Vertical bucket saturation (single-address inbound Sybils)");
     println!(
         "  victim: {}; Sybils: {} from {}, K: {}; targeted buckets: 1..={}",
         report.victim,

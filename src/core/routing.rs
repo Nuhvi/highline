@@ -152,20 +152,33 @@ impl RoutingTable {
     /// Offer a node that has been confirmed by an authenticated session.
     ///
     /// An existing node refreshes its timestamp and moves to the most-recent
-    /// end of its bucket. Full buckets replace the least-recently-seen entry
-    /// only when it has been stale for longer than
-    /// [`DEFAULT_STALE_TIMEOUT`]; otherwise the new entry is rejected.
+    /// end of its bucket. A full bucket rejects the newcomer; the caller is
+    /// responsible for probing the least-recently-seen entry and only replacing
+    /// it after a confirmed liveness failure.
     pub fn insert(&mut self, id: EndpointId, at: Duration) -> RoutingChange {
-        self.insert_with_stale(id, at, DEFAULT_STALE_TIMEOUT)
+        self.insert_internal(id, at, None)
     }
 
     /// Offer a confirmed node using an explicit stale timeout for full-bucket
     /// replacement.
+    ///
+    /// This is retained for routing-table unit tests and explicit age-based
+    /// policies; the protocol core uses [`Self::insert`] plus an active probe so
+    /// responsive entries are never evicted solely because of age.
     pub fn insert_with_stale(
         &mut self,
         id: EndpointId,
         at: Duration,
         stale_timeout: Duration,
+    ) -> RoutingChange {
+        self.insert_internal(id, at, Some(stale_timeout))
+    }
+
+    fn insert_internal(
+        &mut self,
+        id: EndpointId,
+        at: Duration,
+        stale_timeout: Option<Duration>,
     ) -> RoutingChange {
         let Some(index) = self.bucket_index(id) else {
             return RoutingChange::SelfIgnored;
@@ -188,23 +201,60 @@ impl RoutingTable {
         }
 
         if entries.len() >= self.k {
-            let oldest_is_stale = entries
-                .first()
-                .is_some_and(|oldest| at.saturating_sub(oldest.last_seen) > stale_timeout);
-            if oldest_is_stale {
-                let evicted = entries.remove(0).id;
-                entries.push(RoutingEntry { id, last_seen: at });
-                return RoutingChange::Replaced {
-                    id,
-                    bucket,
-                    evicted,
-                };
+            if let Some(stale_timeout) = stale_timeout {
+                let oldest_is_stale = entries
+                    .first()
+                    .is_some_and(|oldest| at.saturating_sub(oldest.last_seen) > stale_timeout);
+                if oldest_is_stale {
+                    let evicted = entries.remove(0).id;
+                    entries.push(RoutingEntry { id, last_seen: at });
+                    return RoutingChange::Replaced {
+                        id,
+                        bucket,
+                        evicted,
+                    };
+                }
             }
             return RoutingChange::BucketFull { id, bucket };
         }
 
         entries.push(RoutingEntry { id, last_seen: at });
         RoutingChange::Inserted { id, bucket }
+    }
+
+    /// Return the least-recently-seen entry in `bucket`, if any.
+    pub(crate) fn oldest_in_bucket(&self, bucket: usize) -> Option<EndpointId> {
+        self.buckets.get(bucket)?.first().map(|entry| entry.id)
+    }
+
+    /// Atomically replace `evicted` with a confirmed `incoming` node in the
+    /// same bucket.
+    pub(crate) fn replace(
+        &mut self,
+        evicted: EndpointId,
+        incoming: EndpointId,
+        at: Duration,
+    ) -> Option<RoutingChange> {
+        let index = self.bucket_index(incoming)?;
+        if self.bucket_index(evicted)? != index {
+            return None;
+        }
+        let bucket = u8::try_from(index).expect("bucket index is below 256");
+        let entries = &mut self.buckets[index];
+        if entries.iter().any(|entry| entry.id == incoming) {
+            return None;
+        }
+        let evicted_position = entries.iter().position(|entry| entry.id == evicted)?;
+        entries.remove(evicted_position);
+        entries.push(RoutingEntry {
+            id: incoming,
+            last_seen: at,
+        });
+        Some(RoutingChange::Replaced {
+            id: incoming,
+            bucket,
+            evicted,
+        })
     }
 
     pub fn remove(&mut self, id: EndpointId) -> Option<RoutingEntry> {
