@@ -1,0 +1,571 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes">
+
+    <!-- jquery -->
+    <script src="https://code.jquery.com/jquery-3.4.1.min.js" integrity="sha384-vk5WoKIaW/vJyUAd9n/wmopsmNhiy+L2Z+SBxGYnUkunIxVxAv/UtMOhba/xskxh" crossorigin="anonymous"></script>
+
+    <!-- mathjax -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/mathjax/2.7.5/MathJax.js?config=TeX-MML-AM_CHTML" integrity="sha384-3lJUsx1TJHt7BA4udB5KPnDrlkO8T6J6v/op7ui0BbCjvZ9WqV4Xm6DTP6kQ/iBH" crossorigin="anonymous" async></script>
+
+    <!-- bootstrap + deps -->
+    <!-- -->
+    <link rel="stylesheet" href="https://stackpath.bootstrapcdn.com/bootstrap/4.3.1/css/bootstrap.min.css" integrity="sha384-ggOyR0iXCbMQv3Xipma34MD+dH/1fQ784/j6cY/iJTQUOhcWr7x9JvoRxT2MZw1T" crossorigin="anonymous">
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/popper.js/1.14.7/umd/popper.min.js" integrity="sha384-UO2eT0CpHqdSJQ6hJty5KVphtPhzWj9WO1clHTMGa3JDZwrnQq4sF86dIHNDz0W1" crossorigin="anonymous"></script>
+    <script src="https://stackpath.bootstrapcdn.com/bootstrap/4.3.1/js/bootstrap.min.js" integrity="sha384-JjSmVgyd0p3pXB1rRibZUAYoIIy6OrQ6VrjIEaFf/nJGzIxFDsf4x0xIM+B07jRM" crossorigin="anonymous"></script>
+    <!-- -->
+
+    <!-- custom styles -->
+    <link rel="stylesheet" href="/assets/font/font.css" type="text/css" charset="utf-8">
+    <link rel="stylesheet" href="/assets/css/main.css">
+    <link rel="icon" href="data:,">
+
+    <!-- custom helper function -->
+    <script> function do_toggle(div_id) { $(div_id).toggle({duration: 340, easing: 'linear'}); } </script>
+
+    <!-- Begin Jekyll SEO tag v2.8.0 -->
+<title>A New Method for Estimating P2P Network Size | eli dot sohl dot com</title>
+<meta name="generator" content="Jekyll v3.10.0" />
+<meta property="og:title" content="A New Method for Estimating P2P Network Size" />
+<meta property="og:locale" content="en_US" />
+<meta name="description" content="Background" />
+<meta property="og:description" content="Background" />
+<link rel="canonical" href="https://eli.sohl.com/2020/06/05/dht-size-estimation.html" />
+<meta property="og:url" content="https://eli.sohl.com/2020/06/05/dht-size-estimation.html" />
+<meta property="og:site_name" content="eli dot sohl dot com" />
+<meta property="og:image" content="https://eli.sohl.com/assets/img/dht/estimate_results.png" />
+<meta property="og:type" content="article" />
+<meta property="article:published_time" content="2020-06-05T00:00:00+00:00" />
+<meta name="twitter:card" content="summary_large_image" />
+<meta property="twitter:image" content="https://eli.sohl.com/assets/img/dht/estimate_results.png" />
+<meta property="twitter:title" content="A New Method for Estimating P2P Network Size" />
+<script type="application/ld+json">
+{"@context":"https://schema.org","@type":"BlogPosting","dateModified":"2020-06-05T00:00:00+00:00","datePublished":"2020-06-05T00:00:00+00:00","description":"Background","headline":"A New Method for Estimating P2P Network Size","image":"https://eli.sohl.com/assets/img/dht/estimate_results.png","mainEntityOfPage":{"@type":"WebPage","@id":"https://eli.sohl.com/2020/06/05/dht-size-estimation.html"},"url":"https://eli.sohl.com/2020/06/05/dht-size-estimation.html"}</script>
+<!-- End Jekyll SEO tag -->
+
+
+
+  </head>
+
+  <body class="nojs nofancy">
+
+    <div class="fancy">
+      <canvas id="glcanvas">Oh no, canvas not supported :(</canvas>
+      <canvas id="tilecanvas"></canvas>
+    </div>
+
+    <div class="contentbox contents">
+      <h1 class="display-1 breakword"></h1>
+      <hr>
+      <div class="contentbox contents">
+    <h1 class="display-1 breakword">sohl<wbr>il<wbr>oq<wbr>uies</h1>
+    <hr>
+    
+
+
+<div class="overflow-hidden" id="navlinks">
+  <span>
+    
+    
+        
+       <a href="/blog.html">blog</a> 
+    
+       | 
+       <a href="/projects.html">projects</a> 
+    
+       | 
+       <a href="/recs.html">recs</a> 
+    
+       | 
+       <a href="/contact.html">contact</a> 
+    
+  </span>
+  <span id="fancy-toggler">
+    <span class="fancy float-right">
+        <a onClick="disableFancy();" href="#">simple</a> | fancy
+    </span>
+
+    <span class="simple float-right">
+        simple | <a onClick="enableFancy(); return false;" href="#">fancy</a>
+    </span>
+</span>
+
+</div>
+
+    <hr>
+
+    <h1 class="mb-0">A New Method for Estimating P2P Network Size</h1>
+    <small>5 June 2020</small>
+    
+
+    
+    <div class="alert alert-warning withoutjs my-3" role="alert">
+        Hey there! It looks like you have Javascript disabled. Good call --
+        that's my default setting too. I just wanted to let you know that this
+        specific blog post has embedded Mathjax equations which won't show up
+        unless you enable Javascript from cdnjs.cloudflare.com on this page. If
+        you'd rather not do that, you can still read the raw LaTeX via View
+        Source or on Github.
+    </div>
+    
+
+    <div class="blogpost my-4">
+        <h1 id="background">Background</h1>
+
+<p>Every member of a DHT network knows about their immediate neighbors, but no one has a full view of the network state. So, how can we measure network size?</p>
+
+<p>I’m going to focus on Kademlia-style networks in this post. Most big DHTs are based on Kademlia. Other DHTs with similar routing properties might be able to adapt this methodology.</p>
+
+<p>Previous work on estimating the size of Kademlia-based DHTs has focused on “walking” subregions of the address space. The idea is to count the number of nodes found in some arbitrary interval, then to scale that up to provide a size estimate for the full network.<sup id="fnref:distribution" role="doc-noteref"><a href="#fn:distribution" class="footnote" rel="footnote">1</a></sup></p>
+
+<p>This idea seems simple enough, but it turns out to contain a subtle flaw. Even if peer density is uniform, there is still the problem of measuring peer density accurately. Any walk over a region of the address space is going to miss some peers; this, if not compensated for, will lead to an underestimate of the actual peer density, which in turn will lead to an underestimate of network size.</p>
+
+<p><a href="https://www.cl.cam.ac.uk/~lw525/MLDHT/">This page</a> does a good job of discussing this issue. Incredibly, they show that deriving a size estimate from a naive walk leads to “errors on the order of tens of percents”. Their proposed solution is: measure the probability of any given peer being missed by a walk through the address space, then to use this probability to derive a “correction factor” by which their peer count is adjusted. This tries to compensate for however many peers they assume they missed. The results sound accurate, and they claim this technique can produce a size estimate “in about 5 seconds”.</p>
+
+<p>They do not mention how many address lookups the process requires. However, looking at their code and their published results, we can guess that it is likely on the order of tens of thousands of queries.<sup id="fnref:query-count" role="doc-noteref"><a href="#fn:query-count" class="footnote" rel="footnote">2</a></sup></p>
+
+<p>I’d like to share a simpler methodology that is based on ordinary address lookups. These lookups can be performed in parallel and they can be for arbitrary addresses. This means that not only can size estimates be produced very quickly, but they can also be produced as a byproduct of ordinary network activity.</p>
+
+<h1 id="the-idea">The Idea</h1>
+
+<p>Let’s start from first principles. The network consists of nodes. Each node has a node ID. Node IDs are random bitstrings of length \(L\). Thus, node IDs are evenly<sup id="fnref:even-distribution" role="doc-noteref"><a href="#fn:even-distribution" class="footnote" rel="footnote">3</a></sup> distributed through an address space of size \(2^L\). Distance between addresses is measured with the XOR metric.</p>
+
+<p>Let \(n\) be the number of nodes in the network. We don’t know the value of \(n\) yet, but we’ll get to that.</p>
+
+<p>Choose an arbitrary address \(A\). What is each node ID’s distance from that address? We can compute these with a curried XOR: \(f(I) = I \oplus A\).</p>
+
+<p>\(f\) defines a bijective map from the address space to itself. We’ll define \(D = \{D_1, \ldots, D_n\}\) as the image of our node ID set under \(f\).</p>
+
+<p>For convenience, let’s consider these distances not as bitstrings but as integers on the range \([0, 2^L-1]\), and let’s specify (without loss of generality) that \(D_1 &lt; D_2 &lt; \ldots &lt; D_n\).</p>
+
+<p>Under these definitions, \(D_i\) is precisely the \(i\)‘th <a href="https://en.wikipedia.org/wiki/Order_statistic">order statistic</a> of \(D\).</p>
+
+<p>Discrete random variables’ order statistics are a pain to analyze, but it turns out we can get away with simplifying things by swapping out our discrete random variables for continuous ones. This adds only a negligible error term.</p>
+
+<p>If we approximate \(D_1, \ldots, D_n\) by the order statistics, in order, of a sample of \(n\) uniform random variables, and we normalize these variables from \([0, 2^L-1]\) to \([0, 1]\), we end up with \(n\) new random variables \(N = \{N_1, ..., N_n\}\) where \(N_i \approx \frac{D_i}{2^L-1}\).</p>
+
+<p>These normalized random variables \(N_i\) can be shown to follow specific beta distributions. The parameterization is \(\alpha = i, \beta = n - i + 1\), and <a href="https://en.wikipedia.org/wiki/Order_statistic#Order_statistics_sampled_from_a_uniform_distribution">the derivation is on Wikipedia</a>. The beta distribution’s mean under this parameterization is \(\operatorname{E}[N_i] = \frac{i}{n+1}\).</p>
+
+<p>See where I’m going with this? We can just rewrite \(\operatorname{E}[N_i] = \frac{i}{n+1}\) as \(n = \frac{i}{\operatorname{E}[N_i]} - 1\).</p>
+
+<p>Size-\(k\) lookups allow us to sample \(N_1\) through \(N_k\). Running multiple lookups in parallel allows us to take averages across (effectively) independent samples for each of \(N_1, \ldots, N_k\).</p>
+
+<p>As long as these lookups are not too tightly clustered, then by the <a href="https://en.wikipedia.org/wiki/Central_limit_theorem">central limit theorem</a> we can expect the distributions our averaged measurements for \(N_1, \ldots, N_k\) to converge to normal as the number of lookups increases.</p>
+
+<p>Each one of those variables can be plugged into the given equation to produce a network size estimate. Individual size estimates are somewhat noisy, but they can be combined to provide a stable, accurate estimate for the value of \(n\).</p>
+
+<p>The naive way to combine these estimates would be to take their average. With a little more work we can instead compute a least-squares fit to find a value of \(n\) which minimizes error terms across all our sampled values \(N_1\) through \(N_k\). The derivation is nothing special but I’ll include it for the sake of completeness. Our least-squares error function is:</p>
+
+\[e(n) = \sum\limits_{i=1}^{k}(N_i - \frac{i}{n+1})^2\]
+
+<p>We’ll minimize this by setting the derivative equal to zero and solving.</p>
+
+\[\begin{align}
+\frac{de}{dn} &amp;= \sum\limits_{i=1}^{k} \frac{2i(n N_i + N_i - i)}{(n+1)^3} \\
+
+&amp;= \frac{2}{(n+1)^3} ((n+1) \sum\limits_{i=1}^{k} i N_i - \sum\limits_{i=1}^{k} i^2) = 0
+\end{align}\]
+
+<p>After simplifying and applying an identity for \(\sum\limits_{i=1}^{k} i^2\), we get the following:</p>
+
+\[\begin{align}
+(n+1) \sum\limits_{i=1}^{k} i N_i &amp;= \frac{k(k+1)(2k+1)}{6} \\
+\\
+n &amp;= \frac{k(k+1)(2k+1)}{6 \sum\limits_{i=1}^{k} i N_i} - 1
+\end{align}\]
+
+<p>This final equation can be transcribed directly into code and evaluted. Here are Python implementations for both of the size estimation methods I’ve described.</p>
+
+<div class="language-python highlighter-rouge"><div class="highlight"><pre class="highlight"><code><span class="n">k</span> <span class="o">=</span> <span class="mi">8</span>   <span class="c1"># fixed, globally known network parameter
+</span>
+
+<span class="k">def</span> <span class="nf">avg_est</span><span class="p">(</span><span class="n">D_i</span><span class="p">):</span>  <span class="c1"># naive method
+</span>    <span class="k">return</span> <span class="nb">sum</span><span class="p">(</span><span class="n">i</span><span class="o">/</span><span class="n">d</span> <span class="o">-</span> <span class="mi">1</span> <span class="k">for</span> <span class="n">i</span><span class="p">,</span> <span class="n">d</span> <span class="ow">in</span> <span class="nb">enumerate</span><span class="p">(</span><span class="n">D_i</span><span class="p">,</span> <span class="mi">1</span><span class="p">))</span> <span class="o">/</span> <span class="n">k</span>
+
+
+<span class="n">LSQ_CONST</span> <span class="o">=</span> <span class="n">k</span><span class="o">*</span><span class="p">(</span><span class="n">k</span><span class="o">+</span><span class="mi">1</span><span class="p">)</span><span class="o">*</span><span class="p">(</span><span class="mi">2</span><span class="o">*</span><span class="n">k</span><span class="o">+</span><span class="mi">1</span><span class="p">)</span> <span class="o">/</span> <span class="mi">6</span>   <span class="c1"># we can precompute this since k is constant
+</span>
+
+<span class="k">def</span> <span class="nf">lsq_est</span><span class="p">(</span><span class="n">D_i</span><span class="p">):</span>  <span class="c1"># least-squares method
+</span>    <span class="k">return</span> <span class="n">LSQ_CONST</span> <span class="o">/</span> <span class="nb">sum</span><span class="p">(</span><span class="n">i</span><span class="o">*</span><span class="n">d</span> <span class="k">for</span> <span class="n">i</span><span class="p">,</span> <span class="n">d</span> <span class="ow">in</span> <span class="nb">enumerate</span><span class="p">(</span><span class="n">D_i</span><span class="p">,</span> <span class="mi">1</span><span class="p">))</span> <span class="o">-</span> <span class="mi">1</span>
+</code></pre></div></div>
+
+<p>Both methods are accurate, but the least-squares method turns out to be somewhat more precise.</p>
+
+<p>By increasing our sample size we can get arbitrarily accurate estimates for network size. Since lookups can be computed in parallel, we can increase the estimate’s accuracy without slowing it down at all.</p>
+
+<h1 id="experimental-validation">Experimental Validation</h1>
+
+<p>OK, that sounds too easy, right? Let’s check our math by running some tests on simulated networks. The goal here is to see if our statistical models predict these simulations’ behavior correctly.</p>
+
+<p>Here are measurements for the distributions of \(N_1\) through \(N_8\) for a network with \(n = 1000\) peers. The model’s predicted beta distributions are superimposed in orange.</p>
+
+<p><a href="/assets/img/dht/beta_1000.svg"><img src="/assets/img/dht/beta_1000.svg" alt="A number of beta curves superimposed over histograms. The curves and bars match each other very closely." class="img-center img-fluid" /></a></p>
+
+<p>Here is a version of that same chart for a network with very few peers (\(n = 10\)):</p>
+
+<p><a href="/assets/img/dht/beta_10.svg"><img src="/assets/img/dht/beta_10.svg" alt="A number of beta curves superimposed over histograms. The histograms have some noise in them, but still match the curves closely." class="img-center img-fluid" /></a></p>
+
+<p>And here is \(n = 100{,}000\).</p>
+
+<p><a href="/assets/img/dht/beta_100000.png"><img src="/assets/img/dht/beta_100000.png" alt="A number of beta curves superimposed over histograms. The histograms have some noise in them, but still match the curves closely." class="img-center img-fluid" /></a></p>
+
+<p>Smaller networks can be seen to lead to noisier (though not inaccurate) measurements. For large networks, the distribution is matched just about perfectly.</p>
+
+<p>The next step is to combine these measurements into an overall size estimate. There are many reasonable ways to do this. I’ve illustrated the results of two simple ideas on a variety of networks below.</p>
+
+<p>These charts are histograms showing many independent size estimates on many different networks of a given size. If it helps, you can think of these as approximating probability density functions for size estimates under the given parameterizations.</p>
+
+<p>Being histograms, the y-axis shows relative frequency, which is why I’ve left it unlabeled: columns’ values in terms of any absolute units would just end up being a function of the sample size and bucket sizes and would not convey anything useful.</p>
+
+<p>Both methods start by taking unweighted averages across all the measurements for each order statistic. The blue curve shows the result of generating a size estimate from each measurement and then averaging those estimates. The green curve shows the result of deriving the estimate from a least-squares fit (as discussed in the last section).</p>
+
+<p>Some hardcore stats nerd could probably find an even more accurate method for generating consolidated size estimates; if that’s you, I’d love to hear about it.</p>
+
+<p><a href="/assets/img/dht/estimate_results.png"><img src="/assets/img/dht/estimate_results.png" alt="Illustrations of the distribution of DHT size estimates for two different methodologies. Both are accurate, but the green histogram is more precise." class="img-center img-fluid" /></a></p>
+
+<p>If you’re interested in the code that generated these figures, see <a href="https://gist.github.com/wootfish/c96b2eab9da3e3174a5badcb0d582963">here</a>.</p>
+
+<p>Here are the 95% confidence intervals for the green curves in the charts above.</p>
+
+<table>
+  <thead>
+    <tr>
+      <th>n</th>
+      <th>10 lookups</th>
+      <th>100 lookups</th>
+      <th>2000 lookups</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>17</td>
+      <td>17.2 ± 20.67%</td>
+      <td>17.1 ± 12.41%</td>
+      <td>17.1 ± 11.24%</td>
+    </tr>
+    <tr>
+      <td>1000</td>
+      <td>1015.9 ± 23.53%</td>
+      <td>1002.5 ± 7.71%</td>
+      <td>1000.0 ± 3.11%</td>
+    </tr>
+    <tr>
+      <td>250k</td>
+      <td>253741.4 ± 23.67%</td>
+      <td>250479.2 ± 7.40%</td>
+      <td>250192.5 ± 1.66%</td>
+    </tr>
+  </tbody>
+</table>
+
+<h1 id="discussion">Discussion</h1>
+
+<p>Both methods of consolidating size estimates can be seen to produce fairly accurate results. The least-squares method is more precise in all cases.</p>
+
+<p>The size estimates’ distribution is somewhat asymmetric; as a result, each estimate’s distribution’s mean slightly exceeds its mode (as can be seen above - the samples’ modes consistently align with the correct size estimates, while their means – listed in the table – tends to slightly exceed it).</p>
+
+<p>Averages over large numbers of lookups seem to converge to the <a href="https://en.wikipedia.org/wiki/Normal_distribution">normal distribution</a>. This is a straightforward consequence of the <a href="https://en.wikipedia.org/wiki/Central_limit_theorem">central limit theorem</a>. This implies that while the estimates’ distribution may be asymmetric, the distribution to which it converges is symmetric, and thus the distribution’s mean eventually does converge with its mode.</p>
+
+<p>The technique seems to work much better on large networks than on small ones. Note in particular how in the “100 lookups” and “2000 lookups” columns in the table above, the error percentages monotonically decrease as network size increases. This suggests that for a sufficiently large, fixed number of queries, increasing the network size measurably improves this method’s accuracy. This makes sense: the intuition is that inserting more evenly distributed node IDs reduces the variances of our distance variables, thus lowering the amount of noise in our estimate.</p>
+
+<p>For very small networks, it may be just as effective to produce size estimates through traditional methods. However, for networks of any substantial size, the method given here is likely to be faster and more accurate.</p>
+
+<h1 id="detecting-sybil-attacks">Detecting Sybil Attacks</h1>
+
+<p>It turns out that once we have a network size estimate, we also get Sybil attack detection for free.<sup id="fnref:diagnosis-vs-cure" role="doc-noteref"><a href="#fn:diagnosis-vs-cure" class="footnote" rel="footnote">4</a></sup></p>
+
+<p><em>Real-World Sybil Attacks in BitTorrent Mainline DHT</em> (<a href="https://www.cl.cam.ac.uk/~lw525/publications/security.pdf">PDF</a>) gives a taxonomy sorting Sybil attacks into three categories: “horizontal”, “vertical”, and “hybrid”. Horizontal attacks target the entire network; vertical attacks target specific addresses; hybrid attacks are a mix of both methods.</p>
+
+<p>For a Sybil attack on a specific address to be successful, the attacker needs lookups for that address to yield only attacker-controlled peers. This means subverting the routing overlay and/or simply outnumbering honest peers by a massive margin.</p>
+
+<p>Attacking the routing overlay requires a large-scale horizontal or hybrid attack; these are easy to detect because they register as a <em>massive</em> increase in network size (likely combined with a decline in the network’s usefulness). If every peer is passively maintaining an accurate estimate of network size at all times then such an event could hardly go unnoticed. The best defense is simply to deploy more honest peers on the network.</p>
+
+<p>What about vertical Sybil attacks? These are harder to passively detect, because they are entirely localized around a target address. This is also the key to detecting them. These attacks can only succeed if the attacker controls the \(k\) closest nodes to the target address, which means deploying at least \(k\) Sybil nodes closer to the target address than the closest honest peer.</p>
+
+<p>The closest honest peer’s expected distance from an arbitrary address is \(\operatorname{E}[D_{1}]\). If a (successful) vertical Sybil attack is underway, we will observe that \(D_{k} &gt; \operatorname{E}[D_1]\). The probability of this happening by random chance is extremely low.<sup id="fnref:vert-prob" role="doc-noteref"><a href="#fn:vert-prob" class="footnote" rel="footnote">5</a></sup> In fact, it is low enough that the test is still reliable even when our estimate of network size is still noisy.</p>
+
+<p>Thus, once we have an up-to-date estimate of network size, we also have an extremely reliable test for whether any given address is the target of a vertical Sybil attack. The cost of this test is one lookup for the target address, meaning we can simply run it on every lookup we perform.<sup id="fnref:resilience" role="doc-noteref"><a href="#fn:resilience" class="footnote" rel="footnote">6</a></sup></p>
+
+<h1 id="conclusion">Conclusion</h1>
+
+<p>This passive method for measuring DHT network size greatly lowers the cost of tracking some basic network metrics; it also allows us to detect (and possibly respond to) Sybil attacks on the network.</p>
+
+<p>I shared the results of – and the source code for – a thorough experimental validation of this methodology. There is almost certainly room for improvements, and there are likely some wrinkles to iron out; however, it is clear that the core idea is both practical and effective.</p>
+
+<p>Perhaps surprisingly, the method is shown to work much better on large networks than small ones, and to increase in accuracy monotonically as network size increases.</p>
+
+<p>Everything described here relies only on ordinary lookups for arbitrary addresses, meaning size estimates can be produced as a byproduct of ordinary network activity. This allows peers to maintain up-to-date estimates of network size essentially for free.</p>
+
+<p>This is original research. I could not find any prior published descriptions of this method, and it is several orders of magnitude faster than the next-best published methodology of which I am aware.</p>
+
+<hr />
+
+<div class="footnotes" role="doc-endnotes">
+  <ol>
+    <li id="fn:distribution" role="doc-endnote">
+      <p>Note that this relies on the assumption that peers are evenly distributed through the address space. See here<sup id="fnref:even-distribution:1" role="doc-noteref"><a href="#fn:even-distribution" class="footnote" rel="footnote">3</a></sup> for more on this. <a href="#fnref:distribution" class="reversefootnote" role="doc-backlink">&#8617;</a></p>
+    </li>
+    <li id="fn:query-count" role="doc-endnote">
+      <p>Reviewing their published code, it appears that their walker sends five lookup queries to each node it finds in the target subregion, and one query to each node it finds outside that region. They use a “12-bit zone”, and Fig. 2 from their published paper suggests that such a zone can be expected to contain roughly 5000 nodes. It seems reasonable to expect that something roughly on the order of 25000 queries might be sent over the course of the crawl. Note that this count does not include the queries required to produce an experimental measurement for the “correction factor”. <a href="#fnref:query-count" class="reversefootnote" role="doc-backlink">&#8617;</a></p>
+    </li>
+    <li id="fn:even-distribution" role="doc-endnote">
+      <p>Technically, Kademlia does not <em>require</em> even distribution, and some DHTs like MLDHT allow nodes to choose their own IDs. About this, the authors of the paper linked above write, “we carefully examined a large set of samples (over 32000) crawled from the different parts of MLDHT, and found the node IDs follow a uniform distribution. We did observe some abused IDs such as ID 0, but they only contribute a trivial amount of nodes to the whole MLDHT, and can be safely neglected in our case.” Some variants of Kademlia further encourage even distribution of nodes through the use of a cryptographically secure hash function. <a href="#fnref:even-distribution" class="reversefootnote" role="doc-backlink">&#8617;</a> <a href="#fnref:even-distribution:1" class="reversefootnote" role="doc-backlink">&#8617;<sup>2</sup></a></p>
+    </li>
+    <li id="fn:diagnosis-vs-cure" role="doc-endnote">
+      <p>Sybil attacks are notoriously hard to defend against. Note that this does not necessarily mean they are hard to detect; the difference between detection and defense is something like that between diagnosis and cure. Perfect defense against Sybil attacks is not possible in a fully ad-hoc setting; however, we can take some steps to limit their impact. See footnote<sup id="fnref:resilience:1" role="doc-noteref"><a href="#fn:resilience" class="footnote" rel="footnote">6</a></sup> for more on this. <a href="#fnref:diagnosis-vs-cure" class="reversefootnote" role="doc-backlink">&#8617;</a></p>
+    </li>
+    <li id="fn:vert-prob" role="doc-endnote">
+      <p>If we assume that all node IDs (including Sybil IDs) are uniformly distributed, then the probability \(P(D_{k} &gt; \operatorname{E}[D_1])\) is just given by the CDF of \(D_k\) at \(x = \operatorname{E}[D_1]\). The precise value varies with network size and parameterization but it can be expected to be extremely small. On the other hand, if node ID uniformity is not enforced, then the attacker can simply measure \(D_1\) and hope that its actual value exceeds \(\operatorname{E}[D_1]\) – in which case they can fool our simple test. There might be other tests (perhaps involving \(D_{1}, \ldots, D_{k-1}\)) which would be harder to fool; investigating these is left as an exercise for the reader. <a href="#fnref:vert-prob" class="reversefootnote" role="doc-backlink">&#8617;</a></p>
+    </li>
+    <li id="fn:resilience" role="doc-endnote">
+      <p>Taking this idea a step further: once we have a method for detecting vertical Sybil attacks, we can start to consider ways that the network might adapt around these attacks. What if, whenever a peer’s lookup detected a vertical Sybil attack, they knew to expand that lookup’s result set? And what if peers noticed when vertical Sybil attacks were taking place at addresses close to their own node IDs and were more generous with storage durations for data stored at those addresses? This, combined with the use of a hash function for node ID assignment, could go a <em>long</em> way towards neutralizing vertical Sybil attacks. <a href="#fnref:resilience" class="reversefootnote" role="doc-backlink">&#8617;</a> <a href="#fnref:resilience:1" class="reversefootnote" role="doc-backlink">&#8617;<sup>2</sup></a></p>
+    </li>
+  </ol>
+</div>
+
+    </div>
+</div>
+
+    </div>
+
+  </body>
+
+  <script id="2d-vertex-shader" type="notjs">// passthrough vertex shader for RD effect
+
+attribute vec2 a_position;
+
+
+void main() {
+    gl_Position = vec4(a_position, 0, 1);
+}
+</script>
+  <script id="2d-fragment-noise-shader" type="notjs">// shader for initializing data array from smooth noise
+
+#define TWO_PI 6.2831853
+
+precision mediump float;
+
+uniform vec2 u_resolution;
+uniform float u_warp;
+uniform float u_t;
+
+
+/******* 4D simplex noise implementation begins *********/
+// (reference: https://gist.github.com/patriciogonzalezvivo/670c22f3966e662d2f83 )
+vec4 permute(vec4 x){return mod(((x*34.0)+1.0)*x, 289.0);}
+float permute(float x){return floor(mod(((x*34.0)+1.0)*x, 289.0));}
+vec4 taylorInvSqrt(vec4 r){return 1.79284291400159 - 0.85373472095314 * r;}
+float taylorInvSqrt(float r){return 1.79284291400159 - 0.85373472095314 * r;}
+
+vec4 grad4(float j, vec4 ip) {
+    const vec4 ones = vec4(1.0, 1.0, 1.0, -1.0);
+    vec4 p,s;
+
+    p.xyz = floor( fract (vec3(j) * ip.xyz) * 7.0) * ip.z - 1.0;
+    p.w = 1.5 - dot(abs(p.xyz), ones.xyz);
+    s = vec4(lessThan(p, vec4(0.0)));
+    p.xyz = p.xyz + (s.xyz*2.0 - 1.0) * s.www; 
+
+    return p;
+}
+
+float snoise(vec4 v) {
+    const vec2  C = vec2( 0.138196601125010504,  // (5 - sqrt(5))/20  G4
+                        0.309016994374947451); // (sqrt(5) - 1)/4   F4
+    // First corner
+    vec4 i  = floor(v + dot(v, C.yyyy) );
+    vec4 x0 = v -   i + dot(i, C.xxxx);
+
+    // Other corners
+
+    // Rank sorting originally contributed by Bill Licea-Kane, AMD (formerly ATI)
+    vec4 i0;
+
+    vec3 isX = step( x0.yzw, x0.xxx );
+    vec3 isYZ = step( x0.zww, x0.yyz );
+    //  i0.x = dot( isX, vec3( 1.0 ) );
+    i0.x = isX.x + isX.y + isX.z;
+    i0.yzw = 1.0 - isX;
+
+    //  i0.y += dot( isYZ.xy, vec2( 1.0 ) );
+    i0.y += isYZ.x + isYZ.y;
+    i0.zw += 1.0 - isYZ.xy;
+
+    i0.z += isYZ.z;
+    i0.w += 1.0 - isYZ.z;
+
+    // i0 now contains the unique values 0,1,2,3 in each channel
+    vec4 i3 = clamp( i0, 0.0, 1.0 );
+    vec4 i2 = clamp( i0-1.0, 0.0, 1.0 );
+    vec4 i1 = clamp( i0-2.0, 0.0, 1.0 );
+
+    //  x0 = x0 - 0.0 + 0.0 * C 
+    vec4 x1 = x0 - i1 + 1.0 * C.xxxx;
+    vec4 x2 = x0 - i2 + 2.0 * C.xxxx;
+    vec4 x3 = x0 - i3 + 3.0 * C.xxxx;
+    vec4 x4 = x0 - 1.0 + 4.0 * C.xxxx;
+
+    // Permutations
+    i = mod(i, 289.0); 
+    float j0 = permute( permute( permute( permute(i.w) + i.z) + i.y) + i.x);
+    vec4 j1 = permute( permute( permute( permute (
+             i.w + vec4(i1.w, i2.w, i3.w, 1.0 ))
+           + i.z + vec4(i1.z, i2.z, i3.z, 1.0 ))
+           + i.y + vec4(i1.y, i2.y, i3.y, 1.0 ))
+           + i.x + vec4(i1.x, i2.x, i3.x, 1.0 ));
+    // Gradients
+    // ( 7*7*6 points uniformly over a cube, mapped onto a 4-octahedron.)
+    // 7*7*6 = 294, which is close to the ring size 17*17 = 289.
+
+    vec4 ip = vec4(1.0/294.0, 1.0/49.0, 1.0/7.0, 0.0) ;
+
+    vec4 p0 = grad4(j0,   ip);
+    vec4 p1 = grad4(j1.x, ip);
+    vec4 p2 = grad4(j1.y, ip);
+    vec4 p3 = grad4(j1.z, ip);
+    vec4 p4 = grad4(j1.w, ip);
+
+    // Normalise gradients
+    vec4 norm = taylorInvSqrt(vec4(dot(p0,p0), dot(p1,p1), dot(p2, p2), dot(p3,p3)));
+    p0 *= norm.x;
+    p1 *= norm.y;
+    p2 *= norm.z;
+    p3 *= norm.w;
+    p4 *= taylorInvSqrt(dot(p4,p4));
+
+    // Mix contributions from the five corners
+    vec3 m0 = max(0.6 - vec3(dot(x0,x0), dot(x1,x1), dot(x2,x2)), 0.0);
+    vec2 m1 = max(0.6 - vec2(dot(x3,x3), dot(x4,x4)            ), 0.0);
+    m0 = m0 * m0;
+    m1 = m1 * m1;
+    return 49.0 * ( dot(m0*m0, vec3( dot( p0, x0 ), dot( p1, x1 ), dot( p2, x2 )))
+               + dot(m1*m1, vec2( dot( p3, x3 ), dot( p4, x4 ) ) ) ) ;
+}
+/********** 4D simplex noise implementation ends ***********/
+
+
+// fbm function adapted from https://thebookofshaders.com/
+#define OCTAVES 6
+float fbm (in vec4 point) {
+    // Initial values
+    float value = 0.3;
+    float amplitude = 1.34;
+    float frequency = 0.;
+    // Loop of octaves
+    for (int i = 0; i < OCTAVES; i++) {
+        value += amplitude * snoise(point);
+        point *= 1.95;
+        amplitude *= .5;
+    }
+    return value;
+}
+
+
+vec4 serialize(vec2 ab) {
+    // this is hacky b/c we want bitwise operators but don't get to use them if
+    // we want compatibility w/ earlier versions than GLSL ES 3.00
+    ivec2 as_ints = ivec2(ab * 65535.0);
+    int a_big = as_ints.x / 0xFF;
+    int a_lil = as_ints.x - a_big*0xFF;
+    int b_big = as_ints.y / 0xFF;
+    int b_lil = as_ints.y - b_big*0xFF;
+    return vec4(a_big, a_lil, b_big, b_lil) / 255.0;
+}
+
+
+float fbm_max(vec4 point) {
+    // this produces an extra bit of fun, muted self-similarity, and also helps
+    // keep the image's darkest regions from getting too big
+    return max(fbm(point), 0.4*fbm(point+1.7+0.17*u_warp));
+}
+
+
+void main() {
+    //vec2 pos = vec2(gl_FragCoord.xy/u_resolution.xy);
+    vec2 pos = vec2(TWO_PI*gl_FragCoord.xy/320.0);
+    
+    // cute lil trick: get the texture to tile in a visually interesting way
+    // and without discontinuities by normalizing x and y to [0, TWO_PI) and
+    // treating them as theta values for two circles on orthogonal 2D planes
+    // embedded in 4D space. animate by translating these circles with time
+    //
+    // as with almost all tiled textures, horizontal or vertical "lines" which
+    // appear to be contiguous across tiles will occasionally show up. anyone
+    // who grew up playing games which relied on small tilesets will instantly
+    // recognize the look of these artifacts.
+    //
+    // fixed tilesets produce these artifacts at constant offsets from tile
+    // borders. by highlighting the tile borders through juxtaposition, they
+    // served as implicit reminders of the limitations of tiled graphics.
+    //
+    // here, however, these artifacts appear at random and slowly migrate
+    // across the image, thus simultaneously evoking a memory of things past
+    // and recontextualizing these past limitations as aesthetic celebrations.
+    //
+    // "Whatever you now find weird, ugly, uncomfortable and nasty about a new
+    // medium will surely become its signature. CD distortion, the jitteriness
+    // of digital video, the crap sound of 8-bit - all of these will be
+    // cherished and emulated as soon as they can be avoided." -Brian Eno
+
+    vec4 point = vec4(
+        (0.17+0.8*u_warp)*cos(pos.x) - u_t/2000.0,
+        (0.17+0.8*u_warp)*sin(pos.x) + u_t/640.0,
+        (0.17+0.8*u_warp)*cos(pos.y) + u_t/640.0,
+        (0.17+0.8*u_warp)*sin(pos.y) + u_t/2000.0
+    );
+
+    float noise = fbm_max(point + u_warp*fbm(point + 0.34*u_warp));
+    gl_FragColor = serialize(vec2(noise, 0.0));
+}
+</script>
+  <script id="2d-fragment-render-shader" type="notjs">// fragment shader for rendering fractal noise effect
+precision mediump float;
+
+uniform sampler2D u_texture;
+uniform vec2 u_resolution;
+uniform float u_fadein;
+
+
+vec2 deserialize(vec4 v) {
+    ivec4 as_ints = ivec4(v * float(0xFF));
+    return vec2(float(as_ints.r*0xFF + as_ints.g) / 65535.0,
+                float(as_ints.b*0xFF + as_ints.a) / 65535.0);
+}
+
+void main() {
+    float fade = u_fadein;
+    vec2 offset = abs(gl_FragCoord.xy - (u_resolution * vec2(0.5, 1.0)));
+
+    // figure out which box border we're furthest from, and how far we are from it
+    float dist = (420.0 + 102.0 * u_fadein) - offset.x;  // side borders
+    dist = min(dist, (539.0 + 136.0 * u_fadein) - offset.y);  // lower border
+    dist = min(dist, (-27.0 + 102.0 * u_fadein) + offset.y);  // upper border
+
+    if (dist > fade) {
+        // fade out near the edges of the box
+        float margin_width = 17.0 + 51.0 * u_fadein;
+        fade = dist > margin_width ? 1.0 : max(fade, dist / margin_width);
+    }
+
+    vec2 pos = mod(gl_FragCoord.xy - mod(u_resolution*vec2(0.0, 1.0), 320.0), 320.0)/320.0;
+    vec2 ab = deserialize(texture2D(u_texture, pos));
+    float noise = ab.x + u_fadein;
+    vec3 c;
+    if (noise < (1.0-fade)) {
+        c = vec3(0);
+    } else {
+        float inv = 1.0-noise;
+        float inv2 = 1.0-u_fadein;
+        vec3 c1 = vec3(1.2*noise*inv*inv, noise*0.85, noise*1.05);
+        vec3 c2 = vec3((0.68-0.34*u_fadein)*noise);
+        float clerp = noise < inv2 ? 0.8*noise/inv2 : 1.0;
+        c = fade*(c1*(1.0-clerp) + c2*clerp);
+    }
+    gl_FragColor = vec4(c, 1);
+}
+</script>
+  <script src="/assets/js/gl-main.js"></script>
+</html>
