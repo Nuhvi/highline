@@ -65,11 +65,11 @@ Running this [simulation](./simulation/src/main.rs) for 2 million nodes and a af
 Meaning that after 12 lookups, you can be confident you are not overestimating the Dht size by more than 10%,
 in fact you are most likely underestimating it slightly due to the limitation of real networks. 
 
-![distribution of estimated dht size after 4 lookups](./plot.png)
+![distribution of estimated dht size after 4 lookups](./images/plot.png)
 
 Finally the standard deviation seems to follow a power law `stddev = 0.281 * lookups^-0.529`. Meaning after only 4 lookups, you can get an estimate with 95% confidence interval of +-28%.
 
-![Standard deviation relationship with number of lookups](./standard-deviation-vs-lookups.png)
+![Standard deviation relationship with number of lookups](./images/standard-deviation-vs-lookups.png)
 
 ## Mapping simulation to real networks
 
