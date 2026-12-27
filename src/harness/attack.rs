@@ -137,9 +137,9 @@ pub(crate) fn prepare_target_eclipse(
         SybilSpread::Spread => closest_honest,
         SybilSpread::Tight => narrow_distance(&closest_honest, 4),
     };
-    let placements: Vec<SybilPlacement> = (0..sybils)
-        .map(|slot| grind_closer_than(&target, &placement_bound, slot))
-        .collect();
+    let placements: Vec<SybilPlacement> = parallel_slots(sybils, |slot| {
+        grind_closer_than(&target, &placement_bound, slot)
+    });
     let unique: BTreeSet<EndpointId> = placements
         .iter()
         .map(|placement| placement.identity)
@@ -179,13 +179,16 @@ pub(crate) fn prepare_bucket_saturation(
         "newcomer count must be between 1 and 254"
     );
     let victim = victim_identity();
-    let mut placements = Vec::with_capacity(k * bucket_count);
-    for bucket_value in 1..=bucket_count {
-        let bucket = u8::try_from(bucket_value).expect("bucket count is at most 8");
-        for slot in 0..k {
-            placements.push(grind_into_bucket(&victim, bucket, slot));
-        }
-    }
+    let slots: Vec<(u8, usize)> = (1..=bucket_count)
+        .flat_map(|bucket_value| {
+            let bucket = u8::try_from(bucket_value).expect("bucket count is at most 8");
+            (0..k).map(move |slot| (bucket, slot))
+        })
+        .collect();
+    let placements = parallel_slots(slots.len(), |index| {
+        let (bucket, slot) = slots[index];
+        grind_into_bucket(&victim, bucket, slot)
+    });
     let unique: BTreeSet<EndpointId> = placements
         .iter()
         .map(|placement| placement.identity)
@@ -260,6 +263,42 @@ fn collect_lookups(
         }
     }
     outcomes
+}
+
+/// Run deterministic per-slot grinding across available CPU cores.
+///
+/// Each slot only depends on its own index, so results stay in slot order and
+/// are identical to the sequential implementation.
+fn parallel_slots<T: Send>(count: usize, work: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let workers = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .min(count);
+    if workers <= 1 {
+        return (0..count).map(work).collect();
+    }
+    let chunk = count.div_ceil(workers);
+    let mut results = Vec::with_capacity(count);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..count)
+            .step_by(chunk)
+            .map(|start| {
+                let end = (start + chunk).min(count);
+                let work = &work;
+                scope.spawn(move || (start..end).map(work).collect::<Vec<_>>())
+            })
+            .collect();
+        for handle in handles {
+            match handle.join() {
+                Ok(chunk_results) => results.extend(chunk_results),
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
+        }
+    });
+    results
 }
 
 fn narrow_distance(distance: &Distance, bits: usize) -> Distance {

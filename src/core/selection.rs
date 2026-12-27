@@ -64,12 +64,29 @@ impl DhtSizeEstimator {
     }
 
     pub(crate) fn secure_radius(&self) -> Option<Distance> {
-        let targets: std::collections::BTreeSet<Target> =
-            self.samples.iter().map(|sample| sample.target).collect();
-        if targets.len() < MIN_DISTINCT_TARGETS {
-            return None;
+        // Hot path: this is consulted on every query pump and FindNode
+        // response. The rolling window is tiny, so scan it without allocating.
+        let mut first_target = None;
+        let mut distinct_targets = 1usize;
+        let mut radius = None;
+        for sample in &self.samples {
+            match first_target {
+                None => first_target = Some(sample.target),
+                Some(first)
+                    if first != sample.target && distinct_targets < MIN_DISTINCT_TARGETS =>
+                {
+                    distinct_targets += 1;
+                }
+                _ => {}
+            }
+            radius = Some(match radius {
+                Some(current) if current >= sample.radius => current,
+                _ => sample.radius,
+            });
         }
-        self.samples.iter().map(|sample| sample.radius).max()
+        (distinct_targets >= MIN_DISTINCT_TARGETS)
+            .then_some(radius)
+            .flatten()
     }
 }
 

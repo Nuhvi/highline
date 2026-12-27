@@ -126,6 +126,10 @@
           <span>Latency ms</span>
           <input id="latency" type="number" min="1" max="100" step="1" value="5">
         </label>
+        <label title="Virtual minutes of periodic routing maintenance after the scenario starts; 0 disables maintenance">
+          <span>Maintenance min</span>
+          <input id="maintenance-minutes" type="number" min="0" max="1440" step="1" value="20">
+        </label>
         <button id="run" type="submit">Run simulation</button>
       </form>
     </header>

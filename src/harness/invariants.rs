@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 
 use super::sim::{ActorId, TraceRecord, World};
 use crate::Target;
-use crate::core::{CoreSnapshot, Effect, Input};
+use crate::core::routing::RoutingChange;
+use crate::core::{Core, CoreSnapshot, Decision, Effect, Input};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InvariantViolation {
@@ -64,13 +65,68 @@ pub fn check(world: &World, record: Option<&TraceRecord>) -> Vec<InvariantViolat
 pub fn check_step(world: &World, record: &TraceRecord) -> Vec<InvariantViolation> {
     let mut violations = Vec::new();
     if let Ok(core) = world.core(record.actor) {
-        check_core(record.actor, &core.snapshot(), &mut violations);
+        // Routing tables change only on routing decisions or the harness's
+        // Sybil-only retention pass. Avoid re-hashing the full table on every
+        // unrelated delivery in long-running simulations.
+        let routing_may_change = world.actor_is_sybil(record.actor)
+            || record.decisions.iter().any(|decision| {
+                matches!(
+                    decision,
+                    Decision::Routing(
+                        RoutingChange::Inserted { .. }
+                            | RoutingChange::Removed { .. }
+                            | RoutingChange::Replaced { .. }
+                            | RoutingChange::SelfIgnored
+                            | RoutingChange::BucketFull { .. }
+                    )
+                )
+            });
+        check_core_live(record.actor, core, routing_may_change, &mut violations);
     }
 
-    let trace = world.trace();
-    if record.id as usize == trace.len() {
-        let index = trace.len() - 1;
-        check_trace_record(world, trace, index, record, &mut violations);
+    if record.id == world.trace_record_count() {
+        if let Some(previous_at) = record
+            .id
+            .checked_sub(2)
+            .and_then(|index| world.trace_time_at(index as usize))
+            && record.at < previous_at
+        {
+            violations.push(InvariantViolation::new(
+                "trace-time-monotonic",
+                Some(record.actor),
+                Some(record.id),
+                format!("time {:?} is before previous {:?}", record.at, previous_at),
+            ));
+        }
+        if let Some(cause) = record.cause {
+            if cause == 0 || cause >= record.id {
+                violations.push(InvariantViolation::new(
+                    "trace-cause-prior",
+                    Some(record.actor),
+                    Some(record.id),
+                    format!("cause {cause} is not an earlier transition"),
+                ));
+            } else if let Some(origin_at) = world.trace_time_at(cause as usize - 1) {
+                if origin_at > record.at {
+                    violations.push(InvariantViolation::new(
+                        "trace-cause-time",
+                        Some(record.actor),
+                        Some(record.id),
+                        format!(
+                            "cause happened at {:?} after delivery at {:?}",
+                            origin_at, record.at
+                        ),
+                    ));
+                }
+            } else {
+                violations.push(InvariantViolation::new(
+                    "trace-cause-exists",
+                    Some(record.actor),
+                    Some(record.id),
+                    format!("cause {cause} is missing from the trace"),
+                ));
+            }
+        }
     } else {
         violations.push(InvariantViolation::new(
             "trace-latest-record",
@@ -139,6 +195,218 @@ fn check_trace_record(
         }
     }
     let _ = world;
+}
+
+/// Check the live core without allocating a full snapshot for every
+/// simulation step. Mirrors [`check_core`] against borrowed state.
+fn check_core_live(
+    actor: ActorId,
+    core: &Core,
+    check_routing: bool,
+    violations: &mut Vec<InvariantViolation>,
+) {
+    let identity = core.identity();
+    if check_routing {
+        let routing = core.routing();
+        if routing.local() != identity {
+            violations.push(InvariantViolation::new(
+                "routing-local",
+                Some(actor),
+                None,
+                "routing table belongs to a different identity",
+            ));
+        }
+        for (index, entries) in routing.buckets().iter().enumerate() {
+            if entries.len() > routing.k() {
+                violations.push(InvariantViolation::new(
+                    "routing-capacity",
+                    Some(actor),
+                    None,
+                    format!(
+                        "bucket {} has {} entries, capacity {}",
+                        index,
+                        entries.len(),
+                        routing.k()
+                    ),
+                ));
+            }
+            for entry in entries {
+                if entry.id() == identity {
+                    violations.push(InvariantViolation::new(
+                        "routing-no-self",
+                        Some(actor),
+                        None,
+                        "local node is present in its own routing table",
+                    ));
+                }
+                let expected = Target::from(identity).distance_to(&Target::from(entry.id()));
+                let leading = expected.leading_zeros();
+                if u16::from(u8::try_from(index).unwrap_or(u8::MAX)) != leading {
+                    violations.push(InvariantViolation::new(
+                        "routing-bucket-index",
+                        Some(actor),
+                        None,
+                        format!("entry belongs in bucket {}, found in {}", leading, index),
+                    ));
+                }
+            }
+        }
+    }
+
+    let alpha = core.alpha();
+    if alpha == 0 {
+        violations.push(InvariantViolation::new(
+            "query-alpha",
+            Some(actor),
+            None,
+            "alpha must be positive",
+        ));
+    }
+
+    for (query_id, query) in core.queries() {
+        let candidates = query.candidates();
+        if !candidates.contains(&identity) {
+            violations.push(InvariantViolation::new(
+                "query-includes-source",
+                Some(actor),
+                None,
+                "query does not rank its own source",
+            ));
+        }
+        let requested = query.requested();
+        let failed = query.failed();
+        let dialing = query.dialing();
+        if requested.contains(&identity) {
+            violations.push(InvariantViolation::new(
+                "query-never-requests-source",
+                Some(actor),
+                None,
+                "query source appears in requested set",
+            ));
+        }
+        if requested.iter().any(|id| failed.contains(id)) {
+            violations.push(InvariantViolation::new(
+                "query-states-disjoint",
+                Some(actor),
+                None,
+                "a node is both requested and failed",
+            ));
+        }
+        if dialing
+            .iter()
+            .any(|id| requested.contains(id) || failed.contains(id))
+        {
+            violations.push(InvariantViolation::new(
+                "query-states-disjoint",
+                Some(actor),
+                None,
+                "a dialing node is also requested or failed",
+            ));
+        }
+        if dialing.contains(&identity) {
+            violations.push(InvariantViolation::new(
+                "query-never-dials-source",
+                Some(actor),
+                None,
+                "query source is being dialed",
+            ));
+        }
+        if !requested.is_subset(candidates)
+            || !failed.is_subset(candidates)
+            || !dialing.is_subset(candidates)
+        {
+            violations.push(InvariantViolation::new(
+                "query-membership",
+                Some(actor),
+                None,
+                "query state contains a node that is not a candidate",
+            ));
+        }
+        let in_flight = query.in_flight();
+        for request in in_flight.keys() {
+            if request.get() == 0 {
+                violations.push(InvariantViolation::new(
+                    "request-id-nonzero",
+                    Some(actor),
+                    None,
+                    "request id zero is not allocated",
+                ));
+            }
+        }
+        let mut in_flight_peers: Vec<_> = Vec::with_capacity(in_flight.len());
+        let mut unique_peers = true;
+        let mut peers_eligible = true;
+        for peer in in_flight.values() {
+            if in_flight_peers.contains(peer) {
+                unique_peers = false;
+            }
+            in_flight_peers.push(*peer);
+            if !candidates.contains(peer)
+                || *peer == identity
+                || requested.contains(peer)
+                || failed.contains(peer)
+                || dialing.contains(peer)
+            {
+                peers_eligible = false;
+            }
+        }
+        if !unique_peers {
+            violations.push(InvariantViolation::new(
+                "query-in-flight-unique",
+                Some(actor),
+                None,
+                "the same peer has more than one in-flight request in a query",
+            ));
+        }
+        if !peers_eligible {
+            violations.push(InvariantViolation::new(
+                "query-in-flight-state",
+                Some(actor),
+                None,
+                "in-flight request peer is not an eligible candidate",
+            ));
+        }
+        if failed.contains(&identity) {
+            violations.push(InvariantViolation::new(
+                "query-failed-source",
+                Some(actor),
+                None,
+                "query source appears in failed set",
+            ));
+        }
+        if in_flight.len() + dialing.len() > alpha {
+            violations.push(InvariantViolation::new(
+                "query-alpha",
+                Some(actor),
+                None,
+                format!(
+                    "{} requests and {} dials exceed alpha {}",
+                    in_flight.len(),
+                    dialing.len(),
+                    alpha
+                ),
+            ));
+        }
+        let _ = query_id;
+    }
+
+    let (no_self_session, one_session_per_peer) = core.session_invariants_fast();
+    if !no_self_session {
+        violations.push(InvariantViolation::new(
+            "session-no-self",
+            Some(actor),
+            None,
+            "session peer is the local node",
+        ));
+    }
+    if !one_session_per_peer {
+        violations.push(InvariantViolation::new(
+            "session-one-per-peer",
+            Some(actor),
+            None,
+            "duplicate sessions exist for one peer",
+        ));
+    }
 }
 
 fn check_core(actor: ActorId, core: &CoreSnapshot, violations: &mut Vec<InvariantViolation>) {

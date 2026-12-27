@@ -15,6 +15,7 @@ const ui = {
   sweepRuns: $("sweep-runs"),
   scheduleSeed: $("schedule-seed"),
   latency: $("latency"),
+  maintenanceMinutes: $("maintenance-minutes"),
   run: $("run"),
   status: $("status"),
   statTime: $("stat-time"),
@@ -45,6 +46,9 @@ const state = {
   sim: null,
   frame: -1,
   nodeStates: new Map(),
+  onlineActors: new Set(),
+  nodeSnapshots: new Map(),
+  snapshotInterval: 256,
   selectedActor: null,
   playing: false,
   timer: null,
@@ -60,6 +64,10 @@ const state = {
   previewTimer: null,
   previewAbort: null,
   previewError: null,
+  frameDetails: new Map(),
+  detailWanted: null,
+  detailTimer: null,
+  detailLoading: false,
   hoveredActor: null,
   hoveredBucket: null,
 };
@@ -369,7 +377,11 @@ function setQueryRound(round) {
 function routesOf(node) {
   if (!node) return [];
   return node.buckets.flatMap((bucket) =>
-    bucket.entries.map((entry) => ({ ...entry, bucket: bucket.index })),
+    bucket.entries.map((entry) => ({
+      label: entry[0],
+      last_seen: entry[1],
+      bucket: bucket.index,
+    })),
   );
 }
 
@@ -486,9 +498,8 @@ function visualFrame() {
 }
 
 function activeActors() {
-  if (!state.sim) return [];
-  const offline = new Set(visualFrame()?.offline_actors ?? []);
-  return state.sim.actors.filter((actor) => state.frame >= actor.added_at && !offline.has(actor.actor));
+  if (!state.sim || state.frame < 0) return [];
+  return state.sim.actors.filter((actor) => state.onlineActors.has(actor.actor));
 }
 
 function currentFrame() {
@@ -508,18 +519,120 @@ function stopPlayback() {
   ui.play.textContent = "Play";
 }
 
-function applyNode(node) {
-  state.nodeStates.set(node.actor, node);
+function cloneNode(node) {
+  return {
+    ...node,
+    buckets: node.buckets.map((bucket) => ({
+      index: bucket.index,
+      entries: bucket.entries.map((entry) => [entry[0], entry[1]]),
+    })),
+    query: node.query
+      ? {
+          ...node.query,
+          candidates: [...node.query.candidates],
+          requested: [...node.query.requested],
+          failed: [...node.query.failed],
+        }
+      : null,
+  };
+}
+
+function loadInitialNodeState() {
+  state.nodeStates = new Map(
+    state.sim.initial_nodes.map((node) => [node.actor, cloneNode(node)]),
+  );
+  state.onlineActors = new Set(
+    state.sim.actors.filter((actor) => actor.online).map((actor) => actor.actor),
+  );
+}
+
+function resetNodeState() {
+  state.snapshotInterval = Math.max(128, Math.ceil(state.sim.frames.length / 32));
+  state.nodeSnapshots = new Map();
+  loadInitialNodeState();
+}
+
+function captureNodeSnapshot(index) {
+  if (index % state.snapshotInterval !== 0) return;
+  if (state.nodeSnapshots.has(index) || state.nodeSnapshots.size >= 48) return;
+  const nodes = new Map();
+  for (const [actor, node] of state.nodeStates) {
+    nodes.set(actor, cloneNode(node));
+  }
+  state.nodeSnapshots.set(index, { nodes, online: new Set(state.onlineActors) });
+}
+
+function applyNodeDelta(node, delta) {
+  if (!node || !delta) return;
+  if (delta.buckets) {
+    for (const bucket of delta.buckets) {
+      const existing = node.buckets.findIndex((entry) => entry.index === bucket.index);
+      if (bucket.entries.length === 0) {
+        if (existing >= 0) node.buckets.splice(existing, 1);
+      } else if (existing >= 0) {
+        node.buckets[existing] = {
+          index: bucket.index,
+          entries: bucket.entries.map((entry) => [entry[0], entry[1]]),
+        };
+      } else {
+        node.buckets.push({
+          index: bucket.index,
+          entries: bucket.entries.map((entry) => [entry[0], entry[1]]),
+        });
+        node.buckets.sort((left, right) => left.index - right.index);
+      }
+    }
+  }
+  if ("query" in delta) {
+    node.query = delta.query
+      ? {
+          ...delta.query,
+          candidates: [...delta.query.candidates],
+          requested: [...delta.query.requested],
+          failed: [...delta.query.failed],
+        }
+      : null;
+  }
+  if (delta.sessions != null) node.sessions = delta.sessions;
+  if (delta.dials != null) node.dials = delta.dials;
+}
+
+function applyFrame(index) {
+  const frame = state.sim.frames[index];
+  if (!frame) return;
+  for (const actor of frame.online_added ?? []) state.onlineActors.add(actor);
+  for (const actor of frame.online_removed ?? []) state.onlineActors.delete(actor);
+  if (frame.node) {
+    const node = state.nodeStates.get(frame.record.actor);
+    if (node) {
+      applyNodeDelta(node, frame.node);
+      node.revision = frame.record.revision;
+    }
+  }
+  captureNodeSnapshot(index);
 }
 
 function rebuildState(target) {
-  state.nodeStates.clear();
-  for (const node of state.sim.initial_nodes) {
-    state.nodeStates.set(node.actor, node);
-  }
   const lastEvent = Math.min(target, state.sim.frames.length - 1);
-  for (let index = 0; index <= lastEvent; index += 1) {
-    applyNode(state.sim.frames[index].node);
+  let snapshotKey = -1;
+  let snapshot = null;
+  for (const [index, candidate] of state.nodeSnapshots) {
+    if (index <= lastEvent && index > snapshotKey) {
+      snapshotKey = index;
+      snapshot = candidate;
+    }
+  }
+  if (snapshot) {
+    state.nodeStates = new Map();
+    for (const [actor, node] of snapshot.nodes) {
+      state.nodeStates.set(actor, cloneNode(node));
+    }
+    state.onlineActors = new Set(snapshot.online);
+  } else {
+    loadInitialNodeState();
+  }
+  for (let index = snapshotKey + 1; index <= lastEvent; index += 1) {
+    applyFrame(index);
   }
 }
 
@@ -533,7 +646,7 @@ function seek(target) {
   } else {
     for (let index = state.frame + 1; index <= next; index += 1) {
       if (index < state.sim.frames.length) {
-        applyNode(state.sim.frames[index].node);
+        applyFrame(index);
       }
     }
   }
@@ -1317,7 +1430,7 @@ function renderInspector() {
       const entries = bucket.entries
         .map(
           (entry) =>
-            `<span class="chip" data-node-ref="${escapeHtml(entry.label)}" title="last seen at ${formatTime(entry.last_seen)}">${escapeHtml(entry.label)}</span>`,
+            `<span class="chip" data-node-ref="${escapeHtml(entry[0])}" title="last seen at ${formatTime(entry[1])}">${escapeHtml(entry[0])}</span>`,
         )
         .join("");
       return `
@@ -1459,6 +1572,44 @@ function humanize(value) {
   return text.length > 280 ? `${text.slice(0, 277)}…` : text;
 }
 
+function requestFrameDetail(index) {
+  if (!state.sim || index == null || index < 0 || index >= state.sim.frames.length) return;
+  if (state.frameDetails.has(index)) return;
+  state.detailWanted = index;
+  if (state.detailTimer != null || state.detailLoading) return;
+  state.detailTimer = setTimeout(flushFrameDetail, 20);
+}
+
+async function flushFrameDetail() {
+  state.detailTimer = null;
+  const index = state.detailWanted;
+  state.detailWanted = null;
+  if (index == null || !state.sim || state.frameDetails.has(index)) return;
+  const runId = state.sim.run_id;
+  state.detailLoading = true;
+  try {
+    const response = await fetch(`api/frame?run=${runId}&frame=${index}`);
+    const payload = await response.json();
+    if (!state.sim || state.sim.run_id !== runId) return;
+    if (!response.ok) throw new Error(payload.error ?? `frame detail failed with ${response.status}`);
+    state.frameDetails.set(index, payload.record);
+    if (state.frameDetails.size > 512) {
+      const oldest = state.frameDetails.keys().next().value;
+      state.frameDetails.delete(oldest);
+    }
+    if (state.frame === index) renderEventDetail();
+  } catch (_) {
+    if (state.sim && state.sim.run_id === runId) {
+      const fallback = state.sim.frames[index]?.record;
+      if (fallback) state.frameDetails.set(index, fallback);
+      if (state.frame === index) renderEventDetail();
+    }
+  } finally {
+    state.detailLoading = false;
+    if (state.detailWanted != null) requestFrameDetail(state.detailWanted);
+  }
+}
+
 function renderEventDetail() {
   if (isRestFrame()) {
     const last = visualFrame();
@@ -1479,7 +1630,8 @@ function renderEventDetail() {
     ui.eventDetail.innerHTML = `<div class="empty">No event selected.</div>`;
     return;
   }
-  const record = frame.record;
+  const detail = state.frameDetails.get(state.frame);
+  const record = detail ?? frame.record;
   const input = describeInput(record.input);
   const message = messageForRecord(record);
   const messagePill = message
@@ -1488,23 +1640,30 @@ function renderEventDetail() {
   const kindClass = input.kind === "Command" ? "command" : "observation";
   const decisions = record.decisions ?? [];
   const effects = record.effects ?? [];
+  if (detail == null) requestFrameDetail(state.frame);
   const cause =
     record.cause != null
       ? `<button type="button" class="pill" data-seek="${record.cause - 1}" title="Jump to causing event">cause #${record.cause}</button>`
       : `<span class="pill">no cause</span>`;
 
-  const decisionPills = decisions
-    .map(
-      (decision) =>
-        `<span class="pill decision" title="${escapeHtml(humanize(decision))}">${escapeHtml(changeName(decision))}</span>`,
-    )
-    .join("");
-  const effectPills = effects
-    .map(
-      (effect) =>
-        `<span class="pill effect" title="${escapeHtml(humanize(effect))}">${escapeHtml(changeName(effect))}</span>`,
-    )
-    .join("");
+  const decisionPills =
+    detail == null
+      ? '<span class="hint">Loading event details…</span>'
+      : decisions
+          .map(
+            (decision) =>
+              `<span class="pill decision" title="${escapeHtml(humanize(decision))}">${escapeHtml(changeName(decision))}</span>`,
+          )
+          .join("");
+  const effectPills =
+    detail == null
+      ? '<span class="hint">Loading event details…</span>'
+      : effects
+          .map(
+            (effect) =>
+              `<span class="pill effect" title="${escapeHtml(humanize(effect))}">${escapeHtml(changeName(effect))}</span>`,
+          )
+          .join("");
 
   ui.eventDetail.innerHTML = `
     <h3>Event #${record.id} · ${nodeRefHtml(record.actor)}</h3>
@@ -1670,7 +1829,7 @@ async function runSimulation(event) {
     ui.eventDetail.innerHTML = `<div class="empty">No event selected.</div>`;
     ui.eventList.innerHTML = "";
     setStatus(
-      "Opened as a file. Run `cargo run --example web_sim`, then open http://127.0.0.1:8080",
+      "Opened as a file. Run `cargo run --release --example web_sim --features harness`, then open http://127.0.0.1:8080",
       "error",
     );
     return;
@@ -1696,6 +1855,7 @@ async function runSimulation(event) {
     sweep_runs: ui.sweepRuns.value,
     schedule_seed: ui.scheduleSeed.value,
     latency: ui.latency.value,
+    maintenance_minutes: ui.maintenanceMinutes.value,
   });
 
   try {
@@ -1709,8 +1869,14 @@ async function runSimulation(event) {
     state.idToLabel = new Map(payload.actors.map((actor) => [actor.identity, actor.label]));
     state.labelToActor = new Map(payload.actors.map((actor) => [actor.label, actor.actor]));
     state.actorsById = new Map(payload.actors.map((actor) => [actor.actor, actor]));
-    state.nodeStates = new Map(payload.initial_nodes.map((node) => [node.actor, node]));
     state.frame = -1;
+    state.frameDetails = new Map();
+    state.detailWanted = null;
+    if (state.detailTimer != null) {
+      clearTimeout(state.detailTimer);
+      state.detailTimer = null;
+    }
+    resetNodeState();
     state.queryTarget = null;
     state.queryTargetFraction = null;
     if (payload.attack?.target) {
@@ -1733,12 +1899,12 @@ async function runSimulation(event) {
       if ("attacked_lookups" in attack) {
         const mitigated = attack.attacked_all_attacker_lookups === 0;
         setStatus(
-          `${cfg.scenario} · ${attack.honest_nodes} honest nodes · ${attack.sybils} Sybils from one IP · K ${cfg.k} · α ${cfg.alpha} · ${delivery}${cfg.maintenance ? " · maintenance 20m" : ""} · baseline lookups all honest: ${attack.baseline_all_honest_lookups}/${attack.baseline_lookups.length} · attacked lookups all Sybil: ${attack.attacked_all_attacker_lookups}/${attack.attacked_lookups.length} · ${payload.frames.length} events`,
+          `${cfg.scenario} · ${attack.honest_nodes} honest nodes · ${attack.sybils} Sybils from one IP · K ${cfg.k} · α ${cfg.alpha} · ${delivery}${cfg.maintenance ? ` · maintenance ${cfg.maintenance_minutes}m` : ""} · baseline lookups all honest: ${attack.baseline_all_honest_lookups}/${attack.baseline_lookups.length} · attacked lookups all Sybil: ${attack.attacked_all_attacker_lookups}/${attack.attacked_lookups.length} · ${payload.frames.length} events`,
           mitigated ? "ok" : "attack",
         );
       } else {
         setStatus(
-          `${cfg.scenario} · 1 victim · ${attack.placements.length} Sybils from one IP · ${attack.newcomers} newcomers · K ${cfg.k} · α ${cfg.alpha} · ${delivery}${cfg.maintenance ? " · maintenance 20m" : ""} · rejected by full buckets: ${attack.newcomers_rejected_bucket_full}/${attack.newcomers} · ${payload.frames.length} events`,
+          `${cfg.scenario} · 1 victim · ${attack.placements.length} Sybils from one IP · ${attack.newcomers} newcomers · K ${cfg.k} · α ${cfg.alpha} · ${delivery}${cfg.maintenance ? ` · maintenance ${cfg.maintenance_minutes}m` : ""} · rejected by full buckets: ${attack.newcomers_rejected_bucket_full}/${attack.newcomers} · ${payload.frames.length} events`,
           "attack",
         );
       }
@@ -1749,7 +1915,7 @@ async function runSimulation(event) {
           ? ` · recall ${(metrics.mean_recall * 100).toFixed(1)}% · top ${(metrics.top_correct_fraction * 100).toFixed(1)}%${metrics.sweep_runs > 1 ? ` over ${metrics.sweep_runs} seeds (worst ${(metrics.worst_run_recall * 100).toFixed(1)}%)` : ""}`
           : "";
       setStatus(
-        `${cfg.scenario} · ${cfg.nodes} nodes · ${cfg.seeds} seed node${cfg.seeds === 1 ? "" : "s"} · K ${cfg.k} · α ${cfg.alpha} · ${delivery}${cfg.maintenance ? " · maintenance 20m" : ""} · seed ${cfg.schedule_seed} · ${payload.frames.length} events · settled: ${payload.settled ? "yes" : "no"}${convergence}`,
+        `${cfg.scenario} · ${cfg.nodes} nodes · ${cfg.seeds} seed node${cfg.seeds === 1 ? "" : "s"} · K ${cfg.k} · α ${cfg.alpha} · ${delivery}${cfg.maintenance ? ` · maintenance ${cfg.maintenance_minutes}m` : ""} · seed ${cfg.schedule_seed} · ${payload.frames.length} events · settled: ${payload.settled ? "yes" : "no"}${convergence}`,
         payload.settled ? "ok" : "",
       );
     }

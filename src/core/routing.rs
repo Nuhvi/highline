@@ -104,6 +104,10 @@ impl RoutingTable {
         self.k
     }
 
+    pub(crate) fn buckets(&self) -> &[Vec<RoutingEntry>] {
+        &self.buckets
+    }
+
     pub fn local(&self) -> EndpointId {
         self.local
     }

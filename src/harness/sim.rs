@@ -240,13 +240,17 @@ pub struct World {
     now: Duration,
     actors: BTreeMap<ActorId, SimActor>,
     by_peer: BTreeMap<EndpointId, ActorId>,
+    sybil_ids: BTreeSet<EndpointId>,
     events: BinaryHeap<Queued>,
     cancelled: BTreeSet<CancelKey>,
     pending_cancels: BTreeMap<CancelKey, usize>,
+    online_changes: Vec<(ActorId, bool)>,
     next_actor: u64,
     next_event: u64,
     next_trace: u64,
     trace: Vec<TraceRecord>,
+    trace_at: Vec<Duration>,
+    capture_trace: bool,
     check_invariants: bool,
     violations: Vec<InvariantViolation>,
 }
@@ -264,13 +268,17 @@ pub struct WorldCheckpoint {
     now: Duration,
     actors: BTreeMap<ActorId, SimActor>,
     by_peer: BTreeMap<EndpointId, ActorId>,
+    sybil_ids: BTreeSet<EndpointId>,
     pending: Vec<Queued>,
     cancelled: BTreeSet<CancelKey>,
     pending_cancels: Vec<(CancelKey, usize)>,
+    online_changes: Vec<(ActorId, bool)>,
     next_actor: u64,
     next_event: u64,
     next_trace: u64,
     trace: Vec<TraceRecord>,
+    trace_at: Vec<Duration>,
+    capture_trace: bool,
     check_invariants: bool,
     violations: Vec<InvariantViolation>,
 }
@@ -320,13 +328,17 @@ impl World {
             now: Duration::ZERO,
             actors: BTreeMap::new(),
             by_peer: BTreeMap::new(),
+            sybil_ids: BTreeSet::new(),
             events: BinaryHeap::new(),
             cancelled: BTreeSet::new(),
             pending_cancels: BTreeMap::new(),
+            online_changes: Vec::new(),
             next_actor: 1,
             next_event: 1,
             next_trace: 1,
             trace: Vec::new(),
+            trace_at: Vec::new(),
+            capture_trace: true,
             check_invariants: false,
             violations: Vec::new(),
         }
@@ -339,6 +351,28 @@ impl World {
     /// Check protocol and world invariants after every core transition.
     pub fn enable_invariant_checks(&mut self) {
         self.check_invariants = true;
+    }
+
+    /// Disable per-step invariant checks for throughput-focused runs.
+    pub fn disable_invariant_checks(&mut self) {
+        self.check_invariants = false;
+    }
+
+    /// Stop retaining full trace records. The world still keeps just enough
+    /// timing metadata for incremental invariant checks and streaming
+    /// consumers, which avoids quadratic memory growth for long UI runs.
+    pub fn disable_trace_history(&mut self) {
+        self.capture_trace = false;
+        self.trace.clear();
+        self.trace.shrink_to_fit();
+    }
+
+    pub(crate) fn trace_record_count(&self) -> u64 {
+        self.next_trace.saturating_sub(1)
+    }
+
+    pub(crate) fn trace_time_at(&self, index: usize) -> Option<Duration> {
+        self.trace_at.get(index).copied()
     }
 
     pub fn violations(&self) -> &[InvariantViolation] {
@@ -366,6 +400,11 @@ impl World {
         self.events = BinaryHeap::from(pending);
     }
 
+    /// True when at least one queued delivery or action remains.
+    pub fn has_pending_work(&self) -> bool {
+        !self.events.is_empty()
+    }
+
     /// True when no deliveries remain and no core has an active query.
     pub fn is_quiescent(&self) -> bool {
         self.events.is_empty()
@@ -375,13 +414,14 @@ impl World {
                 .all(|actor| !actor.core.has_active_queries())
     }
 
-    pub fn checkpoint(&self) -> WorldCheckpoint {
+    fn checkpoint_inner(&self, include_trace: bool) -> WorldCheckpoint {
         WorldCheckpoint {
             config: self.config.clone(),
             rng: self.rng.clone(),
             now: self.now,
             actors: self.actors.clone(),
             by_peer: self.by_peer.clone(),
+            sybil_ids: self.sybil_ids.clone(),
             pending: self.events.clone().into_vec(),
             cancelled: self.cancelled.clone(),
             pending_cancels: self
@@ -389,21 +429,34 @@ impl World {
                 .iter()
                 .map(|(key, count)| (*key, *count))
                 .collect(),
+            online_changes: self.online_changes.clone(),
             next_actor: self.next_actor,
             next_event: self.next_event,
             next_trace: self.next_trace,
-            trace: self.trace.clone(),
+            trace: if include_trace {
+                self.trace.clone()
+            } else {
+                Vec::new()
+            },
+            trace_at: if include_trace {
+                self.trace_at.clone()
+            } else {
+                Vec::new()
+            },
+            capture_trace: self.capture_trace,
             check_invariants: self.check_invariants,
             violations: self.violations.clone(),
         }
     }
 
+    pub fn checkpoint(&self) -> WorldCheckpoint {
+        self.checkpoint_inner(true)
+    }
+
     /// A resumable checkpoint without the accumulated trace history. Useful
     /// for periodic UI snapshots that only need the current network state.
     pub fn state_checkpoint(&self) -> WorldCheckpoint {
-        let mut checkpoint = self.checkpoint();
-        checkpoint.trace.clear();
-        checkpoint
+        self.checkpoint_inner(false)
     }
 
     pub fn from_checkpoint(checkpoint: WorldCheckpoint) -> Self {
@@ -413,13 +466,17 @@ impl World {
             now: checkpoint.now,
             actors: checkpoint.actors,
             by_peer: checkpoint.by_peer,
+            sybil_ids: checkpoint.sybil_ids,
             events: BinaryHeap::from(checkpoint.pending),
             cancelled: checkpoint.cancelled,
             pending_cancels: checkpoint.pending_cancels.into_iter().collect(),
+            online_changes: checkpoint.online_changes,
             next_actor: checkpoint.next_actor,
             next_event: checkpoint.next_event,
             next_trace: checkpoint.next_trace,
             trace: checkpoint.trace,
+            trace_at: checkpoint.trace_at,
+            capture_trace: checkpoint.capture_trace,
             check_invariants: checkpoint.check_invariants,
             violations: checkpoint.violations,
         }
@@ -494,7 +551,13 @@ impl World {
             .get_mut(&actor)
             .ok_or(WorldError::UnknownActor(actor))?;
         state.sybil = true;
+        self.sybil_ids.insert(state.peer.id);
         Ok(())
+    }
+
+    /// Drain online/offline transitions processed since the last call.
+    pub fn take_online_changes(&mut self) -> Vec<(ActorId, bool)> {
+        std::mem::take(&mut self.online_changes)
     }
 
     pub fn k(&self) -> usize {
@@ -503,6 +566,10 @@ impl World {
 
     pub fn alpha(&self) -> usize {
         self.config.alpha
+    }
+
+    pub(crate) fn actor_is_sybil(&self, actor: ActorId) -> bool {
+        self.actors.get(&actor).is_some_and(|state| state.sybil)
     }
 
     pub fn is_online(&self, actor: ActorId) -> Result<bool, WorldError> {
@@ -614,51 +681,55 @@ impl World {
             let actor = queued.actor;
             match queued.work {
                 Work::SetOnline { online } => {
-                    if let Some(state) = self.actors.get_mut(&actor) {
+                    if let Some(state) = self.actors.get_mut(&actor)
+                        && state.online != online
+                    {
                         state.online = online;
+                        self.online_changes.push((actor, online));
                     }
                     continue;
                 }
                 Work::Core { input, cause, .. } => {
-                    let sybil_ids: BTreeSet<EndpointId> =
-                        if self.actors.get(&actor).is_some_and(|state| state.sybil) {
-                            self.actors
-                                .values()
-                                .filter(|state| state.sybil)
-                                .map(|state| state.peer.id)
-                                .collect()
-                        } else {
-                            BTreeSet::new()
-                        };
-                    let state = self
-                        .actors
-                        .get_mut(&actor)
-                        .expect("events are only scheduled for existing actors");
-                    if !state.online && drops_while_offline(&input) {
-                        continue;
-                    }
-                    let outcome = state.core.step(queued.at, input.clone());
-                    let sybil = state.sybil;
-                    if sybil {
-                        // Sybil routing tables are attacker-controlled: they
-                        // retain only the Sybil fleet, never honest peers.
-                        state.core.retain_routes(|id| sybil_ids.contains(&id));
-                    }
-                    let revision = state.core.revision();
-                    let mut effects = outcome.effects;
-                    if sybil {
-                        for effect in &mut effects {
-                            if let Effect::SendResponse {
-                                kind: crate::core::ResponseKind::FindNode { contacts },
-                                ..
-                            } = effect
-                            {
-                                contacts.retain(|contact| {
-                                    self.by_peer
-                                        .get(&contact.id)
-                                        .and_then(|actor| self.actors.get(actor))
-                                        .is_some_and(|actor| actor.sybil)
-                                });
+                    let sybil = self.actors.get(&actor).is_some_and(|state| state.sybil);
+                    let revision;
+                    let mut effects;
+                    let decisions;
+                    {
+                        let World {
+                            actors,
+                            by_peer,
+                            sybil_ids,
+                            ..
+                        } = self;
+                        let state = actors
+                            .get_mut(&actor)
+                            .expect("events are only scheduled for existing actors");
+                        if !state.online && drops_while_offline(&input) {
+                            continue;
+                        }
+                        let outcome = state.core.step(queued.at, input.clone());
+                        if sybil {
+                            // Sybil routing tables are attacker-controlled: they
+                            // retain only the Sybil fleet, never honest peers.
+                            state.core.retain_routes(|id| sybil_ids.contains(&id));
+                        }
+                        revision = state.core.revision();
+                        effects = outcome.effects;
+                        decisions = outcome.decisions;
+                        if sybil {
+                            for effect in &mut effects {
+                                if let Effect::SendResponse {
+                                    kind: crate::core::ResponseKind::FindNode { contacts },
+                                    ..
+                                } = effect
+                                {
+                                    contacts.retain(|contact| {
+                                        by_peer
+                                            .get(&contact.id)
+                                            .and_then(|actor| actors.get(actor))
+                                            .is_some_and(|actor| actor.sybil)
+                                    });
+                                }
                             }
                         }
                     }
@@ -673,13 +744,16 @@ impl World {
                         revision,
                         input,
                         effects,
-                        decisions: outcome.decisions,
+                        decisions,
                     };
 
                     for effect in &record.effects {
                         self.apply_effect(actor, record.at, record.id, effect);
                     }
-                    self.trace.push(record.clone());
+                    self.trace_at.push(record.at);
+                    if self.capture_trace {
+                        self.trace.push(record.clone());
+                    }
                     if self.check_invariants {
                         let violations = invariants::check_step(self, &record);
                         self.violations.extend(violations);

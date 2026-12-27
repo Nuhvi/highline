@@ -893,62 +893,110 @@ pub fn measure_find_node_queries(
     measure_queries_inner(world, identities, k, true)
 }
 
+/// A completed query captured while stepping a world.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueryCompletion {
+    pub actor: ActorId,
+    pub query: crate::core::QueryId,
+    pub target: Target,
+    pub completed_at: Duration,
+    pub returned: Vec<EndpointId>,
+}
+
+/// Append every `QueryCompleted` decision in `record` to `out`.
+pub fn collect_query_completions(
+    record: &super::sim::TraceRecord,
+    identities: &BTreeMap<ActorId, EndpointId>,
+    out: &mut Vec<QueryCompletion>,
+) {
+    if !identities.contains_key(&record.actor) {
+        return;
+    }
+    for decision in &record.decisions {
+        if let Decision::QueryCompleted {
+            query,
+            target,
+            closest,
+        } = decision
+        {
+            out.push(QueryCompletion {
+                actor: record.actor,
+                query: *query,
+                target: *target,
+                completed_at: record.at,
+                returned: closest.iter().map(|entry| entry.id).collect(),
+            });
+        }
+    }
+}
+
+/// Evaluate captured query completions against the true closest nodes.
+pub fn measure_completions(
+    identities: &BTreeMap<ActorId, EndpointId>,
+    live: &[EndpointId],
+    k: usize,
+    completions: impl IntoIterator<Item = QueryCompletion>,
+    find_node_only: bool,
+) -> ConvergenceSummary {
+    let mut queries = Vec::new();
+    for completion in completions {
+        let Some(&actor_identity) = identities.get(&completion.actor) else {
+            continue;
+        };
+        if find_node_only && completion.target == Target::from(actor_identity) {
+            continue;
+        }
+        let expected = closest_of(live, &completion.target, k);
+        let returned = completion.returned;
+        let expected_set: BTreeSet<EndpointId> = expected.iter().copied().collect();
+        let hits = returned
+            .iter()
+            .filter(|identity| expected_set.contains(*identity))
+            .count();
+        let recall = if expected.is_empty() {
+            1.0
+        } else {
+            hits as f64 / expected.len() as f64
+        };
+        let top_correct = returned.first() == expected.first();
+        queries.push(QueryMeasurement {
+            actor: completion.actor,
+            query: completion.query,
+            target: completion.target,
+            completed_at: completion.completed_at,
+            returned,
+            expected,
+            hits,
+            recall,
+            top_correct,
+        });
+    }
+    summarize(queries)
+}
+
+pub fn live_identities(
+    world: &World,
+    identities: &BTreeMap<ActorId, EndpointId>,
+) -> Vec<EndpointId> {
+    identities
+        .iter()
+        .filter(|(actor, _)| world.is_online(**actor).unwrap_or(false))
+        .map(|(_, identity)| *identity)
+        .collect()
+}
+
 fn measure_queries_inner(
     world: &World,
     identities: &BTreeMap<ActorId, EndpointId>,
     k: usize,
     find_node_only: bool,
 ) -> ConvergenceSummary {
-    let live: Vec<EndpointId> = identities
-        .iter()
-        .filter(|(actor, _)| world.is_online(**actor).unwrap_or(false))
-        .map(|(_, identity)| *identity)
-        .collect();
-    let mut queries = Vec::new();
+    let live = live_identities(world, identities);
+    let mut completions = Vec::new();
     for record in world.trace() {
-        let Some(&actor_identity) = identities.get(&record.actor) else {
-            continue;
-        };
-        for decision in &record.decisions {
-            let Decision::QueryCompleted {
-                query,
-                target,
-                closest,
-            } = decision
-            else {
-                continue;
-            };
-            if find_node_only && *target == Target::from(actor_identity) {
-                continue;
-            }
-            let expected = closest_of(&live, target, k);
-            let returned: Vec<EndpointId> = closest.iter().map(|entry| entry.id).collect();
-            let expected_set: BTreeSet<EndpointId> = expected.iter().copied().collect();
-            let hits = returned
-                .iter()
-                .filter(|identity| expected_set.contains(*identity))
-                .count();
-            let recall = if expected.is_empty() {
-                1.0
-            } else {
-                hits as f64 / expected.len() as f64
-            };
-            let top_correct = returned.first() == expected.first();
-            queries.push(QueryMeasurement {
-                actor: record.actor,
-                query: *query,
-                target: *target,
-                completed_at: record.at,
-                returned,
-                expected,
-                hits,
-                recall,
-                top_correct,
-            });
-        }
+        collect_query_completions(record, identities, &mut completions);
     }
-
-    summarize(queries)
+    measure_completions(identities, &live, k, completions, find_node_only)
 }
 
 fn summarize(queries: Vec<QueryMeasurement>) -> ConvergenceSummary {

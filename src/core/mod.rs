@@ -586,6 +586,21 @@ impl Core {
         &self.routing
     }
 
+    pub(crate) fn alpha(&self) -> usize {
+        self.alpha
+    }
+
+    pub(crate) fn queries(&self) -> impl Iterator<Item = (QueryId, &Query)> {
+        self.queries.iter().map(|(&id, query)| (id, query))
+    }
+
+    /// Cheap incremental session sanity check for per-step invariants.
+    pub(crate) fn session_invariants_fast(&self) -> (bool, bool) {
+        let no_self = !self.sessions_by_peer.contains_key(&self.identity);
+        let one_per_peer = self.sessions.len() == self.sessions_by_peer.len();
+        (no_self, one_per_peer)
+    }
+
     pub(crate) fn retain_routes(&mut self, keep: impl FnMut(EndpointId) -> bool) {
         self.routing.retain_entries(keep);
     }

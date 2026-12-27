@@ -12,6 +12,7 @@ serde = { version = "1", features = ["derive"] }
 anyhow = "1"
 clap = { version = "4.5", features = ["derive"] }
 data-encoding = "2"
+flate2 = "1"
 iroh = { version = "1.7.0", default-features = false, features = ["portmapper", "tls-ring"] }
 postcard = { version = "=2.0.0-rc.5", features = ["std"] }
 rcgen = "0.14"
@@ -22,6 +23,24 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 [features]
 default = []
 harness = []
+
+# The web simulator is normally launched with the dev profile. Keep full debug
+# info for this crate while optimizing dependencies such as Ed25519 key
+# grinding, which otherwise dominates attack scenario setup time.
+# Keep hot simulation loops fast even when launched with `cargo run` in dev
+# mode, while leaving third-party dependencies other than key-grinding code
+# at normal debug settings.
+[profile.dev.package.highline]
+opt-level = 2
+
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+
+[profile.dev.package.ed25519-dalek]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
 
 [[example]]
 name = "web_sim"
