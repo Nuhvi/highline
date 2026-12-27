@@ -435,6 +435,25 @@ function formatEstimate(value) {
   return Number(value).toLocaleString("en-US");
 }
 
+function formatEstimateConfidence(estimator) {
+  if (!estimator || estimator.dht_size_std_dev_bps == null) return "";
+  const margin = (Number(estimator.dht_size_std_dev_bps) * 2) / 100;
+  return ` ± ${margin.toFixed(1)}%`;
+}
+
+function estimatorRangeFraction(estimator) {
+  const radiusFraction = Math.max(0, Math.min(0.5, fractionFromHex(estimator.radius)));
+  return Math.min(1, radiusFraction * 2);
+}
+
+function formatRingShare(fraction) {
+  const percent = fraction * 100;
+  if (!(percent > 0)) return "0%";
+  if (percent >= 10) return `${percent.toFixed(1)}%`;
+  if (percent >= 1) return `${percent.toFixed(2)}%`;
+  return `${percent.toPrecision(2)}%`;
+}
+
 function cancelPendingPreview() {
   if (state.previewTimer != null) {
     clearTimeout(state.previewTimer);
@@ -997,6 +1016,8 @@ function renderSecureRange(centerX, centerY, selectedNode) {
   if (!estimator || state.queryTargetFraction == null) return "";
   const fraction = Math.max(0, Math.min(0.5, fractionFromHex(estimator.radius)));
   if (!(fraction > 0)) return "";
+  const rangeShare = formatRingShare(estimatorRangeFraction(estimator));
+  const selectionShare = formatRingShare(Math.min(1, fraction * 4));
   const targetAngle = -Math.PI / 2 + state.queryTargetFraction * Math.PI * 2;
   const halfAngle = fraction * Math.PI * 2;
   const radius = TARGET_RING_RADIUS;
@@ -1020,12 +1041,11 @@ function renderSecureRange(centerX, centerY, selectedNode) {
   const labelY = centerY + Math.sin(targetAngle) * labelRadius;
   const cos = Math.cos(targetAngle);
   const anchor = cos > 0.25 ? "start" : cos < -0.25 ? "end" : "middle";
-  const label = `N ≈ ${formatEstimate(estimator.dht_size)}`;
   return `
     <g class="secure-range">
-      <title>Secure range E[Dₖ] = 0x${escapeHtml(estimator.radius)} · DHT size estimate ${escapeHtml(formatEstimate(estimator.dht_size))}</title>
+      <title>Expected K-node range: ${rangeShare} of the ring (radius E[Dₖ] = 0x${escapeHtml(estimator.radius)}) · secure selection expands to 2 × radius (${selectionShare} of the ring)</title>
       ${arcs}
-      <text class="secure-range-label" x="${labelX.toFixed(1)}" y="${labelY.toFixed(1)}" text-anchor="${anchor}" dominant-baseline="middle">${escapeHtml(label)}</text>
+      <text class="secure-range-label" x="${labelX.toFixed(1)}" y="${labelY.toFixed(1)}" text-anchor="${anchor}" dominant-baseline="middle">K-node range · ${rangeShare} of ring</text>
     </g>`;
 }
 
@@ -1582,8 +1602,9 @@ function queryPreviewHtml(actor, preview) {
   const pathRounds = roundBlocks.join("");
 
   const estimator = state.nodeStates.get(actor.actor)?.estimator;
+  const estimatorRangeShare = estimator ? formatRingShare(estimatorRangeFraction(estimator)) : "";
   const estimatorMeta = estimator
-    ? `<span title="Secure selection radius E[Dₖ] and DHT size estimate at this node">N ≈ ${escapeHtml(formatEstimate(estimator.dht_size))} · E[Dₖ] 0x${escapeHtml(shortHex(estimator.radius, 8))}</span>`
+    ? `<span title="Expected K-node range and robust DHT size estimate at this node; ± is the 95% confidence interval">N ≈ ${escapeHtml(formatEstimate(estimator.dht_size))}${escapeHtml(formatEstimateConfidence(estimator))} · K-node range ${escapeHtml(estimatorRangeShare)} of ring</span>`
     : "";
   const finalRoles = preview.final.map(
     (entry) => state.actorsById.get(entry.actor)?.role ?? "member",
@@ -1746,11 +1767,17 @@ function renderInspector() {
   const routes = routesOf(node);
   const bucketSize = state.sim.config.k;
   const estimator = node.estimator;
-  const estimatorSize = estimator ? `≈ ${formatEstimate(estimator.dht_size)}` : "–";
+  const estimatorSize = estimator
+    ? `≈ ${formatEstimate(estimator.dht_size)}${formatEstimateConfidence(estimator)}`
+    : "–";
   const estimatorRadius = estimator ? `0x${shortHex(estimator.radius, 8)}` : "–";
   const estimatorFraction = estimator
     ? Math.max(0, Math.min(0.5, fractionFromHex(estimator.radius)))
     : 0;
+  const estimatorRangeShare = estimator ? formatRingShare(estimatorRangeFraction(estimator)) : "–";
+  const estimatorSelectionShare = estimator
+    ? formatRingShare(Math.min(1, estimatorFraction * 4))
+    : "–";
   const activeQueryChips = (node.query?.candidates ?? [])
     .map((label) => {
       const isRequested = node.query.requested.includes(label);
@@ -1813,8 +1840,8 @@ function renderInspector() {
       <div class="metric"><span>Buckets used</span><strong>${node.buckets.length}</strong></div>
       <div class="metric"><span>Sessions</span><strong>${node.sessions}</strong></div>
       <div class="metric"><span>Active dials</span><strong>${node.dials}</strong></div>
-      <div class="metric" title="Conservative DHT size estimate derived from this node's secure selection radius"><span>DHT size est.</span><strong>${estimatorSize}</strong></div>
-      <div class="metric" title="${estimator ? `Expected K-th ring distance E[Dₖ], half-width ${(estimatorFraction * 100).toFixed(2)}% of the ring; shown as the outer-ring arc around the query target` : "Not enough distinct lookup targets observed yet"}"><span>Secure radius</span><strong>${estimatorRadius}</strong></div>
+      <div class="metric" title="Median DHT size estimate from observed lookup distances; ± is the 95% confidence interval estimated from the sample count"><span>DHT size est.</span><strong>${estimatorSize}</strong></div>
+      <div class="metric" title="${estimator ? `Expected K-node range around a query target: ${estimatorRangeShare} of the ring (radius E[Dₖ] = ${estimatorRadius}); secure selection expands to 2 × radius (${estimatorSelectionShare} of the ring)` : "Not enough distinct lookup targets observed yet"}"><span>K-node range</span><strong>${estimatorRangeShare} of ring</strong></div>
     </div>
     ${activeQuery}
     <div class="section-title">Routing buckets · width ${bucketSize}</div>

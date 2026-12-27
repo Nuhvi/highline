@@ -61,9 +61,9 @@ const MAX_ALPHA: usize = 64;
 const MAX_STORED_RUNS: usize = 4;
 const MAX_CACHED_SIMULATIONS: usize = 12;
 const MAX_SWEEP_RUNS: usize = 16;
-const MAX_SYBILS: usize = 512;
+const MAX_SYBILS: usize = attack::MAX_TARGET_ECLIPSE_SYBILS;
 const MAX_ATTACK_BUCKETS: usize = 8;
-const MAX_ACTORS: usize = 400;
+const MAX_ACTORS: usize = 2048;
 const DEFAULT_MAINTENANCE_MINUTES: u64 = 20;
 const MAX_MAINTENANCE_MINUTES: u64 = 24 * 60;
 const PREVIEW_CHECKPOINT_INTERVAL: usize = 2_000;
@@ -186,8 +186,10 @@ struct WebNodeDelta {
 struct WebEstimator {
     /// Conservative secure-selection radius E[D_k], encoded as hex distance.
     radius: Distance,
-    /// Conservative DHT size estimate derived from `radius`.
+    /// Robust DHT size estimate.
     dht_size: u64,
+    /// Relative standard deviation of the DHT size estimate in basis points.
+    dht_size_std_dev_bps: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -2120,6 +2122,7 @@ fn web_estimator(snapshot: &CoreSnapshot) -> Option<WebEstimator> {
     Some(WebEstimator {
         radius: snapshot.secure_radius?,
         dht_size: snapshot.dht_size_estimate?,
+        dht_size_std_dev_bps: snapshot.dht_size_std_dev_bps?,
     })
 }
 

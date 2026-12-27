@@ -227,6 +227,70 @@ impl Distance {
     pub fn leading_zeros(&self) -> u16 {
         self.0.leading_zeros()
     }
+
+    pub(crate) fn fraction(&self) -> f64 {
+        let bytes = self.as_bytes();
+        let mut top = 0u64;
+        for byte in &bytes[..8] {
+            top = (top << 8) | u64::from(*byte);
+        }
+        top as f64 / 2f64.powi(64)
+    }
+
+    pub(crate) fn from_fraction(fraction: f64) -> Self {
+        let fraction = fraction.clamp(0.0, 0.5);
+        let scaled = (fraction * 2f64.powi(64)).round() as u64;
+        let mut bytes = [0u8; ID_LEN];
+        bytes[..8].copy_from_slice(&scaled.to_be_bytes());
+        if scaled == 0 && fraction > 0.0 {
+            bytes[ID_LEN - 1] = 1;
+        }
+        Self::from_bytes(bytes)
+    }
+
+    /// Multiply this distance by a small factor, widening to 40 bytes so the
+    /// product can be compared without overflow.
+    pub(crate) fn mul_small(&self, factor: usize) -> [u8; 40] {
+        let factor = factor as u64;
+        let mut out = [0u8; 40];
+        let mut carry = 0u128;
+        for (index, byte) in self.as_bytes().iter().enumerate().rev() {
+            let value = u128::from(*byte) * u128::from(factor) + carry;
+            out[index + 8] = value as u8;
+            carry = value >> 8;
+        }
+        for index in (0..8).rev() {
+            out[index] = carry as u8;
+            carry >>= 8;
+        }
+        debug_assert_eq!(carry, 0);
+        out
+    }
+
+    /// Band index in `0..bands` for this distance relative to `window_radius`.
+    pub(crate) fn band(&self, window_radius: &Self, bands: usize) -> usize {
+        if bands <= 1 {
+            return 0;
+        }
+        if window_radius.leading_zeros() == 256 {
+            return 0;
+        }
+        if self >= window_radius {
+            return bands - 1;
+        }
+        let scaled_distance = self.mul_small(bands);
+        let mut low = 0usize;
+        let mut high = bands;
+        while low + 1 < high {
+            let mid = low + (high - low) / 2;
+            if scaled_distance >= window_radius.mul_small(mid) {
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+        low.min(bands - 1)
+    }
 }
 
 fn write_hex(bytes: &[u8; ID_LEN], f: &mut Formatter<'_>) -> fmt::Result {

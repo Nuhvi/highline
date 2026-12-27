@@ -31,6 +31,8 @@ use crate::core::Decision;
 use crate::{Distance, RoutingChange, Target};
 
 const KEYPAIR_LIMIT: u64 = 1 << 24;
+/// Upper bound for target-eclipse Sybil simulations.
+pub const MAX_TARGET_ECLIPSE_SYBILS: usize = 1024;
 
 const fn ms(value: u64) -> Duration {
     Duration::from_millis(value)
@@ -132,8 +134,8 @@ pub(crate) fn prepare_target_eclipse(
         "honest node count must be between 1 and 253"
     );
     assert!(
-        (1..=512).contains(&sybils),
-        "Sybil count must be between 1 and 512"
+        (1..=MAX_TARGET_ECLIPSE_SYBILS).contains(&sybils),
+        "Sybil count must be between 1 and {MAX_TARGET_ECLIPSE_SYBILS}"
     );
     let honest: Vec<(EndpointId, IpAddr)> = (0..honest_nodes)
         .map(|index| (honest_identity(index), honest_address(index)))
@@ -380,7 +382,10 @@ impl TargetEclipseConfig {
             self.honest_nodes <= 253,
             "honest node count must be at most 253"
         );
-        assert!(self.sybils <= 512, "Sybil count must be at most 512");
+        assert!(
+            self.sybils <= MAX_TARGET_ECLIPSE_SYBILS,
+            "Sybil count must be at most {MAX_TARGET_ECLIPSE_SYBILS}"
+        );
         assert!(
             self.sybils >= minimum_target_eclipse_sybils(self.k),
             "Sybil count must exceed 4 * K"

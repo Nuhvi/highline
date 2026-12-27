@@ -11,10 +11,11 @@
 //! separate input carrying their authentication level rather than by this
 //! confirmed-session notification.
 
+pub(crate) mod closest_nodes;
+pub(crate) mod dht_size;
 pub mod id;
 pub mod query;
 pub mod routing;
-pub(crate) mod selection;
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -22,12 +23,13 @@ use std::time::Duration;
 use iroh_base::{EndpointAddr, EndpointId};
 use serde::{Deserialize, Serialize};
 
+use self::closest_nodes::select_secure;
+use self::dht_size::DhtSizeEstimator;
 use self::id::{Distance, Target};
 use self::query::{ClosestNode, Query};
 use self::routing::{
     BUCKET_COUNT, BUCKET_SIZE, RoutingChange, RoutingEntry, RoutingSnapshot, RoutingTable,
 };
-use self::selection::{DhtSizeEstimator, take_until_secure};
 
 pub use self::query::{QueryId, RequestId};
 pub use self::routing::DEFAULT_STALE_TIMEOUT;
@@ -410,8 +412,10 @@ pub struct CoreSnapshot {
     /// Conservative secure-selection radius E[D_k], when the size estimator
     /// has trusted observations from enough distinct targets.
     pub secure_radius: Option<Distance>,
-    /// Conservative DHT size estimate derived from `secure_radius`.
+    /// Robust median DHT size estimate from observed lookup distances.
     pub dht_size_estimate: Option<u64>,
+    /// Relative standard deviation of the DHT size estimate in basis points.
+    pub dht_size_std_dev_bps: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -583,8 +587,8 @@ impl Core {
         !self.queries.is_empty()
     }
 
-    pub(crate) fn query_selection_radius(&self) -> Option<Distance> {
-        Some(self.size_estimator.secure_radius().unwrap_or(Distance::MAX))
+    pub(crate) fn query_selection_radius(&self) -> Distance {
+        self.size_estimator.estimated_radius()
     }
 
     pub fn routing(&self) -> &RoutingTable {
@@ -627,17 +631,30 @@ impl Core {
     }
 
     pub fn snapshot(&self) -> CoreSnapshot {
-        let secure_radius = self.size_estimator.secure_radius();
-        let dht_size_estimate = self
+        // TODO: rethink all this and see what is worth caching
+        let (secure_radius, dht_size_estimate, dht_size_std_dev_bps) = if self
             .size_estimator
-            .dht_size_estimate(self.routing.k())
-            .map(|estimate| estimate.round() as u64);
+            .is_empty()
+        {
+            (None, None, None)
+        } else {
+            (
+                Some(self.size_estimator.estimated_radius()),
+                Some(
+                    self.size_estimator
+                        .dht_size_estimate(self.routing.k())
+                        .round() as u64,
+                ),
+                Some((self.size_estimator.dht_size_relative_std_dev() * 10_000.0).round() as u64),
+            )
+        };
         CoreSnapshot {
             identity: self.identity,
             revision: self.revision,
             alpha: self.alpha,
             secure_radius,
             dht_size_estimate,
+            dht_size_std_dev_bps,
             dials: self
                 .dials
                 .iter()
@@ -875,6 +892,16 @@ impl Core {
     ) -> QueryId {
         let query_id = self.allocate_query();
         let mut query = Query::new(self.identity, target, self.routing.k(), self.alpha);
+        if self.size_estimator.is_empty() && initial.len() >= self.routing.k() {
+            let mut distances: Vec<Distance> = initial
+                .iter()
+                .filter(|node| **node != self.identity)
+                .map(|node| Target::from(*node).distance_to(&target))
+                .collect();
+            distances.sort_unstable();
+            distances.truncate(self.routing.k());
+            self.size_estimator.observe(&distances, self.routing.k());
+        }
         for node in initial {
             query.add_candidate(node);
         }
@@ -1231,8 +1258,7 @@ impl Core {
                     .filter(|node| !(self_target && node.id == self.identity))
                     .map(|node| node.distance)
                     .collect();
-                self.size_estimator
-                    .observe(query.target(), &distances, query.k());
+                self.size_estimator.observe(&distances, query.k());
                 outcome.decisions.push(Decision::QueryCompleted {
                     query: query_id,
                     target: query.target(),
@@ -1323,17 +1349,13 @@ impl Core {
         // Exclude the requester before applying K, otherwise a requester that
         // ranks in the responder's closest K silently receives only K - 1
         // contacts even when more routed peers are available.
-        let ranked: Vec<(Distance, EndpointId)> = self
-            .routing
-            .closest(target, self.routing.len())
-            .into_iter()
-            .filter(|entry| entry.id() != requester)
-            .map(|entry| (Target::from(entry.id()).distance_to(target), entry.id()))
-            .collect();
-        take_until_secure(
-            &ranked,
+        select_secure(
+            self.routing
+                .entries()
+                .filter(|entry| entry.id() != requester)
+                .map(|entry| (Target::from(entry.id()).distance_to(target), entry.id())),
             self.routing.k(),
-            Some(self.size_estimator.secure_radius().unwrap_or(Distance::MAX)),
+            self.query_selection_radius(),
         )
         .into_iter()
         .filter_map(|(_, id)| self.contacts.get(&id).cloned())

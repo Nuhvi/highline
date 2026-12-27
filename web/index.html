@@ -81,7 +81,7 @@
         </label>
         <label id="control-sybils" title="Number of Sybil identities ground to sit closer to the target than every honest node; must exceed 4 × K" hidden>
           <span>Sybils</span>
-          <input id="sybils" type="number" min="33" max="512" step="1" value="33">
+          <input id="sybils" type="number" min="33" max="1024" step="1" value="33">
         </label>
         <label id="control-buckets" title="Victim routing buckets to fill with K Sybils each" hidden>
           <span>Buckets</span>
@@ -170,13 +170,13 @@
         <div class="panel-heading">
           <div>
             <h2>Routing graph</h2>
-            <p class="hint">Nodes sit on the 256-bit ID ring. Select a node, then click the outer target ring to preview a query; the outer arc shows that node’s E[Dₖ] secure range around the target.</p>
+            <p class="hint">Nodes sit on the 256-bit ID ring. Select a node, then click the outer target ring to preview a query; the outer arc shows that node’s expected K-node range as a share of the ring (secure selection expands to 2 × that radius).</p>
           </div>
           <div class="legend" aria-label="Legend">
             <span><i class="legend-line route"></i>routed peer</span>
             <span><i class="legend-line candidate"></i>query candidate</span>
             <span><i class="legend-line query"></i>query path</span>
-            <span><i class="legend-line secure"></i>secure range E[Dₖ]</span>
+            <span><i class="legend-line secure"></i>expected K-node range</span>
             <span><i class="legend-line message"></i>current-step message</span>
             <span><i class="legend-ring final"></i>closest result</span>
             <span><i class="legend-diamond target"></i>query target</span>
