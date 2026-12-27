@@ -61,6 +61,7 @@ const state = {
   queryPreview: null,
   queryFocusActor: null,
   queryFocusRound: null,
+  queryFocusInitial: false,
   previewSeq: 0,
   previewTimer: null,
   previewAbort: null,
@@ -191,36 +192,27 @@ function applyQueryFocusClasses() {
     focusActor == null ? null : preview?.path.find((step) => step.actor === focusActor);
   const roundSteps =
     focusRound == null ? [] : (preview?.path ?? []).filter((step) => step.round === focusRound);
+  const initialMode = state.queryFocusInitial && preview != null;
   const nodeMode = focusStep != null;
-  const roundMode = !nodeMode && roundSteps.length > 0;
-  const active = nodeMode || roundMode;
+  const roundMode = !nodeMode && !initialMode && roundSteps.length > 0;
+  const active = nodeMode || roundMode || initialMode;
   const children = new Set(nodeMode ? focusStep.discovered : []);
   const parent = nodeMode ? focusStep.discoveredBy : null;
+  const initialEntries =
+    preview?.initial ??
+    (preview?.seen ?? []).filter(
+      (entry) => entry.actor !== state.selectedActor && entry.discoveredBy == null,
+    );
+  const initialActors = new Set(initialEntries.map((entry) => entry.actor));
   const roundActors = new Set(roundSteps.map((step) => step.actor));
+  const roundNewActors = new Set(roundSteps.flatMap((step) => step.discovered));
   const roundUsesOrigin =
     roundMode && roundSteps.some((step) => step.discoveredBy == null);
-
-  const level2Actors = new Set();
-  const level3Actors = new Set();
-  const secondaryEdges = new Map();
-  if (roundMode && preview) {
-    const neighborsOf = (actor) => preview.neighbors?.[actor] ?? [];
-    const addSecondary = (from, to, level) => {
-      if (from === to || to === state.selectedActor) return;
-      const key = `${from}->${to}`;
-      const existing = secondaryEdges.get(key);
-      if (existing == null || level < existing) {
-        secondaryEdges.set(key, level);
-      }
-    };
+  const roundDiscoveryEdges = new Set();
+  if (roundMode) {
     for (const step of roundSteps) {
-      for (const child of neighborsOf(step.actor)) {
-        addSecondary(step.actor, child, 2);
-        level2Actors.add(child);
-        for (const grandchild of neighborsOf(child)) {
-          addSecondary(child, grandchild, 3);
-          level3Actors.add(grandchild);
-        }
+      for (const child of step.discovered) {
+        roundDiscoveryEdges.add(`${step.actor}->${child}`);
       }
     }
   }
@@ -231,29 +223,22 @@ function applyQueryFocusClasses() {
   ui.graph.querySelectorAll(".node[data-actor]").forEach((element) => {
     const actor = Number(element.dataset.actor);
     element.classList.toggle("query-focus-root", nodeMode && actor === focusActor);
-    element.classList.toggle("query-focus-child", nodeMode && children.has(actor));
+    element.classList.toggle(
+      "query-focus-child",
+      (nodeMode && children.has(actor)) || (roundMode && roundNewActors.has(actor)),
+    );
     element.classList.toggle(
       "query-focus-parent",
       nodeMode && parent != null && actor === parent && actor !== focusActor && !children.has(actor),
     );
     element.classList.toggle("query-focus-round", roundMode && roundActors.has(actor));
+    element.classList.toggle("query-focus-initial", initialMode && initialActors.has(actor));
     element.classList.toggle(
       "query-focus-origin",
       roundUsesOrigin && actor === state.selectedActor,
     );
-    const isRound = roundMode && roundActors.has(actor);
-    element.classList.toggle(
-      "query-focus-level2",
-      roundMode && !isRound && actor !== state.selectedActor && level2Actors.has(actor),
-    );
-    element.classList.toggle(
-      "query-focus-level3",
-      roundMode &&
-        !isRound &&
-        actor !== state.selectedActor &&
-        !level2Actors.has(actor) &&
-        level3Actors.has(actor),
-    );
+    element.classList.toggle("query-focus-level2", false);
+    element.classList.toggle("query-focus-level3", false);
   });
 
   ui.graph.querySelectorAll(".connection.discovery").forEach((element) => {
@@ -267,7 +252,10 @@ function applyQueryFocusClasses() {
       "focus-parent",
       nodeMode && parent != null && from === parent && to === focusActor,
     );
-    element.classList.toggle("focus-round", roundMode && roundActors.has(to));
+    element.classList.toggle(
+      "focus-round",
+      roundMode && roundDiscoveryEdges.has(`${from}->${to}`),
+    );
   });
 
   ui.graph.querySelectorAll(".connection.origin-route").forEach((element) => {
@@ -278,32 +266,7 @@ function applyQueryFocusClasses() {
   });
 
   const secondaryGroup = ui.graph.querySelector(".secondary-routes");
-  if (secondaryGroup) {
-    if (!roundMode) {
-      secondaryGroup.innerHTML = "";
-    } else {
-      const active = activeActors();
-      const dense = active.length > 24;
-      const averageArc = (Math.PI * 2 * RING_RADIUS) / Math.max(1, active.length);
-      const compactRadius = Math.max(2.2, Math.min(12, averageArc * 0.32));
-      const startRadius = dense ? compactRadius : 24;
-      const endRadius = (dense ? compactRadius : 24) + 2;
-      const positions = nodePositions(active);
-      const lines = [];
-      for (const [key, level] of secondaryEdges) {
-        const [fromActor, toActor] = key.split("->").map(Number);
-        const from = positions.get(fromActor);
-        const to = positions.get(toActor);
-        if (!from || !to) continue;
-        const length = Math.hypot(to.x - from.x, to.y - from.y);
-        if (length <= endRadius) continue;
-        lines.push(
-          `<path class="connection knowledge-edge level-${level}" data-from="${fromActor}" data-to="${toActor}" d="${inwardPath(from, to, { startRadius, endRadius, bend: 0.28 })}" marker-end="url(#query-arrow)"><title>Level ${level}: ${escapeHtml(actorLabel(fromActor))} → ${escapeHtml(actorLabel(toActor))}</title></path>`,
-        );
-      }
-      secondaryGroup.innerHTML = lines.join("");
-    }
-  }
+  if (secondaryGroup) secondaryGroup.innerHTML = "";
 
   const box = ui.queryPanel.querySelector(".query-box");
   if (box) box.classList.toggle("focus-active", active);
@@ -316,7 +279,10 @@ function applyQueryFocusClasses() {
     element.classList.toggle("focus-round", roundMode && roundActors.has(actor));
   });
 
-  ui.queryPanel.querySelectorAll(".query-round[data-query-round]").forEach((element) => {
+  ui.queryPanel.querySelectorAll(".query-stage.query-start").forEach((element) => {
+    element.classList.toggle("focus-active", initialMode);
+  });
+  ui.queryPanel.querySelectorAll("[data-query-round]").forEach((element) => {
     element.classList.toggle(
       "focus-active",
       roundMode && Number(element.dataset.queryRound) === focusRound,
@@ -331,16 +297,26 @@ function applyQueryFocusClasses() {
 
   const detail = ui.queryPanel.querySelector("[data-query-discovery]");
   if (!detail) return;
+  if (initialMode) {
+    detail.innerHTML = `<strong>Initial secure shortlist</strong> · highlighting ${initialActors.size} selected node${initialActors.size === 1 ? "" : "s"} on the ring`;
+    return;
+  }
   if (roundMode) {
-    const nodesHtml = roundSteps
+    const requests = roundSteps
       .map((step) => nodeRefHtmlForLabel(actorLabel(step.actor)))
       .join(" ");
-    detail.innerHTML = `<strong>Round ${focusRound}</strong> contacted ${nodesHtml} · highlighting the batch on the ring`;
+    const newlyDiscovered = roundSteps
+      .flatMap((step) => step.discovered)
+      .map((actor) => nodeRefHtmlForLabel(actorLabel(actor)))
+      .join(" ");
+    detail.innerHTML = newlyDiscovered
+      ? `<strong>Round ${focusRound}</strong> contacted ${requests} · new nodes: ${newlyDiscovered}`
+      : `<strong>Round ${focusRound}</strong> contacted ${requests} · no new nodes`;
     return;
   }
   if (!nodeMode) {
     detail.textContent =
-      "Hover a round or requested node to highlight it on the ring and trace where its response contacts came from.";
+      "Hover the initial shortlist, a round, or a requested node to highlight the relevant nodes on the ring.";
     return;
   }
   const label = actorLabel(focusActor);
@@ -360,9 +336,16 @@ function applyQueryFocusClasses() {
 }
 
 function clearQueryFocus() {
-  if (state.queryFocusActor == null && state.queryFocusRound == null) return;
+  if (
+    state.queryFocusActor == null &&
+    state.queryFocusRound == null &&
+    !state.queryFocusInitial
+  ) {
+    return;
+  }
   state.queryFocusActor = null;
   state.queryFocusRound = null;
+  state.queryFocusInitial = false;
   applyQueryFocusClasses();
 }
 
@@ -371,9 +354,16 @@ function setQueryFocus(actor) {
     clearQueryFocus();
     return;
   }
-  if (state.queryFocusActor === actor && state.queryFocusRound == null) return;
+  if (
+    state.queryFocusActor === actor &&
+    state.queryFocusRound == null &&
+    !state.queryFocusInitial
+  ) {
+    return;
+  }
   state.queryFocusActor = actor;
   state.queryFocusRound = null;
+  state.queryFocusInitial = false;
   applyQueryFocusClasses();
 }
 
@@ -382,9 +372,24 @@ function setQueryRound(round) {
     clearQueryFocus();
     return;
   }
-  if (state.queryFocusRound === round && state.queryFocusActor == null) return;
+  if (
+    state.queryFocusRound === round &&
+    state.queryFocusActor == null &&
+    !state.queryFocusInitial
+  ) {
+    return;
+  }
   state.queryFocusActor = null;
   state.queryFocusRound = round;
+  state.queryFocusInitial = false;
+  applyQueryFocusClasses();
+}
+
+function setQueryInitialFocus() {
+  if (state.queryFocusInitial) return;
+  state.queryFocusActor = null;
+  state.queryFocusRound = null;
+  state.queryFocusInitial = true;
   applyQueryFocusClasses();
 }
 
@@ -447,6 +452,7 @@ function invalidatePreviewState() {
   state.queryPreview = null;
   state.queryFocusActor = null;
   state.queryFocusRound = null;
+  state.queryFocusInitial = false;
   state.previewError = null;
 }
 
@@ -459,6 +465,7 @@ async function refreshPreview() {
   state.queryPreview = null;
   state.queryFocusActor = null;
   state.queryFocusRound = null;
+  state.queryFocusInitial = false;
   state.previewError = null;
 
   const params = new URLSearchParams({
@@ -1115,6 +1122,16 @@ function renderGraph() {
   const preview = state.queryPreview;
   const pathActors = new Set((preview?.path ?? []).map((step) => step.actor));
   const finalActors = new Set((preview?.final ?? []).map((entry) => entry.actor));
+  const initialActors = new Set(
+    (preview?.initial ??
+      (preview?.seen ?? []).filter(
+        (entry) => entry.actor !== selected && entry.discoveredBy == null,
+      )
+    ).map((entry) => entry.actor),
+  );
+  const discoveredActors = new Set(
+    (preview?.path ?? []).flatMap((step) => step.discovered),
+  );
 
   const routed = routesOf(selectedNode);
   const routedActors = new Set(
@@ -1253,7 +1270,15 @@ function renderGraph() {
         }
         if (preview && finalActors.has(actor.actor) && !isSelected && !isCurrent && actor.role !== "victim") {
           label += `<text class="node-label external final-label" x="${x}" y="${y}" dominant-baseline="middle">${escapeHtml(actor.label)}</text>`;
-        } else if (preview && pathActors.has(actor.actor) && !isSelected && !isCurrent && actor.role !== "victim") {
+        } else if (
+          preview &&
+          (pathActors.has(actor.actor) ||
+            initialActors.has(actor.actor) ||
+            discoveredActors.has(actor.actor)) &&
+          !isSelected &&
+          !isCurrent &&
+          actor.role !== "victim"
+        ) {
           label += `<text class="node-label external query-label" x="${x}" y="${y}" dominant-baseline="middle">${escapeHtml(actor.label)}</text>`;
         }
       } else {
@@ -1286,7 +1311,11 @@ function renderGraph() {
     message && messageLines.length > 0
       ? ` data-message-from="${message.from}" data-message-to="${message.to}" data-message-kind="${message.kind}"`
       : "";
-  const focusActive = preview && state.queryFocusActor != null;
+  const focusActive =
+    preview &&
+    (state.queryFocusActor != null ||
+      state.queryFocusRound != null ||
+      state.queryFocusInitial);
   ui.graph.innerHTML = `
     <svg class="routing-ring${dense ? " dense" : ""}${preview ? " query-mode" : ""}${focusActive ? " query-focus-active" : ""}${messageLines.length ? " message-active" : ""}" viewBox="0 0 ${SVG_WIDTH} ${SVG_HEIGHT}" role="img" aria-label="Nodes placed around the 256-bit ID ring with routing connections from the selected node">
       <defs>${markers}</defs>
@@ -1423,7 +1452,7 @@ function queryPreviewHtml(actor, preview) {
     if (!roundMap.has(step.round)) roundMap.set(step.round, []);
     roundMap.get(step.round).push(step);
   }
-  const pathRounds = [...roundMap.entries()]
+  const roundParts = [...roundMap.entries()]
     .sort((left, right) => left[0] - right[0])
     .map(([round, steps]) => {
       const requests = steps
@@ -1475,25 +1504,82 @@ function queryPreviewHtml(actor, preview) {
             </div>`;
         })
         .join("");
-      return `
-        <div class="query-round" data-query-round="${round}">
-          <div class="query-round-head">
-            <span class="query-round-index">${round}</span>
-            <div class="query-round-title">Round ${round} · contacted ${steps.length} node${steps.length === 1 ? "" : "s"} <span class="query-round-alpha">α = ${preview.alpha}</span></div>
+      const title = `Round ${round} · contacted ${steps.length} node${steps.length === 1 ? "" : "s"} <span class="query-round-alpha">α = ${preview.alpha}</span>`;
+      const body = `
+        <div class="query-round-body">
+          <div class="query-round-requests">
+            <div class="query-subhead">Requests sent</div>
+            <div class="query-path-list">${requests}</div>
           </div>
-          <div class="query-round-body">
-            <div class="query-round-requests">
-              <div class="query-subhead">Requests sent</div>
-              <div class="query-path-list">${requests}</div>
-            </div>
-            <div class="query-round-responses">
-              <div class="query-subhead">Responses received</div>
-              <div class="query-responses">${responses}</div>
-            </div>
+          <div class="query-round-responses">
+            <div class="query-subhead">Responses received</div>
+            <div class="query-responses">${responses}</div>
           </div>
         </div>`;
-    })
-    .join("");
+      return {
+        round,
+        steps,
+        title,
+        body,
+        newCount: steps.reduce((total, step) => total + step.discovered.length, 0),
+      };
+    });
+
+  const roundBlocks = [];
+  for (let index = 0; index < roundParts.length; ) {
+    const part = roundParts[index];
+    if (part.newCount > 0) {
+      roundBlocks.push(`
+        <div class="query-round" data-query-round="${part.round}">
+          <div class="query-round-head">
+            <span class="query-round-index">${part.round}</span>
+            <div class="query-round-title">${part.title}</div>
+          </div>
+          ${part.body}
+        </div>`);
+      index += 1;
+      continue;
+    }
+    let end = index;
+    while (end + 1 < roundParts.length && roundParts[end + 1].newCount === 0) {
+      end += 1;
+    }
+    const group = roundParts.slice(index, end + 1);
+    const first = group[0].round;
+    const last = group[group.length - 1].round;
+    const range = first === last ? `${first}` : `${first}–${last}`;
+    const label = first === last ? `Round ${first}` : `Rounds ${first}–${last}`;
+    const contacted = group.reduce((total, entry) => total + entry.steps.length, 0);
+    const queriedNodes = [...new Set(group.flatMap((entry) => entry.steps.map((step) => step.actor)))]
+      .map((actor) => nodeRefHtmlForLabel(actorLabel(actor)))
+      .join(", ");
+    const children = group
+      .map(
+        (entry) => `
+          <div class="query-round-child" data-query-round="${entry.round}">
+            <div class="query-round-head">
+              <span class="query-round-index">${entry.round}</span>
+              <div class="query-round-title">${entry.title}</div>
+            </div>
+            ${entry.body}
+          </div>`,
+      )
+      .join("");
+    roundBlocks.push(`
+      <details class="query-round query-round-group">
+        <summary class="query-round-head query-round-summary">
+          <span class="query-round-index">${range}</span>
+          <span class="query-round-summary-main">
+            <span class="query-round-title">${label} · contacted ${contacted} node${contacted === 1 ? "" : "s"} <span class="query-round-alpha">α = ${preview.alpha}</span></span>
+            <span class="query-round-queried">queried ${queriedNodes}</span>
+          </span>
+          <span class="query-round-fold">no new nodes</span>
+        </summary>
+        <div class="query-round-group-body">${children}</div>
+      </details>`);
+    index = end + 1;
+  }
+  const pathRounds = roundBlocks.join("");
 
   const estimator = state.nodeStates.get(actor.actor)?.estimator;
   const estimatorMeta = estimator
@@ -1594,10 +1680,18 @@ function renderQueryPanel() {
     </div>
     ${body}`;
 
+  ui.queryPanel.querySelectorAll(".query-stage.query-start").forEach((element) => {
+    element.addEventListener("pointerenter", () => setQueryInitialFocus());
+  });
+
   const queryBox = ui.queryPanel.querySelector(".query-box");
   if (queryBox) {
     queryBox.addEventListener("pointerover", (event) => {
       if (!(event.target instanceof Element)) return;
+      if (event.target.closest(".query-stage.query-start")) {
+        setQueryInitialFocus();
+        return;
+      }
       const step = event.target.closest(".path-step[data-query-step], .query-response[data-query-response]");
       if (step) {
         setQueryFocus(
@@ -1605,8 +1699,12 @@ function renderQueryPanel() {
         );
         return;
       }
-      const round = event.target.closest(".query-round[data-query-round]");
-      if (round) setQueryRound(Number(round.dataset.queryRound));
+      const round = event.target.closest("[data-query-round]");
+      if (round) {
+        setQueryRound(Number(round.dataset.queryRound));
+        return;
+      }
+      clearQueryFocus();
     });
     queryBox.addEventListener("pointerleave", clearQueryFocus);
   }
