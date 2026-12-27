@@ -164,17 +164,18 @@
 
     <section id="attack-brief" class="attack-brief" aria-live="polite" hidden></section>
 
-    <main class="workspace">
+    <main id="workspace" class="workspace">
       <section class="panel graph-panel">
         <div class="panel-heading">
           <div>
             <h2>Routing graph</h2>
-            <p class="hint">Nodes sit on the 256-bit ID ring. Select a node, then click the outer target ring to preview a query.</p>
+            <p class="hint">Nodes sit on the 256-bit ID ring. Select a node, then click the outer target ring to preview a query; the outer arc shows that node’s E[Dₖ] secure range around the target.</p>
           </div>
           <div class="legend" aria-label="Legend">
             <span><i class="legend-line route"></i>routed peer</span>
             <span><i class="legend-line candidate"></i>query candidate</span>
             <span><i class="legend-line query"></i>query path</span>
+            <span><i class="legend-line secure"></i>secure range E[Dₖ]</span>
             <span><i class="legend-line message"></i>current-step message</span>
             <span><i class="legend-ring final"></i>closest result</span>
             <span><i class="legend-diamond target"></i>query target</span>
@@ -192,8 +193,12 @@
         <div id="graph" class="graph"></div>
       </section>
 
-      <aside id="inspector" class="panel inspector" aria-label="Selected node"></aside>
+      <div class="panel-slot">
+        <aside id="inspector" class="panel inspector" aria-label="Selected node"></aside>
+      </div>
     </main>
+
+    <aside id="query-panel" class="panel query-panel" aria-label="Query preview" hidden></aside>
 
     <section class="panel timeline-panel">
       <div class="timeline">

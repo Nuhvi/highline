@@ -407,6 +407,11 @@ pub struct CoreSnapshot {
     pub sessions: Vec<SessionSnapshot>,
     pub routing: RoutingSnapshot,
     pub queries: Vec<QuerySnapshot>,
+    /// Conservative secure-selection radius E[D_k], when the size estimator
+    /// has trusted observations from enough distinct targets.
+    pub secure_radius: Option<Distance>,
+    /// Conservative DHT size estimate derived from `secure_radius`.
+    pub dht_size_estimate: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -578,7 +583,7 @@ impl Core {
         !self.queries.is_empty()
     }
 
-    fn query_selection_radius(&self) -> Option<Distance> {
+    pub(crate) fn query_selection_radius(&self) -> Option<Distance> {
         Some(self.size_estimator.secure_radius().unwrap_or(Distance::MAX))
     }
 
@@ -622,10 +627,17 @@ impl Core {
     }
 
     pub fn snapshot(&self) -> CoreSnapshot {
+        let secure_radius = self.size_estimator.secure_radius();
+        let dht_size_estimate = self
+            .size_estimator
+            .dht_size_estimate(self.routing.k())
+            .map(|estimate| estimate.round() as u64);
         CoreSnapshot {
             identity: self.identity,
             revision: self.revision,
             alpha: self.alpha,
+            secure_radius,
+            dht_size_estimate,
             dials: self
                 .dials
                 .iter()

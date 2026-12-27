@@ -88,6 +88,23 @@ impl DhtSizeEstimator {
             .then_some(radius)
             .flatten()
     }
+
+    /// Conservative DHT size consistent with the trusted secure radius.
+    ///
+    /// Ring distance counts nodes on both sides of the target, so the expected
+    /// K-th ring distance is `k / (2 * (N + 1))` of the keyspace.
+    pub(crate) fn dht_size_estimate(&self, k: usize) -> Option<f64> {
+        if k == 0 {
+            return None;
+        }
+        let radius = self.secure_radius()?;
+        let fraction = distance_fraction(&radius);
+        if !fraction.is_finite() || fraction <= 0.0 {
+            return None;
+        }
+        let estimate = k as f64 / (2.0 * fraction) - 1.0;
+        estimate.is_finite().then_some(estimate.max(1.0))
+    }
 }
 
 /// Select nodes in distance order, expanding beyond K until the expected
@@ -178,6 +195,23 @@ mod tests {
             3,
         );
         assert_eq!(estimator.secure_radius().unwrap(), before);
+    }
+
+    #[test]
+    fn estimator_reports_dht_size_from_secure_radius() {
+        let mut estimator = DhtSizeEstimator::default();
+        let target_a = Target::from_bytes([0xaa; 32]);
+        let target_b = Target::from_bytes([0xbb; 32]);
+        let distances = [
+            distance_from_fraction(0.025),
+            distance_from_fraction(0.05),
+            distance_from_fraction(0.075),
+        ];
+        estimator.observe(target_a, &distances, 3);
+        assert_eq!(estimator.dht_size_estimate(3), None);
+        estimator.observe(target_b, &distances, 3);
+        let estimate = estimator.dht_size_estimate(3).unwrap();
+        assert!((estimate - 19.0).abs() < 1e-6, "estimate was {estimate}");
     }
 
     #[test]

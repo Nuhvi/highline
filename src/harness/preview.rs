@@ -11,6 +11,7 @@ use std::fmt;
 use iroh_base::EndpointId;
 use serde::{Deserialize, Serialize};
 
+use crate::core::query::Query;
 use crate::core::{Command, Decision, Effect, Input, RequestId, RequestKind, ResponseKind};
 use crate::harness::sim::{ActorId, World, WorldError};
 use crate::{Distance, Target};
@@ -42,6 +43,11 @@ pub struct QueryPreview {
     pub k: usize,
     pub alpha: usize,
     pub rounds: usize,
+    /// Secure initial shortlist from the source's routing table, before any
+    /// request is sent. Includes the source when it ranks in the selection.
+    pub initial: Vec<QueryResult>,
+    /// Routing-table peers present when the query started.
+    pub initial_known: usize,
     /// Nodes returned by the source core's secure final selection.
     pub final_nodes: Vec<QueryResult>,
     /// Every node seen during the search, ranked by ring distance.
@@ -91,11 +97,29 @@ pub fn query_preview_in_world(
     }
     world.clear_scheduled_commands();
 
-    let source_identity = world.core(source)?.identity();
     let k = world.k();
     let alpha = world.alpha();
     let distance = |node: EndpointId| Target::from(node).distance_to(&target);
-    let initial_routes: Vec<EndpointId> = world.core(source)?.routing().ids().collect();
+    let (source_identity, initial_routes, initial) = {
+        let core = world.core(source)?;
+        let source_identity = core.identity();
+        let initial_routes: Vec<EndpointId> = core.routing().ids().collect();
+        let mut initial_query = Query::new(source_identity, target, k, alpha);
+        for node in &initial_routes {
+            initial_query.add_candidate(*node);
+        }
+        let initial = initial_query
+            .secure_closest(core.query_selection_radius())
+            .into_iter()
+            .map(|entry| QueryResult {
+                node: entry.id,
+                distance: entry.distance,
+                discovered_by: None,
+            })
+            .collect::<Vec<_>>();
+        (source_identity, initial_routes, initial)
+    };
+    let initial_known = initial_routes.len();
 
     let mut known: BTreeMap<EndpointId, Option<EndpointId>> = BTreeMap::new();
     known.insert(source_identity, None);
@@ -239,6 +263,8 @@ pub fn query_preview_in_world(
         k,
         alpha,
         rounds: round,
+        initial,
+        initial_known,
         final_nodes,
         seen,
         path: steps,
@@ -281,6 +307,8 @@ mod tests {
         let preview = query_preview_in_world(&mut world, source, target).unwrap();
 
         assert_eq!(preview.rounds, 0);
+        assert_eq!(preview.initial_known, 0);
+        assert_eq!(preview.initial, preview.final_nodes);
         assert_eq!(preview.final_nodes.len(), 1);
         assert_eq!(preview.final_nodes[0].node, identity(1));
         assert_eq!(
@@ -305,6 +333,13 @@ mod tests {
         let target = Target::from(identity(3));
         let preview = query_preview_in_world(&mut world, source, target).unwrap();
 
+        assert_eq!(preview.initial_known, 1);
+        assert!(
+            preview
+                .initial
+                .iter()
+                .any(|result| result.node == identity(2))
+        );
         assert_eq!(preview.path[0].node, identity(2));
         assert_eq!(preview.path[0].discovered, vec![identity(3)]);
         assert_eq!(

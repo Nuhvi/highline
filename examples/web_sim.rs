@@ -40,7 +40,7 @@ use highline::harness::scenario::{
     self, AttackParams, MaintenancePoll, Scenario, ScenarioConfig, ScenarioKind, sweep_convergence,
 };
 use highline::harness::sim::{ActorId, TraceRecord, World, WorldCheckpoint};
-use highline::{EndpointId, Target};
+use highline::{Distance, EndpointId, Target};
 use serde::Serialize;
 
 const WEB_ASSET_FILES: [&str; 6] = [
@@ -177,6 +177,17 @@ struct WebNodeDelta {
     sessions: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     dials: Option<usize>,
+    /// Outer `None` = unchanged, `Some(None)` = estimator cleared.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    estimator: Option<Option<WebEstimator>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct WebEstimator {
+    /// Conservative secure-selection radius E[D_k], encoded as hex distance.
+    radius: Distance,
+    /// Conservative DHT size estimate derived from `radius`.
+    dht_size: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -187,6 +198,7 @@ struct WebNode {
     query: Option<WebQuery>,
     sessions: usize,
     dials: usize,
+    estimator: Option<WebEstimator>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -501,6 +513,8 @@ struct PreviewResponse {
     bucket_size: usize,
     alpha: usize,
     rounds: usize,
+    initial: Vec<PreviewFinal>,
+    initial_known: usize,
     #[serde(rename = "final")]
     final_nodes: Vec<PreviewFinal>,
     seen: Vec<PreviewFinal>,
@@ -1444,6 +1458,21 @@ fn preview_from_query(query: &str, store: &Mutex<RunStore>) -> Result<PreviewRes
             .ok_or_else(|| "preview referenced an unknown node".to_string())
     };
 
+    let initial = preview
+        .initial
+        .iter()
+        .map(|entry| {
+            Ok(PreviewFinal {
+                actor: actor_id(entry.node)?,
+                distance: entry.distance.to_string(),
+                discovered_by: match entry.discovered_by {
+                    Some(identity) => Some(actor_id(identity)?),
+                    None => None,
+                },
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+
     let final_nodes = preview
         .final_nodes
         .iter()
@@ -1512,6 +1541,8 @@ fn preview_from_query(query: &str, store: &Mutex<RunStore>) -> Result<PreviewRes
         bucket_size: preview.k,
         alpha: preview.alpha,
         rounds: preview.rounds,
+        initial,
+        initial_known: preview.initial_known,
         final_nodes,
         seen,
         path,
@@ -1862,6 +1893,7 @@ struct RawNode {
     query: Option<RawQuery>,
     sessions: usize,
     dials: usize,
+    estimator: Option<WebEstimator>,
 }
 
 struct RawBucket {
@@ -1924,6 +1956,7 @@ impl NodeTracker {
             })
             .collect();
         let query = snapshot.queries.first().map(RawQuery::from_snapshot);
+        let estimator = web_estimator(snapshot);
         self.nodes.insert(
             actor,
             RawNode {
@@ -1931,6 +1964,7 @@ impl NodeTracker {
                 query,
                 sessions: snapshot.sessions.len(),
                 dials: snapshot.dials.len(),
+                estimator,
             },
         );
     }
@@ -2048,7 +2082,20 @@ impl NodeTracker {
             raw.dials = value;
         }
 
-        if buckets.is_empty() && query.is_none() && sessions.is_none() && dials.is_none() {
+        let estimator = web_estimator(&snapshot);
+        let estimator_delta = if raw.estimator != estimator {
+            raw.estimator = estimator.clone();
+            Some(estimator)
+        } else {
+            None
+        };
+
+        if buckets.is_empty()
+            && query.is_none()
+            && sessions.is_none()
+            && dials.is_none()
+            && estimator_delta.is_none()
+        {
             None
         } else {
             Some(WebNodeDelta {
@@ -2056,9 +2103,17 @@ impl NodeTracker {
                 query,
                 sessions,
                 dials,
+                estimator: estimator_delta,
             })
         }
     }
+}
+
+fn web_estimator(snapshot: &CoreSnapshot) -> Option<WebEstimator> {
+    Some(WebEstimator {
+        radius: snapshot.secure_radius?,
+        dht_size: snapshot.dht_size_estimate?,
+    })
 }
 
 fn convert_node(
@@ -2112,5 +2167,6 @@ fn convert_node(
         query,
         sessions: snapshot.sessions.len(),
         dials: snapshot.dials.len(),
+        estimator: web_estimator(snapshot),
     }
 }

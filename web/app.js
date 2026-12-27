@@ -28,6 +28,7 @@ const ui = {
   targetReadout: $("target-readout"),
   clearTarget: $("clear-target"),
   inspector: $("inspector"),
+  queryPanel: $("query-panel"),
   play: $("play"),
   back: $("back"),
   forward: $("forward"),
@@ -304,10 +305,10 @@ function applyQueryFocusClasses() {
     }
   }
 
-  const box = ui.inspector.querySelector(".query-box");
+  const box = ui.queryPanel.querySelector(".query-box");
   if (box) box.classList.toggle("focus-active", active);
 
-  ui.inspector.querySelectorAll(".path-step[data-query-step]").forEach((element) => {
+  ui.queryPanel.querySelectorAll(".path-step[data-query-step]").forEach((element) => {
     const actor = Number(element.dataset.queryStep);
     element.classList.toggle("focus-root", nodeMode && actor === focusActor);
     element.classList.toggle("focus-child", nodeMode && children.has(actor));
@@ -315,25 +316,38 @@ function applyQueryFocusClasses() {
     element.classList.toggle("focus-round", roundMode && roundActors.has(actor));
   });
 
-  const detail = ui.inspector.querySelector("[data-query-discovery]");
+  ui.queryPanel.querySelectorAll(".query-round[data-query-round]").forEach((element) => {
+    element.classList.toggle(
+      "focus-active",
+      roundMode && Number(element.dataset.queryRound) === focusRound,
+    );
+  });
+  ui.queryPanel.querySelectorAll(".query-response[data-query-response]").forEach((element) => {
+    element.classList.toggle(
+      "focus-active",
+      nodeMode && Number(element.dataset.queryResponse) === focusActor,
+    );
+  });
+
+  const detail = ui.queryPanel.querySelector("[data-query-discovery]");
   if (!detail) return;
   if (roundMode) {
     const nodesHtml = roundSteps
       .map((step) => nodeRefHtmlForLabel(actorLabel(step.actor)))
       .join(" ");
-    detail.innerHTML = `<strong>Round ${focusRound}</strong> requested ${nodesHtml} · showing two nearest-contact levels below`;
+    detail.innerHTML = `<strong>Round ${focusRound}</strong> contacted ${nodesHtml} · highlighting the batch on the ring`;
     return;
   }
   if (!nodeMode) {
     detail.textContent =
-      "Hover a round to highlight its alpha batch of requests, or a requested node to show its discovery parent and returned contacts.";
+      "Hover a round or requested node to highlight it on the ring and trace where its response contacts came from.";
     return;
   }
   const label = actorLabel(focusActor);
   const via =
     parent == null
-      ? ` <span class="query-discovery-via">via ${nodeRefHtmlForLabel(actorLabel(state.selectedActor))} table</span>`
-      : ` <span class="query-discovery-via">via ${nodeRefHtmlForLabel(actorLabel(parent))}</span>`;
+      ? ` <span class="query-discovery-via">from ${nodeRefHtmlForLabel(actorLabel(state.selectedActor))}’s table</span>`
+      : ` <span class="query-discovery-via">discovered via ${nodeRefHtmlForLabel(actorLabel(parent))}</span>`;
   const count = focusStep.discovered.length;
   if (count === 0) {
     detail.innerHTML = `<strong>${escapeHtml(label)}</strong>${via} returned no new contacts.`;
@@ -342,7 +356,7 @@ function applyQueryFocusClasses() {
   const childrenHtml = focusStep.discovered
     .map((actor) => nodeRefHtmlForLabel(actorLabel(actor)))
     .join(" ");
-  detail.innerHTML = `<strong>${escapeHtml(label)}</strong>${via} returned ${count} new contact${count === 1 ? "" : "s"}: ${childrenHtml}`;
+  detail.innerHTML = `<strong>${escapeHtml(label)}</strong>${via} newly discovered ${count} contact${count === 1 ? "" : "s"}: ${childrenHtml}`;
 }
 
 function clearQueryFocus() {
@@ -401,9 +415,19 @@ function targetFromFraction(fraction) {
   return (prefix << 203n) & (U256_LIMIT - 1n);
 }
 
+function fractionFromHex(hex) {
+  // 13 hex digits = 52 bits, exactly representable as a JS safe integer.
+  return parseInt(String(hex).slice(0, 13), 16) / 0x10000000000000;
+}
+
 function targetFractionFromHex(hex) {
   // Match the 52-bit prefix used for node positions on the ring.
-  return parseInt(String(hex).slice(0, 13), 16) / 0x10000000000000;
+  return fractionFromHex(hex);
+}
+
+function formatEstimate(value) {
+  if (value == null) return "–";
+  return Number(value).toLocaleString("en-US");
 }
 
 function cancelPendingPreview() {
@@ -534,6 +558,7 @@ function cloneNode(node) {
           failed: [...node.query.failed],
         }
       : null,
+    estimator: node.estimator ? { ...node.estimator } : null,
   };
 }
 
@@ -595,6 +620,9 @@ function applyNodeDelta(node, delta) {
   }
   if (delta.sessions != null) node.sessions = delta.sessions;
   if (delta.dials != null) node.dials = delta.dials;
+  if ("estimator" in delta) {
+    node.estimator = delta.estimator ? { ...delta.estimator } : null;
+  }
 }
 
 function applyFrame(index) {
@@ -962,6 +990,52 @@ function renderTargetMarker(centerX, centerY) {
     </g>`;
 }
 
+function ringArcPath(centerX, centerY, radius, startAngle, endAngle) {
+  const x1 = centerX + Math.cos(startAngle) * radius;
+  const y1 = centerY + Math.sin(startAngle) * radius;
+  const x2 = centerX + Math.cos(endAngle) * radius;
+  const y2 = centerY + Math.sin(endAngle) * radius;
+  const largeArc = endAngle - startAngle > Math.PI ? 1 : 0;
+  return `M ${x1.toFixed(1)} ${y1.toFixed(1)} A ${radius} ${radius} 0 ${largeArc} 1 ${x2.toFixed(1)} ${y2.toFixed(1)}`;
+}
+
+function renderSecureRange(centerX, centerY, selectedNode) {
+  const estimator = selectedNode?.estimator;
+  if (!estimator || state.queryTargetFraction == null) return "";
+  const fraction = Math.max(0, Math.min(0.5, fractionFromHex(estimator.radius)));
+  if (!(fraction > 0)) return "";
+  const targetAngle = -Math.PI / 2 + state.queryTargetFraction * Math.PI * 2;
+  const halfAngle = fraction * Math.PI * 2;
+  const radius = TARGET_RING_RADIUS;
+  const fullCircle = halfAngle >= Math.PI - 1e-6;
+  const arcs = fullCircle
+    ? `<circle class="secure-range-bg" cx="${centerX}" cy="${centerY}" r="${radius}"></circle>
+       <circle class="secure-range-arc" cx="${centerX}" cy="${centerY}" r="${radius}"></circle>`
+    : (() => {
+        const path = ringArcPath(
+          centerX,
+          centerY,
+          radius,
+          targetAngle - halfAngle,
+          targetAngle + halfAngle,
+        );
+        return `<path class="secure-range-bg" d="${path}"></path>
+                <path class="secure-range-arc" d="${path}"></path>`;
+      })();
+  const labelRadius = radius + 15;
+  const labelX = centerX + Math.cos(targetAngle) * labelRadius;
+  const labelY = centerY + Math.sin(targetAngle) * labelRadius;
+  const cos = Math.cos(targetAngle);
+  const anchor = cos > 0.25 ? "start" : cos < -0.25 ? "end" : "middle";
+  const label = `N ≈ ${formatEstimate(estimator.dht_size)}`;
+  return `
+    <g class="secure-range">
+      <title>Secure range E[Dₖ] = 0x${escapeHtml(estimator.radius)} · DHT size estimate ${escapeHtml(formatEstimate(estimator.dht_size))}</title>
+      ${arcs}
+      <text class="secure-range-label" x="${labelX.toFixed(1)}" y="${labelY.toFixed(1)}" text-anchor="${anchor}" dominant-baseline="middle">${escapeHtml(label)}</text>
+    </g>`;
+}
+
 function renderVictimPointer(centerX, centerY, active) {
   const victim = active.find((actor) => actor.role === "victim");
   if (!victim) return "";
@@ -1231,6 +1305,7 @@ function renderGraph() {
     <svg class="routing-ring${dense ? " dense" : ""}${preview ? " query-mode" : ""}${focusActive ? " query-focus-active" : ""}${messageLines.length ? " message-active" : ""}" viewBox="0 0 ${SVG_WIDTH} ${SVG_HEIGHT}" role="img" aria-label="Nodes placed around the 256-bit ID ring with routing connections from the selected node">
       <defs>${markers}</defs>
       ${renderRingGuide(centerX, centerY)}
+      ${renderSecureRange(centerX, centerY, selectedNode)}
       ${renderTargetRay(centerX, centerY)}
       <g class="connections">${lines.join("")}</g>
       <g class="discovery-paths">${discoveryLines.join("")}</g>
@@ -1293,50 +1368,70 @@ function renderGraph() {
   applyQueryFocusClasses();
 }
 
-function queryPreviewHtml(actor) {
-  if (state.queryTarget == null) {
-    return `
-      <div class="section-title">Query preview</div>
-      <div class="empty">Click the outer target ring to place a query target. The preview runs an iterative query from ${nodeRefHtmlForLabel(actor.label)}'s current routing view toward that target.</div>`;
-  }
-  const preview = state.queryPreview;
-  if (!preview) {
-    const message = state.previewError
-      ? `Rust preview failed: ${escapeHtml(state.previewError)}`
-      : state.playing
-        ? "Preview paused during playback."
-        : `<span class="spinner" aria-hidden="true"></span>Running query on the harness nodes…`;
-    return `
-      <div class="section-title">Query preview</div>
-      <div class="empty">${message}</div>`;
-  }
+function queryTargetHead(targetHexValue) {
+  const hex = String(targetHexValue);
+  return `
+    <div class="query-head">
+      <span class="query-target-label">target <code title="0x${escapeHtml(hex)}">0x${escapeHtml(shortHex(hex, 12))}</code></span>
+      <div class="query-actions">
+        <button type="button" class="query-clear" data-copy-target title="Copy full 256-bit target ID">Copy target</button>
+        <button type="button" class="query-clear" data-clear-target>Clear target</button>
+      </div>
+    </div>`;
+}
 
+function previewChip(entry, className, viaHtml = "") {
+  const label = actorLabel(entry.actor);
+  const distance = String(entry.distance);
+  const via = viaHtml ? `<em class="chip-via">${viaHtml}</em>` : "";
+  return `<span class="chip ${className}" data-node-ref="${escapeHtml(label)}" title="ring distance 0x${distance}">${escapeHtml(label)}<em class="ring-distance">0x${escapeHtml(shortHex(distance, 8))}…</em>${via}</span>`;
+}
+
+function queryPreviewHtml(actor, preview) {
   const sourceVia = `${nodeRefHtmlForLabel(actor.label)} table`;
   const entryVia = (entry) => {
     if (entry.actor === actor.actor) return "this node";
     return entry.discoveredBy == null
-      ? `via ${sourceVia}`
+      ? `from ${sourceVia}`
       : `via ${nodeRefHtml(entry.discoveredBy)}`;
   };
+  const seenByActor = new Map((preview.seen ?? []).map((entry) => [entry.actor, entry]));
   const finalChips = preview.final
     .map((entry, index) => {
-      const distance = String(entry.distance);
       const label = actorLabel(entry.actor);
+      const distance = String(entry.distance);
       const via = entryVia(entry);
-      return `<span class="chip final" data-node-ref="${escapeHtml(label)}" title="ring distance 0x${distance}">${index + 1}. ${escapeHtml(label)} <em class="ring-distance">0x${distance.slice(0, 8)}…</em><em class="chip-via">${via}</em></span>`;
+      return `<span class="chip final" data-node-ref="${escapeHtml(label)}" title="ring distance 0x${distance}">${index + 1}. ${escapeHtml(label)}<em class="ring-distance">0x${escapeHtml(shortHex(distance, 8))}…</em><em class="chip-via">${via}</em></span>`;
     })
     .join("");
   const seenChips = (preview.seen ?? [])
     .slice(preview.final.length)
     .map((entry, offset) => {
       const rank = preview.final.length + offset + 1;
-      const distance = String(entry.distance);
       const label = actorLabel(entry.actor);
+      const distance = String(entry.distance);
       const via = entryVia(entry);
-      return `<span class="chip seen" data-node-ref="${escapeHtml(label)}" title="Rank ${rank} by ring distance · 0x${distance}">#${rank} ${escapeHtml(label)} <em class="ring-distance">0x${distance.slice(0, 8)}…</em><em class="chip-via">${via}</em></span>`;
+      return `<span class="chip seen" data-node-ref="${escapeHtml(label)}" title="Rank ${rank} by ring distance · 0x${distance}">#${rank} ${escapeHtml(label)}<em class="ring-distance">0x${escapeHtml(shortHex(distance, 8))}…</em><em class="chip-via">${via}</em></span>`;
     })
     .join("");
   const seenCount = (preview.seen?.length ?? preview.final.length) - preview.final.length;
+
+  const initial =
+    preview.initial ??
+    (preview.seen ?? []).filter(
+      (entry) => entry.actor !== actor.actor && entry.discoveredBy == null,
+    );
+  const initialKnown = preview.initialKnown ?? initial.length;
+  const initialChips = initial
+    .map((entry) =>
+      previewChip(
+        entry,
+        "initial-contact",
+        entry.actor === actor.actor ? "this node" : "",
+      ),
+    )
+    .join("");
+
   const roundMap = new Map();
   for (const step of preview.path) {
     if (!roundMap.has(step.round)) roundMap.set(step.round, []);
@@ -1345,25 +1440,79 @@ function queryPreviewHtml(actor) {
   const pathRounds = [...roundMap.entries()]
     .sort((left, right) => left[0] - right[0])
     .map(([round, steps]) => {
-      const items = steps
+      const requests = steps
         .map((step) => {
-          const distance = String(step.distance);
           const label = actorLabel(step.actor);
+          const distance = String(step.distance);
           const via =
             step.discoveredBy == null
-              ? `via ${sourceVia}`
+              ? `from ${nodeRefHtmlForLabel(actor.label)} table`
               : `via ${nodeRefHtml(step.discoveredBy)}`;
-          return `<span class="path-step" data-query-step="${step.actor}" data-node-ref="${escapeHtml(label)}" title="ring distance 0x${distance}"><span>${escapeHtml(label)}</span><em>${via}</em><em class="ring-distance">0x${distance.slice(0, 8)}…</em></span>`;
+          return `<span class="path-step" data-query-step="${step.actor}" data-node-ref="${escapeHtml(label)}" title="ring distance 0x${distance}"><span>${escapeHtml(label)}</span><em>${via}</em><em class="ring-distance">0x${escapeHtml(shortHex(distance, 8))}…</em></span>`;
+        })
+        .join("");
+      const responses = steps
+        .map((step) => {
+          const contacts = preview.neighbors?.[step.actor] ?? [];
+          const newContacts = new Set(step.discovered);
+          const contactChip = (contact, isNew) => {
+            const entry =
+              seenByActor.get(contact) ?? { actor: contact, distance: "" };
+            const label = actorLabel(contact);
+            const distance = String(entry.distance ?? "");
+            const distanceHtml = distance
+              ? `<em class="ring-distance">0x${escapeHtml(shortHex(distance, 8))}…</em>`
+              : "";
+            const title = `${isNew ? "Newly discovered" : "Already known"} contact${distance ? ` · ring distance 0x${distance}` : ""}`;
+            return `<span class="chip response-contact${isNew ? " response-new" : ""}" data-node-ref="${escapeHtml(label)}" title="${escapeHtml(title)}">${isNew ? '<i class="new-mark" aria-hidden="true"></i>' : ""}${escapeHtml(label)}${distanceHtml}</span>`;
+          };
+          const newList = contacts.filter((contact) => newContacts.has(contact));
+          const knownList = contacts.filter((contact) => !newContacts.has(contact));
+          const newChips = newList
+            .map((contact) => contactChip(contact, true))
+            .join("");
+          const knownChips = knownList
+            .map((contact) => contactChip(contact, false))
+            .join("");
+          const newCount = newList.length;
+          const knownDetails = knownChips
+            ? `<details class="query-response-known"><summary>${knownList.length} already known</summary><div class="chips">${knownChips}</div></details>`
+            : "";
+          return `
+            <div class="query-response" data-query-response="${step.actor}">
+              <div class="query-response-head">
+                <span class="query-response-responder">${nodeRefHtml(step.actor)}</span>
+                <span>returned ${contacts.length} contact${contacts.length === 1 ? "" : "s"}${newCount > 0 ? ` · ${newCount} new` : " · no new contacts"}</span>
+                ${knownDetails}
+              </div>
+              ${newChips ? `<div class="chips query-response-contacts">${newChips}</div>` : ""}
+            </div>`;
         })
         .join("");
       return `
         <div class="query-round" data-query-round="${round}">
-          <div class="query-round-label">Round ${round} · ${steps.length} request${steps.length === 1 ? "" : "s"}</div>
-          <div class="query-path-list">${items}</div>
+          <div class="query-round-head">
+            <span class="query-round-index">${round}</span>
+            <div class="query-round-title">Round ${round} · contacted ${steps.length} node${steps.length === 1 ? "" : "s"} <span class="query-round-alpha">α = ${preview.alpha}</span></div>
+          </div>
+          <div class="query-round-body">
+            <div class="query-round-requests">
+              <div class="query-subhead">Requests sent</div>
+              <div class="query-path-list">${requests}</div>
+            </div>
+            <div class="query-round-responses">
+              <div class="query-subhead">Responses received</div>
+              <div class="query-responses">${responses}</div>
+            </div>
+          </div>
         </div>`;
     })
     .join("");
 
+  const estimator = state.nodeStates.get(actor.actor)?.estimator;
+  const estimatorMeta = estimator
+    ? `<span title="Secure selection radius E[Dₖ] and DHT size estimate at this node">N ≈ ${escapeHtml(formatEstimate(estimator.dht_size))} · E[Dₖ] 0x${escapeHtml(shortHex(estimator.radius, 8))}</span>`
+    : "";
   const finalRoles = preview.final.map(
     (entry) => state.actorsById.get(entry.actor)?.role ?? "member",
   );
@@ -1372,16 +1521,12 @@ function queryPreviewHtml(actor) {
   const finalSummary = finalSybils
     ? `<span>${finalHonest} honest · ${finalSybils} Sybil</span>`
     : "";
+  const initialStage = initial.length
+    ? `<div class="chips query-chip-scroll">${initialChips}</div>`
+    : `<div class="empty">No peers known in ${nodeRefHtmlForLabel(actor.label)}’s routing table at this frame.</div>`;
+
   return `
-    <div class="section-title">Query preview</div>
     <div class="query-box">
-      <div class="query-head">
-        <span class="query-target-label">target <code title="0x${preview.targetHex}">0x${escapeHtml(shortHex(preview.targetHex, 12))}</code></span>
-        <div class="query-actions">
-          <button type="button" class="query-clear" data-copy-target title="Copy full 256-bit target ID">Copy target</button>
-          <button type="button" class="query-clear" data-clear-target>Clear target</button>
-        </div>
-      </div>
       <div class="query-meta">
         <span>${preview.final.length} selected</span>
         ${finalSummary}
@@ -1389,18 +1534,120 @@ function queryPreviewHtml(actor) {
         <span>α = ${preview.alpha}</span>
         <span>${preview.rounds} round${preview.rounds === 1 ? "" : "s"}</span>
         <span>${preview.path.length} requested</span>
+        ${estimatorMeta}
       </div>
-      <div class="query-subhead" title="Ring position is numeric ID order; closest means smallest ring distance to the target.">Secure selection from ${nodeRefHtmlForLabel(actor.label)}’s view · expands past dense clusters by ring distance</div>
-      ${finalChips ? `<div class="chips">${finalChips}</div>` : '<div class="empty">No known peers to start a query from this node at this frame.</div>'}
-      ${seenChips ? `<details class="query-seen"><summary>Seen outside secure selection · ${seenCount}</summary><div class="chips">${seenChips}</div></details>` : ""}
-      <div class="query-subhead">Iterative path by query round</div>
-      <details class="query-help">
-        <summary>How query rounds work</summary>
-        <div class="query-note">Each round sends requests to the α closest candidates that have not been requested from the whole shortlist. Rounds are request order, not distance layers: a Round 1 node can be closer than a Round 3 node if it was already known and requested early. Contacts returned by earlier requests can be requested later.</div>
-      </details>
-      ${pathRounds || '<div class="empty">No nodes requested.</div>'}
-      <div class="query-discovery" data-query-discovery>Hover a round to highlight its alpha batch of requests, or a requested node to show its discovery parent and returned contacts.</div>
+      <div class="query-flow">
+        <div class="query-stage query-start">
+          <div class="query-stage-head">
+            <span class="query-stage-tag">Start</span>
+            <div>
+              <strong>Initial secure shortlist from ${nodeRefHtmlForLabel(actor.label)}</strong>
+              <span class="query-stage-note">take until secure · ${initial.length} of ${initialKnown} known peer${initialKnown === 1 ? "" : "s"} selected</span>
+            </div>
+          </div>
+          ${initialStage}
+        </div>
+        ${pathRounds || '<div class="empty query-no-rounds">No nodes were requested.</div>'}
+        <div class="query-stage query-final">
+          <div class="query-stage-head">
+            <span class="query-stage-tag">Result</span>
+            <div>
+              <strong>Final secure selection</strong>
+              <span class="query-stage-note">${preview.final.length} selected${finalSybils ? ` · ${finalHonest} honest · ${finalSybils} Sybil` : ""}</span>
+            </div>
+          </div>
+          ${finalChips ? `<div class="chips query-chip-scroll">${finalChips}</div>` : '<div class="empty">No final contacts selected.</div>'}
+          ${seenChips ? `<details class="query-seen"><summary>Seen outside secure selection · ${seenCount}</summary><div class="chips">${seenChips}</div></details>` : ""}
+        </div>
+      </div>
+      <div class="query-discovery" data-query-discovery>Hover a round or requested node to highlight it on the ring and trace where its response contacts came from.</div>
     </div>`;
+}
+
+function renderQueryPanel() {
+  const open = state.queryTarget != null;
+  ui.queryPanel.hidden = !open;
+  if (!open) {
+    ui.queryPanel.innerHTML = "";
+    return;
+  }
+
+  const actor = state.actorsById.get(state.selectedActor);
+  const preview = state.queryPreview;
+  const targetHexValue =
+    preview?.targetHex ?? (state.queryTarget != null ? targetHex(state.queryTarget) : "");
+  let body = "";
+  if (!actor) {
+    body = `
+      <div class="query-box">
+        <div class="empty">Select a node to run a query preview from.</div>
+      </div>`;
+  } else if (!preview) {
+    const message = state.previewError
+      ? `Rust preview failed: ${escapeHtml(state.previewError)}`
+      : state.playing
+        ? "Preview paused during playback."
+        : `<span class="spinner" aria-hidden="true"></span>Running query on the harness nodes…`;
+    body = `
+      <div class="query-box">
+        <div class="empty">${message}</div>
+      </div>`;
+  } else {
+    body = queryPreviewHtml(actor, preview);
+  }
+  const badge = actor
+    ? `<span class="node-badge" data-node-ref="${escapeHtml(actor.label)}">from ${escapeHtml(actor.label)}</span>`
+    : "";
+  ui.queryPanel.innerHTML = `
+    <div class="inspector-head query-panel-head">
+      <div class="query-panel-title">
+        <h2>Query preview</h2>
+        ${badge}
+      </div>
+      ${queryTargetHead(targetHexValue)}
+    </div>
+    ${body}`;
+
+  const queryBox = ui.queryPanel.querySelector(".query-box");
+  if (queryBox) {
+    queryBox.addEventListener("pointerover", (event) => {
+      if (!(event.target instanceof Element)) return;
+      const step = event.target.closest(".path-step[data-query-step], .query-response[data-query-response]");
+      if (step) {
+        setQueryFocus(
+          Number(step.dataset.queryStep ?? step.dataset.queryResponse),
+        );
+        return;
+      }
+      const round = event.target.closest(".query-round[data-query-round]");
+      if (round) setQueryRound(Number(round.dataset.queryRound));
+    });
+    queryBox.addEventListener("pointerleave", clearQueryFocus);
+  }
+
+  const copyTarget = ui.queryPanel.querySelector("[data-copy-target]");
+  if (copyTarget) {
+    copyTarget.addEventListener("click", async () => {
+      const hex =
+        state.queryPreview?.targetHex ??
+        (state.queryTarget != null ? targetHex(state.queryTarget) : null);
+      if (!hex) return;
+      try {
+        await navigator.clipboard.writeText(`0x${hex}`);
+        copyTarget.textContent = "Copied";
+        setTimeout(() => {
+          if (copyTarget.isConnected) copyTarget.textContent = "Copy target";
+        }, 1200);
+      } catch {
+        copyTarget.textContent = "Copy failed";
+      }
+    });
+  }
+
+  const clearTarget = ui.queryPanel.querySelector("[data-clear-target]");
+  if (clearTarget) {
+    clearTarget.addEventListener("click", clearQueryTarget);
+  }
 }
 
 function renderInspector() {
@@ -1408,11 +1655,18 @@ function renderInspector() {
   const node = state.nodeStates.get(state.selectedActor);
   if (!actor || !node) {
     ui.inspector.innerHTML = `<div class="empty">Select a node to inspect its routing table.</div>`;
+    renderQueryPanel();
     return;
   }
 
   const routes = routesOf(node);
   const bucketSize = state.sim.config.k;
+  const estimator = node.estimator;
+  const estimatorSize = estimator ? `≈ ${formatEstimate(estimator.dht_size)}` : "–";
+  const estimatorRadius = estimator ? `0x${shortHex(estimator.radius, 8)}` : "–";
+  const estimatorFraction = estimator
+    ? Math.max(0, Math.min(0.5, fractionFromHex(estimator.radius)))
+    : 0;
   const activeQueryChips = (node.query?.candidates ?? [])
     .map((label) => {
       const isRequested = node.query.requested.includes(label);
@@ -1475,9 +1729,10 @@ function renderInspector() {
       <div class="metric"><span>Buckets used</span><strong>${node.buckets.length}</strong></div>
       <div class="metric"><span>Sessions</span><strong>${node.sessions}</strong></div>
       <div class="metric"><span>Active dials</span><strong>${node.dials}</strong></div>
+      <div class="metric" title="Conservative DHT size estimate derived from this node's secure selection radius"><span>DHT size est.</span><strong>${estimatorSize}</strong></div>
+      <div class="metric" title="${estimator ? `Expected K-th ring distance E[Dₖ], half-width ${(estimatorFraction * 100).toFixed(2)}% of the ring; shown as the outer-ring arc around the query target` : "Not enough distinct lookup targets observed yet"}"><span>Secure radius</span><strong>${estimatorRadius}</strong></div>
     </div>
     ${activeQuery}
-    ${queryPreviewHtml(actor)}
     <div class="section-title">Routing buckets · width ${bucketSize}</div>
     <div class="bucket-list">
       ${buckets || '<div class="empty">No confirmed peers yet.</div>'}
@@ -1489,43 +1744,7 @@ function renderInspector() {
     element.addEventListener("pointerleave", () => setHoveredBucket(null));
   });
 
-  const queryBox = ui.inspector.querySelector(".query-box");
-  if (queryBox) {
-    queryBox.addEventListener("pointerover", (event) => {
-      if (!(event.target instanceof Element)) return;
-      const step = event.target.closest(".path-step[data-query-step]");
-      if (step) {
-        setQueryFocus(Number(step.dataset.queryStep));
-        return;
-      }
-      const round = event.target.closest(".query-round[data-query-round]");
-      if (round) setQueryRound(Number(round.dataset.queryRound));
-    });
-    queryBox.addEventListener("pointerleave", clearQueryFocus);
-  }
-
-  const copyTarget = ui.inspector.querySelector("[data-copy-target]");
-  if (copyTarget) {
-    copyTarget.addEventListener("click", async () => {
-      const hex = state.queryPreview?.targetHex;
-      if (!hex) return;
-      try {
-        await navigator.clipboard.writeText(`0x${hex}`);
-        copyTarget.textContent = "Copied";
-        setTimeout(() => {
-          if (copyTarget.isConnected) copyTarget.textContent = "Copy target";
-        }, 1200);
-      } catch {
-        copyTarget.textContent = "Copy failed";
-      }
-    });
-  }
-
-  const clearTarget = ui.inspector.querySelector("[data-clear-target]");
-  if (clearTarget) {
-    clearTarget.addEventListener("click", clearQueryTarget);
-  }
-
+  renderQueryPanel();
   applyQueryFocusClasses();
   applyBucketFocusClasses();
 }
@@ -1826,6 +2045,7 @@ async function runSimulation(event) {
     ui.forward.disabled = true;
     ui.graph.innerHTML = `<div class="empty">Start the local server to run a simulation.</div>`;
     ui.inspector.innerHTML = `<div class="empty">No node selected.</div>`;
+    renderQueryPanel();
     ui.eventDetail.innerHTML = `<div class="empty">No event selected.</div>`;
     ui.eventList.innerHTML = "";
     setStatus(
@@ -1937,6 +2157,7 @@ async function runSimulation(event) {
     ui.forward.disabled = true;
     ui.graph.innerHTML = `<div class="empty">Simulation failed to load.</div>`;
     ui.inspector.innerHTML = `<div class="empty">No node selected.</div>`;
+    renderQueryPanel();
     ui.eventDetail.innerHTML = `<div class="empty">No event selected.</div>`;
     ui.eventList.innerHTML = "";
     setStatus(`Simulation failed: ${error.message}`, "error");
@@ -2046,4 +2267,5 @@ syncScenarioControls();
 setStatus("Configure a scenario and click Run simulation.");
 ui.graph.innerHTML = `<div class="empty">Run a simulation to explore the routing graph.</div>`;
 ui.inspector.innerHTML = `<div class="empty">No node selected.</div>`;
+renderQueryPanel();
 ui.eventDetail.innerHTML = `<div class="empty">No event selected.</div>`;
