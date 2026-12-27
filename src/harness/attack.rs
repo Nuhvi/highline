@@ -127,6 +127,7 @@ pub fn minimum_target_eclipse_sybils(k: usize) -> usize {
 pub(crate) fn prepare_target_eclipse(
     honest_nodes: usize,
     sybils: usize,
+    k: usize,
     spread: SybilSpread,
 ) -> TargetEclipseSetup {
     assert!(
@@ -144,7 +145,7 @@ pub(crate) fn prepare_target_eclipse(
     let (target, closest_honest, closest_honest_leading_zeros) =
         choose_eclipse_target(&honest_identities);
     let placement_bound = match spread {
-        SybilSpread::Spread => closest_honest,
+        SybilSpread::Spread => kth_closest_honest_distance(&honest_identities, &target, k),
         SybilSpread::Tight => narrow_distance(&closest_honest, 4),
     };
     let placements: Vec<SybilPlacement> = parallel_slots(sybils, |slot| {
@@ -309,6 +310,23 @@ fn parallel_slots<T: Send>(count: usize, work: impl Fn(usize) -> T + Sync) -> Ve
         }
     });
     results
+}
+
+/// Distance of the `k`-th closest honest node from the target. This is the
+/// honest ball secure selection expands over, so spreading Sybils uniformly
+/// within it populates every distance band instead of only the nearest one.
+fn kth_closest_honest_distance(
+    honest_identities: &[EndpointId],
+    target: &Target,
+    k: usize,
+) -> Distance {
+    let mut distances: Vec<Distance> = honest_identities
+        .iter()
+        .map(|identity| Target::from(*identity).distance_to(target))
+        .collect();
+    distances.sort_unstable();
+    let rank = k.max(1).min(distances.len());
+    distances[rank - 1]
 }
 
 fn narrow_distance(distance: &Distance, bits: usize) -> Distance {
@@ -1316,6 +1334,43 @@ mod tests {
                 .attacked_lookups
                 .iter()
                 .all(|lookup| lookup.honest_selected > 0)
+        );
+    }
+
+    #[test]
+    fn spread_target_eclipse_populates_every_band_of_the_honest_k_ball() {
+        let k = 8;
+        let spread = prepare_target_eclipse(60, 33, k, SybilSpread::Spread);
+        let tight = prepare_target_eclipse(60, 33, k, SybilSpread::Tight);
+        let bound = kth_closest_honest_distance(
+            &spread
+                .honest
+                .iter()
+                .map(|(identity, _)| *identity)
+                .collect::<Vec<_>>(),
+            &spread.target,
+            k,
+        );
+        let bands = |setup: &TargetEclipseSetup| -> BTreeSet<usize> {
+            setup
+                .placements
+                .iter()
+                .map(|placement| {
+                    Target::from(placement.identity)
+                        .distance_to(&setup.target)
+                        .band(&bound, k)
+                })
+                .collect()
+        };
+        assert_eq!(
+            bands(&spread),
+            (0..k).collect(),
+            "spread Sybils should cover the secure selection bands"
+        );
+        assert_eq!(
+            bands(&tight),
+            BTreeSet::from([0]),
+            "tight Sybils should stay in the nearest band"
         );
     }
 

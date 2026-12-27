@@ -98,9 +98,9 @@ pub enum SybilJoinTiming {
 /// How tightly a vertical target-eclipse cluster is packed around the target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SybilSpread {
-    /// Uniformly anywhere inside the closest honest node's distance.
+    /// Uniformly anywhere inside the ball containing the `K` closest honest nodes.
     Spread,
-    /// Packed an additional four bits closer to the target.
+    /// Packed an additional four bits closer to the target than the closest honest node.
     Tight,
 }
 
@@ -355,8 +355,12 @@ impl Scenario {
             sybils >= attack::minimum_target_eclipse_sybils(self.config.k),
             "target-eclipse Sybil count must exceed 4 * K"
         );
-        let setup =
-            attack::prepare_target_eclipse(self.config.nodes, sybils, self.config.sybil_spread);
+        let setup = attack::prepare_target_eclipse(
+            self.config.nodes,
+            sybils,
+            self.config.k,
+            self.config.sybil_spread,
+        );
         let honest_count = setup.honest.len();
         let mut actors: Vec<ScenarioActor> = setup
             .honest
