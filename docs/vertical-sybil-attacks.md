@@ -75,15 +75,37 @@ distance from target T, increasing outward (not to scale):
 
 Selection stops once it has at least `k` nodes and the last selected node
 reaches `E[D_k]`, so honest nodes beyond a close Sybil cluster remain in the
-result. If the secure range exceeds `4 * K` candidates, selection returns
-`4 * K` deterministic distance-stratified picks spanning the whole range,
-including its boundary.
+result.
 
-- The radius uses the largest recent estimate, so a Sybil cluster cannot shrink
-  it by poisoning the size estimate.
-- The same rule applies to final query results, the query frontier, and
-  `FindNode` replies.
-- With no estimate yet, responses fall back to plain `k` selection.
+### Covering the whole secure range
+
+Simply expanding until `E[D_k]` is not enough if a large Sybil cluster sits
+near the target. The first `k` nodes, and even the next few multiples of `k`,
+can all belong to the cluster. Truncating that expanded set at a fixed resource
+limit would just return more Sybils and never reach the honest nodes farther
+out.
+
+Highline instead treats the secure range as a set of equal-width distance
+bands from the target out to the threshold. It always keeps the nearest `k`
+nodes, then fills the remaining budget by taking the closest node from every
+band before taking a second node from any band, and so on. Sparse bands do not
+leave slots unused: leftover capacity is redistributed to bands with more
+candidates. The result is deterministic, ordered by distance, and bounded in
+size, while representing candidates across the whole secure range rather than
+only the dense cluster near the target.
+
+Highline does not rely on IP-prefix quotas or special secure node IDs for
+vertical selection. It uses distance-band coverage over the entire secure
+range: a cluster near the target can fill the closest bands, but it cannot
+consume the slots available to farther bands, so honest nodes at other
+distances remain in the result. This defense uses only the ring-distance
+distribution, the same input needed to estimate `E[D_k]`.
+
+The same rule applies to final query results, the query frontier, and
+`FindNode` replies. The threshold is summarized robustly from recent lookup
+samples, so isolated poisoned lookups do not collapse the secure range. With no
+estimate yet, selection uses the maximum ring distance rather than trusting
+the closest `k` nodes.
 
 ## Extreme Vertical Sybil Attacks
 
