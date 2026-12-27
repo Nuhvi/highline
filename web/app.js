@@ -4,7 +4,6 @@ const ui = {
   controls: $("controls"),
   nodes: $("nodes"),
   sybils: $("sybils"),
-  buckets: $("buckets"),
   k: $("k"),
   alpha: $("alpha"),
   seeds: $("seeds"),
@@ -832,47 +831,6 @@ function renderAttackBrief() {
       <p class="attack-note">All Sybils share ${escapeHtml(attack.sybil_address)} and omit honest contacts from FindNode replies; no messages are forged. Honest lookups run before and after they join.</p>`;
     return;
   }
-
-  ui.attackBrief.classList.remove("mitigated");
-  const filled = attack.victim_target_buckets.filter(
-    (bucket) => bucket.entries >= attack.k,
-  ).length;
-  const victimTotal = attack.victim_routing_sybil_entries + attack.victim_routing_honest_entries;
-  const bootstrapSybils = attack.bootstrap_lookups.reduce(
-    (total, lookup) => total + lookup.attacker_selected,
-    0,
-  );
-  const bootstrapReturned = attack.bootstrap_lookups.reduce(
-    (total, lookup) => total + lookup.returned.length,
-    0,
-  );
-  const metrics = [
-    attackMetric(
-      "Newcomers rejected · bucket full",
-      `${attack.newcomers_rejected_bucket_full} / ${attack.newcomers}`,
-      true,
-    ),
-    attackMetric("Victim buckets filled", `${filled} / ${attack.bucket_count}`, true),
-    attackMetric(
-      "Victim table entries · Sybil",
-      `${attack.victim_routing_sybil_entries} / ${victimTotal} (${attackPercent(attack.victim_routing_sybil_entries, victimTotal)})`,
-      true,
-    ),
-    attackMetric(
-      "Bootstrap contacts · Sybil",
-      `${bootstrapSybils} / ${bootstrapReturned} (${attackPercent(bootstrapSybils, bootstrapReturned)})`,
-    ),
-  ];
-  ui.attackBrief.innerHTML = `
-    <div class="attack-head">
-      <div class="attack-heading">
-        <span class="attack-kicker">Baseline vulnerability</span>
-        <h2>One address fills the victim’s routing buckets</h2>
-      </div>
-      <span class="attack-tag">no trust plane · no IP limits</span>
-    </div>
-    <div class="attack-metrics">${metrics.join("")}</div>
-    <p class="attack-note">${attack.placements.length} Sybils share ${escapeHtml(attack.sybil_address)}; once the buckets of the <span class="node-ref" data-node-ref="V1">victim V1</span> fill, honest newcomers bootstrap through it and inherit Sybil contacts. No messages are forged.</p>`;
 }
 
 const RING_RADIUS = 208;
@@ -1047,26 +1005,6 @@ function renderSecureRange(centerX, centerY, selectedNode) {
       ${arcs}
       <text class="secure-range-label" x="${labelX.toFixed(1)}" y="${labelY.toFixed(1)}" text-anchor="${anchor}" dominant-baseline="middle">K-node range · ${rangeShare} of ring</text>
     </g>`;
-}
-
-function renderVictimPointer(centerX, centerY, active) {
-  const victim = active.find((actor) => actor.role === "victim");
-  if (!victim) return "";
-  const angle = -Math.PI / 2 + ringFraction(victim.identity) * Math.PI * 2;
-  const cos = Math.cos(angle);
-  const sin = Math.sin(angle);
-  const innerX = centerX + cos * (RING_RADIUS + 6);
-  const innerY = centerY + sin * (RING_RADIUS + 6);
-  const outerX = centerX + cos * TARGET_RING_RADIUS;
-  const outerY = centerY + sin * TARGET_RING_RADIUS;
-  const labelX = centerX + cos * (TARGET_RING_RADIUS + 20);
-  const labelY = centerY + sin * (TARGET_RING_RADIUS + 20);
-  const anchor = cos > 0.25 ? "start" : cos < -0.25 ? "end" : "middle";
-  return `<g class="victim-pointer" pointer-events="none">
-    <line class="victim-pointer-stem" x1="${innerX.toFixed(1)}" y1="${innerY.toFixed(1)}" x2="${outerX.toFixed(1)}" y2="${outerY.toFixed(1)}"></line>
-    <circle class="victim-pointer-dot" cx="${outerX.toFixed(1)}" cy="${outerY.toFixed(1)}" r="4.5"></circle>
-    <text class="victim-pointer-label" x="${labelX.toFixed(1)}" y="${labelY.toFixed(1)}" text-anchor="${anchor}" dominant-baseline="middle">victim ${escapeHtml(victim.label)}</text>
-  </g>`;
 }
 
 function updateTargetToolbar() {
@@ -1279,16 +1217,11 @@ function renderGraph() {
         const offset = radius + 15;
         const x = (Math.cos(position.angle) * offset).toFixed(1);
         const y = (Math.sin(position.angle) * offset).toFixed(1);
-        if (isSelected || isCurrent || actor.role === "victim") {
-          const text = isSelected
-            ? `${actor.label} · ${count}`
-            : actor.role === "victim"
-              ? `${actor.label} · victim`
-              : actor.label;
-          const victimClass = actor.role === "victim" && !isSelected ? " victim-label" : "";
-          label = `<text class="node-label external${victimClass}" x="${x}" y="${y}" dominant-baseline="middle">${escapeHtml(text)}</text>`;
+        if (isSelected || isCurrent) {
+          const text = isSelected ? `${actor.label} · ${count}` : actor.label;
+          label = `<text class="node-label external" x="${x}" y="${y}" dominant-baseline="middle">${escapeHtml(text)}</text>`;
         }
-        if (preview && finalActors.has(actor.actor) && !isSelected && !isCurrent && actor.role !== "victim") {
+        if (preview && finalActors.has(actor.actor) && !isSelected && !isCurrent) {
           label += `<text class="node-label external final-label" x="${x}" y="${y}" dominant-baseline="middle">${escapeHtml(actor.label)}</text>`;
         } else if (
           preview &&
@@ -1296,8 +1229,7 @@ function renderGraph() {
             initialActors.has(actor.actor) ||
             discoveredActors.has(actor.actor)) &&
           !isSelected &&
-          !isCurrent &&
-          actor.role !== "victim"
+          !isCurrent
         ) {
           label += `<text class="node-label external query-label" x="${x}" y="${y}" dominant-baseline="middle">${escapeHtml(actor.label)}</text>`;
         }
@@ -1350,7 +1282,6 @@ function renderGraph() {
       <g class="nodes">${nodes}</g>
       <circle class="target-track-hit" cx="${centerX}" cy="${centerY}" r="${TARGET_RING_RADIUS}"></circle>
       ${renderTargetMarker(centerX, centerY)}
-      ${renderVictimPointer(centerX, centerY, active)}
     </svg>`;
 
   ui.graph.querySelectorAll(".node").forEach((element) => {
@@ -2132,17 +2063,14 @@ function syncSybilDefault() {
 
 function syncScenarioControls() {
   const scenario = selectedScenario();
-  const eclipse =
+  const attack =
     scenario === "vertical-target-eclipse" || scenario === "vertical-target-eclipse-naive";
-  const saturation = scenario === "vertical-bucket-saturation";
-  const attack = eclipse || saturation;
   for (const id of GENERIC_ONLY_CONTROLS) {
     const element = $(id);
     if (element) element.hidden = attack;
   }
-  $("control-sybils").hidden = !eclipse;
-  $("control-buckets").hidden = !saturation;
-  $("label-nodes").textContent = eclipse ? "Honest nodes" : saturation ? "Newcomers" : "Nodes";
+  $("control-sybils").hidden = !attack;
+  $("label-nodes").textContent = attack ? "Honest nodes" : "Nodes";
   syncSybilDefault();
 }
 
@@ -2178,7 +2106,6 @@ async function runSimulation(event) {
     scenario: selectedScenario(),
     nodes: ui.nodes.value,
     sybils: ui.sybils.value,
-    buckets: ui.buckets.value,
     k: ui.k.value,
     alpha: ui.alpha.value,
     seeds: ui.seeds.value,

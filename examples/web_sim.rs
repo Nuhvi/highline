@@ -62,7 +62,6 @@ const MAX_STORED_RUNS: usize = 4;
 const MAX_CACHED_SIMULATIONS: usize = 12;
 const MAX_SWEEP_RUNS: usize = 16;
 const MAX_SYBILS: usize = attack::MAX_TARGET_ECLIPSE_SYBILS;
-const MAX_ATTACK_BUCKETS: usize = 8;
 const MAX_ACTORS: usize = 2048;
 const DEFAULT_MAINTENANCE_MINUTES: u64 = 20;
 const MAX_MAINTENANCE_MINUTES: u64 = 24 * 60;
@@ -148,7 +147,7 @@ struct WebActor {
     online: bool,
     /// Initial seed node, online at time zero.
     seed: bool,
-    /// `member`, `sybil`, `victim`, or `newcomer`.
+    /// `member` or `sybil`.
     role: String,
 }
 
@@ -997,41 +996,19 @@ fn simulation_from_query(query: &str, store: &Mutex<RunStore>) -> Result<Arc<Vec
     if kind.is_attack() {
         let sybils: usize =
             query_number(query, "sybils", attack::minimum_target_eclipse_sybils(k))?;
-        let buckets: usize = query_number(query, "buckets", 6)?;
-        match kind {
-            ScenarioKind::VerticalTargetEclipse | ScenarioKind::VerticalTargetEclipseNaive => {
-                if sybils < attack::minimum_target_eclipse_sybils(k) {
-                    return Err(format!(
-                        "sybils must be greater than 4 * K (minimum {})",
-                        attack::minimum_target_eclipse_sybils(k)
-                    ));
-                }
-                if sybils > MAX_SYBILS {
-                    return Err(format!("sybils must be at most {MAX_SYBILS}"));
-                }
-                if nodes + sybils > MAX_ACTORS {
-                    return Err(format!("attack actors must be at most {MAX_ACTORS}"));
-                }
-                config.attack = Some(AttackParams::TargetEclipse { sybils });
-            }
-            ScenarioKind::VerticalBucketSaturation => {
-                if !(1..=MAX_ATTACK_BUCKETS).contains(&buckets) {
-                    return Err(format!(
-                        "buckets must be between 1 and {MAX_ATTACK_BUCKETS}"
-                    ));
-                }
-                let actors = 1usize
-                    .saturating_add(nodes)
-                    .saturating_add(k.saturating_mul(buckets));
-                if actors > MAX_ACTORS {
-                    return Err(format!("attack actors must be at most {MAX_ACTORS}"));
-                }
-                config.attack = Some(AttackParams::BucketSaturation {
-                    bucket_count: buckets,
-                });
-            }
-            _ => unreachable!(),
+        if sybils < attack::minimum_target_eclipse_sybils(k) {
+            return Err(format!(
+                "sybils must be greater than 4 * K (minimum {})",
+                attack::minimum_target_eclipse_sybils(k)
+            ));
         }
+        if sybils > MAX_SYBILS {
+            return Err(format!("sybils must be at most {MAX_SYBILS}"));
+        }
+        if nodes + sybils > MAX_ACTORS {
+            return Err(format!("attack actors must be at most {MAX_ACTORS}"));
+        }
+        config.attack = Some(AttackParams::TargetEclipse { sybils });
         // Attack scenarios use the deterministic transport model and feed the
         // generic jitter/loss knobs from the form are intentionally ignored.
         config.jitter = Duration::ZERO;
@@ -1197,9 +1174,6 @@ fn run_simulation(
         ScenarioKind::VerticalTargetEclipse | ScenarioKind::VerticalTargetEclipseNaive => {
             Some(serde_json::to_value(attack::analyze_target_eclipse(&run))?)
         }
-        ScenarioKind::VerticalBucketSaturation => Some(serde_json::to_value(
-            attack::analyze_bucket_saturation(&run),
-        )?),
         _ => None,
     };
 

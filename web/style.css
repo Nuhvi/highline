@@ -646,14 +646,6 @@ button:disabled {
   background: var(--danger);
 }
 
-.legend-dot.victim {
-  background: var(--violet);
-}
-
-.legend-dot.newcomer {
-  background: var(--blue);
-}
-
 .graph-toolbar {
   display: flex;
   align-items: center;
@@ -1042,52 +1034,6 @@ kbd {
   stroke: var(--danger);
 }
 
-.graph .node.role-victim .node-circle {
-  fill: #ece5f6;
-  stroke: var(--violet);
-}
-
-.graph .node.role-victim .node-halo {
-  stroke: var(--violet);
-  stroke-width: 1.8;
-  stroke-dasharray: 2 2;
-  opacity: 0.85;
-}
-
-.graph .node .node-label.victim-label {
-  fill: var(--violet);
-  font-weight: 700;
-}
-
-.graph .victim-pointer-stem {
-  stroke: var(--violet);
-  stroke-width: 1.5;
-  stroke-dasharray: 3 3;
-  opacity: 0.8;
-}
-
-.graph .victim-pointer-dot {
-  fill: var(--violet);
-  stroke: var(--surface);
-  stroke-width: 1.5;
-}
-
-.graph .victim-pointer-label {
-  fill: var(--violet);
-  font-family: var(--mono);
-  font-size: 0.6rem;
-  font-weight: 700;
-  letter-spacing: 0.04em;
-  paint-order: stroke;
-  stroke: var(--surface);
-  stroke-width: 3px;
-}
-
-.graph .node.role-newcomer .node-circle {
-  fill: #e2edf4;
-  stroke: var(--blue);
-}
-
 .graph .node:hover .node-circle {
   fill: var(--surface-2);
   stroke: var(--ink);
@@ -1316,18 +1262,6 @@ kbd {
   border-color: rgba(180, 35, 35, 0.4);
   color: var(--danger);
   background: rgba(180, 35, 35, 0.08);
-}
-
-.role-tag.victim {
-  border-color: rgba(104, 74, 161, 0.4);
-  color: var(--violet);
-  background: rgba(104, 74, 161, 0.08);
-}
-
-.role-tag.newcomer {
-  border-color: rgba(45, 95, 139, 0.4);
-  color: var(--blue);
-  background: rgba(45, 95, 139, 0.08);
 }
 
 .identity {

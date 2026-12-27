@@ -9,13 +9,13 @@
 //! - Sybil actors omit honest contacts from their `FindNode` replies;
 //! - routing and lookup results rank only by ring distance.
 //!
-//! Both scenarios are vertical/localized attacks and use a single shared IPv4
-//! address for every Sybil. That makes the absence of open-plane address
-//! limits explicit rather than accidental. The scenarios are built through the
-//! normal declarative harness so the web simulator can replay the same trace
+//! The target-eclipse scenario is a vertical/localized attack and uses a single
+//! shared IPv4 address for every Sybil. That makes the absence of open-plane
+//! address limits explicit rather than accidental. The scenario is built through
+//! the normal declarative harness so the web simulator can replay the same trace
 //! and inspect the routing graph.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
@@ -28,7 +28,7 @@ use super::scenario::{
 };
 use super::sim::{ActorId, TraceRecord, identity_from_seed};
 use crate::core::Decision;
-use crate::{Distance, RoutingChange, Target};
+use crate::{Distance, Target};
 
 const KEYPAIR_LIMIT: u64 = 1 << 24;
 /// Upper bound for target-eclipse Sybil simulations.
@@ -39,7 +39,6 @@ const fn ms(value: u64) -> Duration {
 }
 
 const SYBIL_ADDRESS: IpAddr = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 66));
-const VICTIM_ADDRESS: IpAddr = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
 
 fn seed_bytes(domain: u8, first: u64, second: u64) -> [u8; 32] {
     let mut bytes = [0u8; 32];
@@ -52,19 +51,6 @@ fn seed_bytes(domain: u8, first: u64, second: u64) -> [u8; 32] {
 
 fn honest_identity(index: usize) -> EndpointId {
     identity_from_seed(seed_bytes(b'H', index as u64, 0))
-}
-
-fn newcomer_identity(index: usize) -> EndpointId {
-    identity_from_seed(seed_bytes(b'N', index as u64, 0))
-}
-
-fn newcomer_address(index: usize) -> IpAddr {
-    let last = u8::try_from(index + 1).expect("newcomer count fits in an IPv4 octet");
-    IpAddr::V4(Ipv4Addr::new(192, 0, 2, last))
-}
-
-fn victim_identity() -> EndpointId {
-    identity_from_seed(seed_bytes(b'V', 0, 0))
 }
 
 fn honest_address(index: usize) -> IpAddr {
@@ -100,12 +86,6 @@ pub enum AttackPlan {
         baseline_query_at: Duration,
         join_at: Duration,
         attack_query_at: Duration,
-    },
-    BucketSaturation {
-        victim: EndpointId,
-        placements: Vec<SybilPlacement>,
-        bucket_count: usize,
-        newcomer_phase_at: Duration,
     },
 }
 
@@ -165,64 +145,6 @@ pub(crate) fn prepare_target_eclipse(
         target,
         closest_honest_leading_zeros,
         placements,
-    }
-}
-
-pub(crate) struct BucketSaturationSetup {
-    pub victim: EndpointId,
-    pub victim_address: IpAddr,
-    pub placements: Vec<SybilPlacement>,
-    pub newcomers: Vec<(EndpointId, IpAddr)>,
-}
-
-pub(crate) fn prepare_bucket_saturation(
-    k: usize,
-    bucket_count: usize,
-    newcomers: usize,
-) -> BucketSaturationSetup {
-    assert!(k > 0, "K must be positive");
-    assert!(
-        (1..=8).contains(&bucket_count),
-        "bucket count must be between 1 and 8"
-    );
-    assert!(
-        (1..=254).contains(&newcomers),
-        "newcomer count must be between 1 and 254"
-    );
-    let victim = victim_identity();
-    let slots: Vec<(u8, usize)> = (1..=bucket_count)
-        .flat_map(|bucket_value| {
-            let bucket = u8::try_from(bucket_value).expect("bucket count is at most 8");
-            (0..k).map(move |slot| (bucket, slot))
-        })
-        .collect();
-    let placements = parallel_slots(slots.len(), |index| {
-        let (bucket, slot) = slots[index];
-        grind_into_bucket(&victim, bucket, slot)
-    });
-    let unique: BTreeSet<EndpointId> = placements
-        .iter()
-        .map(|placement| placement.identity)
-        .collect();
-    assert_eq!(
-        unique.len(),
-        placements.len(),
-        "bucket grinding produced duplicate identities"
-    );
-    let newcomer_list: Vec<(EndpointId, IpAddr)> = (0..newcomers)
-        .map(|index| (newcomer_identity(index), newcomer_address(index)))
-        .collect();
-    assert!(
-        newcomer_list
-            .iter()
-            .all(|(identity, _)| !unique.contains(identity) && *identity != victim),
-        "generated identities collided"
-    );
-    BucketSaturationSetup {
-        victim,
-        victim_address: VICTIM_ADDRESS,
-        placements,
-        newcomers: newcomer_list,
     }
 }
 
@@ -513,10 +435,7 @@ pub fn analyze_target_eclipse(run: &ScenarioRun) -> TargetEclipseReport {
         .scenario
         .attack_plan
         .as_ref()
-        .expect("target-eclipse scenario has an attack plan")
-    else {
-        panic!("target-eclipse analysis received another attack plan");
-    };
+        .expect("target-eclipse scenario has an attack plan");
     let honest_actors = actors_in_role(run, ScenarioRole::Member);
     let sybil_ids: BTreeSet<EndpointId> = placements
         .iter()
@@ -606,315 +525,6 @@ pub fn analyze_target_eclipse(run: &ScenarioRun) -> TargetEclipseReport {
     }
 }
 
-/// Configuration for same-address bucket saturation of one victim.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BucketSaturationConfig {
-    pub k: usize,
-    /// Fill buckets `1..=bucket_count` relative to the victim.
-    pub bucket_count: usize,
-    pub newcomers: usize,
-    pub alpha: usize,
-    pub latency: Duration,
-    pub request_timeout: Duration,
-}
-
-impl Default for BucketSaturationConfig {
-    fn default() -> Self {
-        Self {
-            k: 8,
-            bucket_count: 6,
-            newcomers: 32,
-            alpha: 3,
-            latency: ms(5),
-            request_timeout: ms(100),
-        }
-    }
-}
-
-impl BucketSaturationConfig {
-    fn validate(&self) {
-        assert!(self.k > 0, "K must be positive");
-        assert!(self.bucket_count > 0, "bucket count must be positive");
-        assert!(
-            self.bucket_count <= 8,
-            "bucket saturation is limited to buckets 1..=8"
-        );
-        assert!(self.newcomers > 0, "newcomer count must be positive");
-        assert!(self.newcomers <= 254, "newcomer count must fit in one /24");
-        assert!(self.alpha > 0, "alpha must be positive");
-        assert!(
-            !self.latency.is_zero() && !self.request_timeout.is_zero(),
-            "latency and request timeout must be positive"
-        );
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BucketOccupancy {
-    pub bucket: u8,
-    pub entries: usize,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct BucketSaturationReport {
-    pub victim: EndpointId,
-    pub victim_address: IpAddr,
-    pub k: usize,
-    pub bucket_count: usize,
-    pub sybil_address: IpAddr,
-    pub placements: Vec<SybilPlacement>,
-    pub total_keypairs_tried: u64,
-    pub victim_target_buckets: Vec<BucketOccupancy>,
-    pub victim_routing_sybil_entries: usize,
-    pub victim_routing_honest_entries: usize,
-    pub victim_routing_sybil_fraction: f64,
-    pub newcomers: usize,
-    pub newcomers_admitted: usize,
-    pub newcomers_rejected_bucket_full: usize,
-    pub newcomer_rejection_decisions: usize,
-    /// Bootstrap queries run by the newcomers against the saturated victim.
-    pub bootstrap_lookups: Vec<LookupOutcome>,
-    pub newcomer_route_entries: usize,
-    pub newcomer_sybil_route_entries: usize,
-    pub trace_events: usize,
-    pub invariant_violations: usize,
-    pub settled: bool,
-}
-
-fn grind_into_bucket(victim: &EndpointId, bucket: u8, slot: usize) -> SybilPlacement {
-    let victim_target = Target::from(*victim);
-    let mut attempt = 1u64;
-    loop {
-        let domain_first = (u64::from(bucket) << 32) | slot as u64;
-        let identity = identity_from_seed(seed_bytes(b'S', domain_first, attempt));
-        let index = Target::from(identity)
-            .distance_to(&victim_target)
-            .leading_zeros();
-        if index == u16::from(bucket) {
-            return SybilPlacement {
-                identity,
-                address: SYBIL_ADDRESS,
-                keypairs_tried: attempt,
-            };
-        }
-        assert!(
-            attempt < KEYPAIR_LIMIT,
-            "bucket grinding exceeded {KEYPAIR_LIMIT} keypairs"
-        );
-        attempt += 1;
-    }
-}
-
-fn bucket_saturation_scenario_config(config: &BucketSaturationConfig) -> ScenarioConfig {
-    let mut scenario_config =
-        ScenarioConfig::new(ScenarioKind::VerticalBucketSaturation, config.newcomers, 1);
-    scenario_config.k = config.k;
-    scenario_config.alpha = config.alpha;
-    scenario_config.latency = config.latency;
-    scenario_config.request_timeout = config.request_timeout;
-    scenario_config.attack = Some(AttackParams::BucketSaturation {
-        bucket_count: config.bucket_count,
-    });
-    scenario_config
-}
-
-/// Saturate one victim's routing buckets from a single shared address, then let
-/// honest newcomers bootstrap from it.
-///
-/// Sybils only connect to the victim. They receive no trust and forge no
-/// messages; the current table admits them solely because each session is
-/// confirmed and its bucket has space.
-pub fn run_bucket_saturation(
-    config: &BucketSaturationConfig,
-) -> Result<BucketSaturationReport, super::sim::WorldError> {
-    config.validate();
-    let scenario = Scenario::build(
-        ScenarioKind::VerticalBucketSaturation,
-        bucket_saturation_scenario_config(config),
-    );
-    let run = scenario::run(&scenario)?;
-    Ok(analyze_bucket_saturation(&run))
-}
-
-/// Measure a finished bucket-saturation scenario.
-pub fn analyze_bucket_saturation(run: &ScenarioRun) -> BucketSaturationReport {
-    let AttackPlan::BucketSaturation {
-        victim,
-        placements,
-        bucket_count,
-        newcomer_phase_at,
-    } = run
-        .scenario
-        .attack_plan
-        .as_ref()
-        .expect("bucket-saturation scenario has an attack plan")
-    else {
-        panic!("bucket-saturation analysis received another attack plan");
-    };
-    let victim_actor = run
-        .actor_ids
-        .iter()
-        .zip(run.scenario.actors.iter())
-        .find_map(|(actor, spec)| (spec.role == ScenarioRole::Victim).then_some(*actor))
-        .expect("bucket-saturation scenario has a victim");
-    let newcomer_by_actor: BTreeMap<ActorId, EndpointId> = run
-        .actor_ids
-        .iter()
-        .zip(run.scenario.actors.iter())
-        .filter_map(|(actor, spec)| {
-            (spec.role == ScenarioRole::Newcomer).then_some((*actor, spec.identity))
-        })
-        .collect();
-    let newcomer_actors: Vec<ActorId> = newcomer_by_actor.keys().copied().collect();
-    let newcomer_set: BTreeSet<EndpointId> = newcomer_by_actor.values().copied().collect();
-    let sybil_ids: BTreeSet<EndpointId> = placements
-        .iter()
-        .map(|placement| placement.identity)
-        .collect();
-
-    let victim_table = run
-        .world
-        .core(victim_actor)
-        .expect("victim belongs to the world")
-        .routing()
-        .snapshot();
-    let victim_entries: BTreeSet<EndpointId> = victim_table
-        .buckets
-        .iter()
-        .flat_map(|bucket| bucket.entries.iter().map(|entry| entry.id()))
-        .collect();
-    let victim_routing_sybil_entries = victim_entries
-        .iter()
-        .filter(|identity| sybil_ids.contains(*identity))
-        .count();
-    let victim_routing_honest_entries = victim_entries
-        .iter()
-        .filter(|identity| !sybil_ids.contains(*identity))
-        .count();
-    let victim_routing_sybil_fraction = if victim_entries.is_empty() {
-        0.0
-    } else {
-        victim_routing_sybil_entries as f64 / victim_entries.len() as f64
-    };
-    let newcomer_admitted_ids: BTreeSet<EndpointId> = victim_entries
-        .iter()
-        .filter(|identity| newcomer_set.contains(*identity))
-        .copied()
-        .collect();
-
-    let target_buckets: BTreeSet<u8> = (1..=*bucket_count)
-        .map(|bucket| u8::try_from(bucket).expect("bucket count is at most 8"))
-        .collect();
-    let victim_target_buckets = target_buckets
-        .iter()
-        .map(|bucket| BucketOccupancy {
-            bucket: *bucket,
-            entries: victim_table
-                .buckets
-                .iter()
-                .find(|entry| entry.index == *bucket)
-                .map_or(0, |entry| entry.entries.len()),
-        })
-        .collect();
-
-    let trace = run.world.trace();
-    let phase_start = trace.partition_point(|record| record.at < *newcomer_phase_at);
-    let phase_records = &trace[phase_start..];
-
-    let mut rejected_newcomer_ids: BTreeSet<EndpointId> = BTreeSet::new();
-    let mut rejection_decisions = 0usize;
-    for record in phase_records {
-        if record.actor != victim_actor {
-            continue;
-        }
-        for decision in &record.decisions {
-            if let Decision::Routing(RoutingChange::BucketFull { id, .. }) = decision
-                && newcomer_set.contains(id)
-            {
-                rejection_decisions += 1;
-                rejected_newcomer_ids.insert(*id);
-            }
-        }
-    }
-
-    let mut newcomer_route_entries = 0usize;
-    let mut newcomer_sybil_route_entries = 0usize;
-    for &actor in &newcomer_actors {
-        for entry in run
-            .world
-            .core(actor)
-            .expect("newcomer belongs to the world")
-            .routing()
-            .entries()
-        {
-            newcomer_route_entries += 1;
-            if sybil_ids.contains(&entry.id()) {
-                newcomer_sybil_route_entries += 1;
-            }
-        }
-    }
-
-    // Each bootstrap query targets the newcomer's own identity, so gather
-    // every completion from newcomers in the newcomer phase and exclude the
-    // source itself, which always ranks in its own closest set.
-    let mut bootstrap_lookups = Vec::new();
-    for record in phase_records {
-        let Some(source) = newcomer_by_actor.get(&record.actor) else {
-            continue;
-        };
-        for decision in &record.decisions {
-            let Decision::QueryCompleted { closest, .. } = decision else {
-                continue;
-            };
-            let returned: Vec<EndpointId> = closest
-                .iter()
-                .map(|entry| entry.id)
-                .filter(|identity| identity != source)
-                .collect();
-            let attacker_selected = returned
-                .iter()
-                .filter(|identity| sybil_ids.contains(*identity))
-                .count();
-            let honest_selected = returned.len().saturating_sub(attacker_selected);
-            bootstrap_lookups.push(LookupOutcome {
-                actor: record.actor,
-                all_returned_attacker: !returned.is_empty() && honest_selected == 0,
-                returned,
-                attacker_selected,
-                honest_selected,
-            });
-        }
-    }
-
-    let total_keypairs_tried = placements
-        .iter()
-        .map(|placement| placement.keypairs_tried)
-        .sum();
-    BucketSaturationReport {
-        victim: *victim,
-        victim_address: VICTIM_ADDRESS,
-        k: run.scenario.config.k,
-        bucket_count: *bucket_count,
-        sybil_address: SYBIL_ADDRESS,
-        placements: placements.clone(),
-        total_keypairs_tried,
-        victim_target_buckets,
-        victim_routing_sybil_entries,
-        victim_routing_honest_entries,
-        victim_routing_sybil_fraction,
-        newcomers: newcomer_by_actor.len(),
-        newcomers_admitted: newcomer_admitted_ids.len(),
-        newcomers_rejected_bucket_full: rejected_newcomer_ids.len(),
-        newcomer_rejection_decisions: rejection_decisions,
-        bootstrap_lookups,
-        newcomer_route_entries,
-        newcomer_sybil_route_entries,
-        trace_events: trace.len(),
-        invariant_violations: run.world.violations().len(),
-        settled: run.world.is_quiescent(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -973,10 +583,7 @@ mod tests {
             target,
             attack_query_at,
             ..
-        } = scenario.attack_plan.clone().unwrap()
-        else {
-            panic!("expected target-eclipse plan");
-        };
+        } = scenario.attack_plan.clone().unwrap();
         let honest_indices: Vec<usize> = scenario
             .actors
             .iter()
@@ -1050,168 +657,6 @@ mod tests {
         );
         assert!(report.settled);
         assert_eq!(report.invariant_violations, 0);
-    }
-
-    #[test]
-    fn bucket_saturation_survives_routing_maintenance_while_sybils_stay_online() {
-        use super::super::scenario::{ActionKind, ScheduledAction};
-        use crate::core::Command;
-
-        let config = BucketSaturationConfig::default();
-        let mut scenario = Scenario::build(
-            ScenarioKind::VerticalBucketSaturation,
-            bucket_saturation_scenario_config(&config),
-        );
-        let (victim, placements) = match scenario.attack_plan.clone().unwrap() {
-            AttackPlan::BucketSaturation {
-                victim, placements, ..
-            } => (victim, placements),
-            _ => panic!("expected bucket-saturation plan"),
-        };
-        let victim_index = scenario
-            .actors
-            .iter()
-            .find(|actor| actor.role == ScenarioRole::Victim)
-            .expect("victim exists")
-            .index;
-        let newcomer_index = scenario
-            .actors
-            .iter()
-            .find(|actor| actor.role == ScenarioRole::Newcomer)
-            .expect("newcomer exists")
-            .index;
-        let newcomer_identity = scenario.actors[newcomer_index].identity;
-        let last_initial_action = scenario
-            .actions
-            .iter()
-            .map(|action| action.at)
-            .max()
-            .unwrap_or_default();
-        let start = last_initial_action
-            .saturating_add(scenario.config.settle_pad())
-            .saturating_add(ms(1_000));
-        let period = Duration::from_secs(5 * 60);
-        let cycles = 4u64;
-        for cycle in 1..=cycles {
-            let at = start.saturating_add(period.saturating_mul(cycle as u32));
-            scenario.actions.push(ScheduledAction {
-                at,
-                actor: victim_index,
-                action: ActionKind::Command(Command::Maintain),
-            });
-        }
-        let after_maintenance = start.saturating_add(period.saturating_mul(cycles as u32));
-        let probe_at = after_maintenance
-            .saturating_add(scenario.config.settle_pad())
-            .saturating_add(ms(100));
-        scenario.actions.push(ScheduledAction {
-            at: probe_at,
-            actor: newcomer_index,
-            action: ActionKind::Command(Command::Connect {
-                peer: victim.into(),
-            }),
-        });
-        scenario.actions.sort_by_key(|action| action.at);
-        let run = scenario::run(&scenario).unwrap();
-        let victim_actor = run.actor_ids[victim_index];
-        let table = run.world.core(victim_actor).unwrap().routing().snapshot();
-        let entries: Vec<EndpointId> = table
-            .buckets
-            .iter()
-            .flat_map(|bucket| bucket.entries.iter().map(|entry| entry.id()))
-            .collect();
-        let sybil_ids: BTreeSet<EndpointId> = placements
-            .iter()
-            .map(|placement| placement.identity)
-            .collect();
-        assert_eq!(
-            entries
-                .iter()
-                .filter(|identity| sybil_ids.contains(*identity))
-                .count(),
-            placements.len(),
-            "maintenance must keep the victim's buckets filled with Sybils"
-        );
-        assert!(
-            !entries.contains(&newcomer_identity),
-            "a rejected newcomer should remain excluded after maintenance"
-        );
-        let rejected_again = run.world.trace().iter().any(|record| {
-            record.at >= probe_at
-                && record.actor == victim_actor
-                && record.decisions.iter().any(|decision| {
-                    matches!(
-                        decision,
-                        Decision::Routing(RoutingChange::BucketFull { id, .. }) if *id == newcomer_identity
-                    )
-                })
-        });
-        assert!(
-            rejected_again,
-            "victim's full buckets should still reject the newcomer"
-        );
-        assert!(run.world.violations().is_empty());
-        assert!(run.world.is_quiescent());
-    }
-
-    #[test]
-    fn bucket_saturation_fills_six_buckets_from_one_ip_and_rejects_newcomers() {
-        let config = BucketSaturationConfig::default();
-        let report = run_bucket_saturation(&config).unwrap();
-
-        assert_eq!(report.placements.len(), config.k * config.bucket_count);
-        assert!(report.placements.iter().all(|placement| {
-            placement.address == SYBIL_ADDRESS && placement.keypairs_tried >= 1
-        }));
-        assert_eq!(
-            report.victim_routing_sybil_entries,
-            config.k * config.bucket_count
-        );
-        for occupancy in &report.victim_target_buckets {
-            assert_eq!(
-                occupancy.entries, config.k,
-                "bucket {} was not filled: {:#?}",
-                occupancy.bucket, report.victim_target_buckets
-            );
-        }
-        assert_eq!(report.bootstrap_lookups.len(), config.newcomers);
-        assert!(
-            report
-                .bootstrap_lookups
-                .iter()
-                .all(|lookup| lookup.attacker_selected > 0),
-            "bucket-saturation responders still return Sybil contacts: {:#?}",
-            report.bootstrap_lookups
-        );
-        assert!(
-            report
-                .bootstrap_lookups
-                .iter()
-                .all(|lookup| lookup.honest_selected > 0),
-            "secure selection should include honest bootstrap contacts: {:#?}",
-            report.bootstrap_lookups
-        );
-        assert!(
-            report.newcomers_rejected_bucket_full > 0,
-            "no newcomer should have been rejected"
-        );
-        assert_eq!(
-            report.newcomers_rejected_bucket_full + report.newcomers_admitted,
-            report.newcomers
-        );
-        assert!(
-            report.newcomers_rejected_bucket_full > report.newcomers / 2,
-            "expected a majority of newcomers to be rejected: {report:#?}"
-        );
-        assert!(report.victim_routing_sybil_fraction > 0.75);
-        assert!(report.newcomer_route_entries > 0);
-        assert!(report.newcomer_sybil_route_entries > 0);
-        assert!(report.total_keypairs_tried < 100_000);
-        assert!(report.settled);
-        assert_eq!(report.invariant_violations, 0);
-
-        let replay = run_bucket_saturation(&config).unwrap();
-        assert_eq!(report, replay);
     }
 
     fn vertical_config(
@@ -1296,10 +741,7 @@ mod tests {
             target,
             attack_query_at,
             ..
-        } = scenario.attack_plan.clone().unwrap()
-        else {
-            panic!("expected target-eclipse plan");
-        };
+        } = scenario.attack_plan.clone().unwrap();
         let second_query_at = attack_query_at
             .saturating_add(scenario.config.settle_pad())
             .saturating_add(ms(20));

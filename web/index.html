@@ -66,11 +66,6 @@
                   <span>Vertical · target eclipse (spread)</span>
                   <small>Cluster spread across honest K range</small>
                 </label>
-                <label class="scenario-card" title="One address fills selected routing buckets with Sybils">
-                  <input type="radio" name="scenario" value="vertical-bucket-saturation">
-                  <span>Vertical · bucket saturation</span>
-                  <small>One address fills buckets</small>
-                </label>
               </div>
             </div>
           </div>
@@ -82,10 +77,6 @@
         <label id="control-sybils" title="Number of Sybil identities ground to sit closer to the target than every honest node; must exceed 4 × K" hidden>
           <span>Sybils</span>
           <input id="sybils" type="number" min="33" max="1024" step="1" value="33">
-        </label>
-        <label id="control-buckets" title="Victim routing buckets to fill with K Sybils each" hidden>
-          <span>Buckets</span>
-          <input id="buckets" type="number" min="1" max="8" step="1" value="6">
         </label>
         <label title="Simulation-wide routing bucket capacity and final closest-node count">
           <span>K / bucket</span>
@@ -183,8 +174,6 @@
             <span><i class="legend-dot current"></i>current actor</span>
             <span><i class="legend-ring seed"></i>seed node</span>
             <span class="attack-legend" data-role="sybil" hidden><i class="legend-dot sybil"></i>Sybil</span>
-            <span class="attack-legend" data-role="victim" hidden><i class="legend-dot victim"></i>victim</span>
-            <span class="attack-legend" data-role="newcomer" hidden><i class="legend-dot newcomer"></i>newcomer</span>
           </div>
         </div>
         <div class="graph-toolbar">

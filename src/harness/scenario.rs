@@ -33,18 +33,16 @@ pub enum ScenarioKind {
     QuerySweep,
     VerticalTargetEclipse,
     VerticalTargetEclipseNaive,
-    VerticalBucketSaturation,
 }
 
 impl ScenarioKind {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 6] = [
         Self::Bootstrap,
         Self::WarmJoin,
         Self::ChurnRejoin,
         Self::QuerySweep,
         Self::VerticalTargetEclipse,
         Self::VerticalTargetEclipseNaive,
-        Self::VerticalBucketSaturation,
     ];
 
     pub fn name(self) -> &'static str {
@@ -55,7 +53,6 @@ impl ScenarioKind {
             Self::QuerySweep => "query-sweep",
             Self::VerticalTargetEclipse => "vertical-target-eclipse",
             Self::VerticalTargetEclipseNaive => "vertical-target-eclipse-naive",
-            Self::VerticalBucketSaturation => "vertical-bucket-saturation",
         }
     }
 
@@ -69,9 +66,6 @@ impl ScenarioKind {
             "vertical-target-eclipse-naive" | "naive-sybil-target-eclipse" => {
                 Some(Self::VerticalTargetEclipseNaive)
             }
-            "vertical-bucket-saturation" | "sybil-bucket-saturation" => {
-                Some(Self::VerticalBucketSaturation)
-            }
             _ => None,
         }
     }
@@ -79,9 +73,7 @@ impl ScenarioKind {
     pub fn is_attack(self) -> bool {
         matches!(
             self,
-            Self::VerticalTargetEclipse
-                | Self::VerticalTargetEclipseNaive
-                | Self::VerticalBucketSaturation
+            Self::VerticalTargetEclipse | Self::VerticalTargetEclipseNaive
         )
     }
 }
@@ -106,22 +98,17 @@ pub enum SybilSpread {
 
 /// Attack-specific parameters layered on top of [`ScenarioConfig`].
 ///
-/// For `TargetEclipse`, `nodes` is the number of honest nodes. For
-/// `BucketSaturation`, `nodes` is the number of honest newcomers; the victim is
-/// additional. `seeds`, jitter, loss, and the other generic scenario knobs do
-/// not apply to the attack scenarios.
+/// For `TargetEclipse`, `nodes` is the number of honest nodes. `seeds`, jitter,
+/// loss, and the other generic scenario knobs do not apply to attack scenarios.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AttackParams {
     TargetEclipse { sybils: usize },
-    BucketSaturation { bucket_count: usize },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ScenarioRole {
     Member,
     Sybil,
-    Victim,
-    Newcomer,
 }
 
 impl ScenarioRole {
@@ -129,8 +116,6 @@ impl ScenarioRole {
         match self {
             Self::Member => "member",
             Self::Sybil => "sybil",
-            Self::Victim => "victim",
-            Self::Newcomer => "newcomer",
         }
     }
 }
@@ -293,7 +278,6 @@ impl Scenario {
                 scenario.config.sybil_spread = SybilSpread::Tight;
                 scenario.build_sybil_eclipse()
             }
-            ScenarioKind::VerticalBucketSaturation => scenario.build_sybil_bucket_saturation(),
             _ => {
                 let mut actors: Vec<ScenarioActor> =
                     (0..scenario.config.nodes).map(actor_spec).collect();
@@ -308,8 +292,7 @@ impl Scenario {
                     ScenarioKind::ChurnRejoin => scenario.build_churn_rejoin(),
                     ScenarioKind::QuerySweep => scenario.build_query_sweep(),
                     ScenarioKind::VerticalTargetEclipse
-                    | ScenarioKind::VerticalTargetEclipseNaive
-                    | ScenarioKind::VerticalBucketSaturation => unreachable!(),
+                    | ScenarioKind::VerticalTargetEclipseNaive => unreachable!(),
                 }
             }
         }
@@ -347,9 +330,6 @@ impl Scenario {
         let sybils = match self.config.attack {
             Some(AttackParams::TargetEclipse { sybils }) => sybils,
             None => attack::minimum_target_eclipse_sybils(self.config.k),
-            Some(AttackParams::BucketSaturation { .. }) => {
-                panic!("vertical target-eclipse scenario requires TargetEclipse attack params")
-            }
         };
         assert!(
             sybils >= attack::minimum_target_eclipse_sybils(self.config.k),
@@ -475,104 +455,6 @@ impl Scenario {
             baseline_query_at,
             join_at,
             attack_query_at,
-        });
-    }
-
-    fn build_sybil_bucket_saturation(&mut self) {
-        let bucket_count = match self.config.attack {
-            Some(AttackParams::BucketSaturation { bucket_count }) => bucket_count,
-            None => 6,
-            Some(AttackParams::TargetEclipse { .. }) => {
-                panic!("bucket-saturation scenario requires BucketSaturation attack params")
-            }
-        };
-        assert!(self.config.k > 0, "K must be positive");
-        assert!(
-            (1..=8).contains(&bucket_count),
-            "bucket count must be between 1 and 8"
-        );
-        assert!(
-            self.config.nodes > 0,
-            "bucket-saturation scenario needs at least one newcomer"
-        );
-        let setup =
-            attack::prepare_bucket_saturation(self.config.k, bucket_count, self.config.nodes);
-        let mut actors = vec![ScenarioActor {
-            index: 0,
-            label: "V1".to_string(),
-            identity: setup.victim,
-            address: setup.victim_address,
-            seed: true,
-            initial_online: true,
-            role: ScenarioRole::Victim,
-        }];
-        let sybil_start = actors.len();
-        actors.extend(
-            setup
-                .placements
-                .iter()
-                .enumerate()
-                .map(|(offset, placement)| ScenarioActor {
-                    index: sybil_start + offset,
-                    label: format!("S{}", offset + 1),
-                    identity: placement.identity,
-                    address: placement.address,
-                    seed: false,
-                    initial_online: false,
-                    role: ScenarioRole::Sybil,
-                }),
-        );
-        let newcomer_start = actors.len();
-        actors.extend(
-            setup
-                .newcomers
-                .iter()
-                .enumerate()
-                .map(|(offset, (identity, address))| ScenarioActor {
-                    index: newcomer_start + offset,
-                    label: format!("N{}", offset + 1),
-                    identity: *identity,
-                    address: *address,
-                    seed: false,
-                    initial_online: false,
-                    role: ScenarioRole::Newcomer,
-                }),
-        );
-        self.actors = actors;
-
-        let sybil_count = setup.placements.len();
-        let join_at = ms(1);
-        for offset in 0..sybil_count {
-            let actor = sybil_start + offset;
-            self.schedule_online(join_at, actor, true);
-            self.schedule_command(
-                join_at.saturating_add(ms(1 + offset as u64)),
-                actor,
-                Command::Connect {
-                    peer: setup.victim.into(),
-                },
-            );
-        }
-        let newcomer_phase_at = join_at
-            .saturating_add(ms(2 + sybil_count as u64))
-            .saturating_add(self.config.latency)
-            .saturating_add(ms(1));
-        for offset in 0..self.config.nodes {
-            let actor = newcomer_start + offset;
-            self.schedule_online(newcomer_phase_at, actor, true);
-            self.schedule_command(
-                newcomer_phase_at.saturating_add(ms(1 + offset as u64)),
-                actor,
-                Command::Bootstrap {
-                    seeds: vec![setup.victim.into()],
-                },
-            );
-        }
-        self.attack_plan = Some(AttackPlan::BucketSaturation {
-            victim: setup.victim,
-            placements: setup.placements,
-            bucket_count,
-            newcomer_phase_at,
         });
     }
 
