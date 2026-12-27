@@ -12,6 +12,7 @@ use iroh_base::EndpointId;
 use serde::{Deserialize, Serialize};
 
 use super::id::{Distance, Target};
+use super::selection::take_until_secure;
 
 /// A local identifier for a query owned by one core.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -137,17 +138,18 @@ impl Query {
 
     /// Closest reachable nodes, including the source when it ranks in the K.
     pub fn closest(&self) -> Vec<ClosestNode> {
-        let mut ranked: Vec<(Distance, EndpointId)> = self
-            .candidates
-            .iter()
-            .copied()
-            .filter(|node| !self.failed.contains(node))
-            .map(|node| (self.distance(node), node))
-            .collect();
-        sort_ranked(&mut ranked);
-        ranked
+        self.ranked()
             .into_iter()
             .take(self.k)
+            .map(|(distance, id)| ClosestNode { id, distance })
+            .collect()
+    }
+
+    /// Closest reachable nodes, expanding past a dense cluster until the
+    /// estimated expected K-th distance is covered.
+    pub(crate) fn secure_closest(&self, radius: Option<Distance>) -> Vec<ClosestNode> {
+        take_until_secure(&self.ranked(), self.k, radius)
+            .into_iter()
             .map(|(distance, id)| ClosestNode { id, distance })
             .collect()
     }
@@ -157,6 +159,24 @@ impl Query {
     /// Failed nodes leave the frontier so a dead closest node is replaced by
     /// the next reachable one rather than ending the search early.
     pub fn next_candidate(&self) -> Option<EndpointId> {
+        self.next_candidate_in(&self.ranked().into_iter().take(self.k).collect::<Vec<_>>())
+    }
+
+    pub(crate) fn secure_next_candidate(&self, radius: Option<Distance>) -> Option<EndpointId> {
+        self.next_candidate_in(&take_until_secure(&self.ranked(), self.k, radius))
+    }
+
+    fn next_candidate_in(&self, ranked: &[(Distance, EndpointId)]) -> Option<EndpointId> {
+        ranked.iter().copied().find_map(|(_, node)| {
+            (node != self.source
+                && !self.requested.contains(&node)
+                && !self.dialing.contains(&node)
+                && !self.in_flight.values().any(|peer| *peer == node))
+            .then_some(node)
+        })
+    }
+
+    fn ranked(&self) -> Vec<(Distance, EndpointId)> {
         let mut ranked: Vec<(Distance, EndpointId)> = self
             .candidates
             .iter()
@@ -165,13 +185,7 @@ impl Query {
             .map(|node| (self.distance(node), node))
             .collect();
         sort_ranked(&mut ranked);
-        ranked.into_iter().take(self.k).find_map(|(_, node)| {
-            (node != self.source
-                && !self.requested.contains(&node)
-                && !self.dialing.contains(&node)
-                && !self.in_flight.values().any(|peer| *peer == node))
-            .then_some(node)
-        })
+        ranked
     }
 
     /// Free request/dial slots in this query.
@@ -268,6 +282,12 @@ impl Query {
 
     pub fn is_done(&self) -> bool {
         self.in_flight.is_empty() && self.dialing.is_empty() && self.next_candidate().is_none()
+    }
+
+    pub(crate) fn is_done_secure(&self, radius: Option<Distance>) -> bool {
+        self.in_flight.is_empty()
+            && self.dialing.is_empty()
+            && self.secure_next_candidate(radius).is_none()
     }
 
     fn distance(&self, node: EndpointId) -> Distance {

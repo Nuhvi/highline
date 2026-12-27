@@ -32,16 +32,18 @@ pub enum ScenarioKind {
     ChurnRejoin,
     QuerySweep,
     VerticalTargetEclipse,
+    VerticalTargetEclipseNaive,
     VerticalBucketSaturation,
 }
 
 impl ScenarioKind {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Bootstrap,
         Self::WarmJoin,
         Self::ChurnRejoin,
         Self::QuerySweep,
         Self::VerticalTargetEclipse,
+        Self::VerticalTargetEclipseNaive,
         Self::VerticalBucketSaturation,
     ];
 
@@ -52,6 +54,7 @@ impl ScenarioKind {
             Self::ChurnRejoin => "churn-rejoin",
             Self::QuerySweep => "query-sweep",
             Self::VerticalTargetEclipse => "vertical-target-eclipse",
+            Self::VerticalTargetEclipseNaive => "vertical-target-eclipse-naive",
             Self::VerticalBucketSaturation => "vertical-bucket-saturation",
         }
     }
@@ -63,6 +66,9 @@ impl ScenarioKind {
             "churn-rejoin" => Some(Self::ChurnRejoin),
             "query-sweep" => Some(Self::QuerySweep),
             "vertical-target-eclipse" | "sybil-target-eclipse" => Some(Self::VerticalTargetEclipse),
+            "vertical-target-eclipse-naive" | "naive-sybil-target-eclipse" => {
+                Some(Self::VerticalTargetEclipseNaive)
+            }
             "vertical-bucket-saturation" | "sybil-bucket-saturation" => {
                 Some(Self::VerticalBucketSaturation)
             }
@@ -73,7 +79,9 @@ impl ScenarioKind {
     pub fn is_attack(self) -> bool {
         matches!(
             self,
-            Self::VerticalTargetEclipse | Self::VerticalBucketSaturation
+            Self::VerticalTargetEclipse
+                | Self::VerticalTargetEclipseNaive
+                | Self::VerticalBucketSaturation
         )
     }
 }
@@ -281,6 +289,10 @@ impl Scenario {
         };
         match kind {
             ScenarioKind::VerticalTargetEclipse => scenario.build_sybil_eclipse(),
+            ScenarioKind::VerticalTargetEclipseNaive => {
+                scenario.config.sybil_spread = SybilSpread::Tight;
+                scenario.build_sybil_eclipse()
+            }
             ScenarioKind::VerticalBucketSaturation => scenario.build_sybil_bucket_saturation(),
             _ => {
                 let mut actors: Vec<ScenarioActor> =
@@ -296,6 +308,7 @@ impl Scenario {
                     ScenarioKind::ChurnRejoin => scenario.build_churn_rejoin(),
                     ScenarioKind::QuerySweep => scenario.build_query_sweep(),
                     ScenarioKind::VerticalTargetEclipse
+                    | ScenarioKind::VerticalTargetEclipseNaive
                     | ScenarioKind::VerticalBucketSaturation => unreachable!(),
                 }
             }
@@ -313,10 +326,18 @@ impl Scenario {
             !poll.interval.is_zero(),
             "maintenance poll interval must be positive"
         );
+        // Sybils use attacker-controlled routing tables, so honest
+        // maintenance polling would only add simulation noise.
+        let polled: Vec<usize> = self
+            .actors
+            .iter()
+            .enumerate()
+            .filter_map(|(index, actor)| (actor.role != ScenarioRole::Sybil).then_some(index))
+            .collect();
         let mut at = poll.interval;
         while at <= poll.until {
-            for actor in 0..self.actors.len() {
-                self.schedule_command(at, actor, Command::Maintain);
+            for index in &polled {
+                self.schedule_command(at, *index, Command::Maintain);
             }
             at = at.saturating_add(poll.interval);
         }
@@ -1236,10 +1257,12 @@ mod tests {
             .trace()
             .iter()
             .filter(|record| {
-                record
-                    .decisions
-                    .iter()
-                    .any(|decision| matches!(decision, Decision::DialTimedOut { .. }))
+                record.decisions.iter().any(|decision| {
+                    matches!(
+                        decision,
+                        Decision::DialTimedOut { .. } | Decision::RequestTimedOut { .. }
+                    )
+                })
             })
             .count();
         assert!(

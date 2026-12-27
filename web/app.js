@@ -2,7 +2,6 @@ const $ = (id) => document.getElementById(id);
 
 const ui = {
   controls: $("controls"),
-  scenario: $("scenario"),
   nodes: $("nodes"),
   sybils: $("sybils"),
   buckets: $("buckets"),
@@ -16,7 +15,6 @@ const ui = {
   sweepRuns: $("sweep-runs"),
   scheduleSeed: $("schedule-seed"),
   latency: $("latency"),
-  maintenance: $("maintenance"),
   run: $("run"),
   status: $("status"),
   statTime: $("stat-time"),
@@ -38,6 +36,10 @@ const ui = {
   eventDetail: $("event-detail"),
   eventList: $("event-list"),
 };
+
+function selectedScenario() {
+  return document.querySelector('input[name="scenario"]:checked')?.value ?? "bootstrap";
+}
 
 const state = {
   sim: null,
@@ -590,6 +592,7 @@ function renderStats() {
 
 function clearAttackBrief() {
   ui.attackBrief.hidden = true;
+  ui.attackBrief.classList.remove("mitigated");
   ui.attackBrief.innerHTML = "";
   document.querySelectorAll(".attack-legend").forEach((element) => {
     element.hidden = true;
@@ -626,20 +629,22 @@ function renderAttackBrief() {
     );
     const routeTotal = attack.attacker_route_entries + attack.honest_route_entries;
     const maxTries = Math.max(0, ...attack.placements.map((placement) => placement.keypairs_tried));
+    const mitigated = attack.attacked_all_attacker_lookups === 0;
+    ui.attackBrief.classList.toggle("mitigated", mitigated);
     const metrics = [
       attackMetric(
         "Attacked lookups · all Sybil",
         `${attack.attacked_all_attacker_lookups} / ${attack.attacked_lookups.length}`,
-        true,
+        !mitigated,
       ),
       attackMetric(
         "Baseline lookups · all honest",
         `${attack.baseline_all_honest_lookups} / ${attack.baseline_lookups.length}`,
       ),
       attackMetric(
-        "Result slots captured",
+        mitigated ? "Result slots · Sybil" : "Result slots captured",
         `${attackedSlots} / ${returnedSlots} (${attackPercent(attackedSlots, returnedSlots)})`,
-        true,
+        !mitigated,
       ),
       attackMetric(
         "Keypairs ground",
@@ -657,16 +662,17 @@ function renderAttackBrief() {
     ui.attackBrief.innerHTML = `
       <div class="attack-head">
         <div>
-          <span class="attack-kicker">Baseline vulnerability</span>
-          <h2>Target lookup captured by ${attack.sybils} Sybils</h2>
+          <span class="attack-kicker">${mitigated ? "Secure selection active" : "Baseline vulnerability"}</span>
+          <h2>${mitigated ? `Secure selection includes honest nodes despite ${attack.sybils} Sybils` : `Target lookup captured by ${attack.sybils} Sybils`}</h2>
         </div>
         <span class="attack-tag">no trust plane · no IP limits</span>
       </div>
-      <p class="attack-note">All Sybils use ${escapeHtml(attack.sybil_address)} and omit honest contacts from their FindNode replies; no messages are forged. Honest lookups run first; scrub forward past the moment S nodes join to replay the same target lookup. The table ranks by ring distance, so generated IDs near the target take every result slot.</p>
+      <p class="attack-note">All Sybils use ${escapeHtml(attack.sybil_address)} and omit honest contacts from their FindNode replies; no messages are forged. Honest lookups run first; scrub forward past the moment S nodes join to replay the same target lookup. Secure selection expands past dense clusters until the expected K-th distance is reached, so honest nodes remain in the result.</p>
       <div class="attack-metrics">${metrics.join("")}</div>`;
     return;
   }
 
+  ui.attackBrief.classList.remove("mitigated");
   const filled = attack.victim_target_buckets.filter(
     (bucket) => bucket.entries >= attack.k,
   ).length;
@@ -1186,7 +1192,7 @@ function queryPreviewHtml(actor) {
       ? `Rust preview failed: ${escapeHtml(state.previewError)}`
       : state.playing
         ? "Preview paused during playback."
-        : "Computing query in Rust…";
+        : `<span class="spinner" aria-hidden="true"></span>Running query on the harness nodes…`;
     return `
       <div class="section-title">Query preview</div>
       <div class="empty">${message}</div>`;
@@ -1245,6 +1251,14 @@ function queryPreviewHtml(actor) {
     })
     .join("");
 
+  const finalRoles = preview.final.map(
+    (entry) => state.actorsById.get(entry.actor)?.role ?? "member",
+  );
+  const finalSybils = finalRoles.filter((role) => role === "sybil").length;
+  const finalHonest = finalRoles.length - finalSybils;
+  const finalSummary = finalSybils
+    ? `<span>${finalHonest} honest · ${finalSybils} Sybil</span>`
+    : "";
   return `
     <div class="section-title">Query preview</div>
     <div class="query-box">
@@ -1256,15 +1270,16 @@ function queryPreviewHtml(actor) {
         </div>
       </div>
       <div class="query-meta">
-        <span>${preview.final.length} closest</span>
+        <span>${preview.final.length} selected</span>
+        ${finalSummary}
         <span>K = ${preview.bucketSize}</span>
         <span>α = ${preview.alpha}</span>
         <span>${preview.rounds} round${preview.rounds === 1 ? "" : "s"}</span>
         <span>${preview.path.length} requested</span>
       </div>
-      <div class="query-subhead" title="Ring position is numeric ID order; closest means smallest ring distance to the target.">Closest from ${nodeRefHtmlForLabel(actor.label)}’s view · by ring distance</div>
+      <div class="query-subhead" title="Ring position is numeric ID order; closest means smallest ring distance to the target.">Secure selection from ${nodeRefHtmlForLabel(actor.label)}’s view · expands past dense clusters by ring distance</div>
       ${finalChips ? `<div class="chips">${finalChips}</div>` : '<div class="empty">No known peers to start a query from this node at this frame.</div>'}
-      ${seenChips ? `<details class="query-seen"><summary>Seen outside final K · ${seenCount}</summary><div class="chips">${seenChips}</div></details>` : ""}
+      ${seenChips ? `<details class="query-seen"><summary>Seen outside secure selection · ${seenCount}</summary><div class="chips">${seenChips}</div></details>` : ""}
       <div class="query-subhead">Iterative path by query round</div>
       <details class="query-help">
         <summary>How query rounds work</summary>
@@ -1610,7 +1625,12 @@ const GENERIC_ONLY_CONTROLS = [
 ];
 
 function syncSybilDefault() {
-  if (ui.scenario.value !== "vertical-target-eclipse") return;
+  if (
+    selectedScenario() !== "vertical-target-eclipse" &&
+    selectedScenario() !== "vertical-target-eclipse-naive"
+  ) {
+    return;
+  }
   const k = Math.max(1, Number(ui.k.value) || 1);
   ui.sybils.min = String(k);
   const current = Number(ui.sybils.value) || 0;
@@ -1621,8 +1641,9 @@ function syncSybilDefault() {
 }
 
 function syncScenarioControls() {
-  const scenario = ui.scenario.value;
-  const eclipse = scenario === "vertical-target-eclipse";
+  const scenario = selectedScenario();
+  const eclipse =
+    scenario === "vertical-target-eclipse" || scenario === "vertical-target-eclipse-naive";
   const saturation = scenario === "vertical-bucket-saturation";
   const attack = eclipse || saturation;
   for (const id of GENERIC_ONLY_CONTROLS) {
@@ -1661,7 +1682,7 @@ async function runSimulation(event) {
   setStatus("Running simulation…");
 
   const params = new URLSearchParams({
-    scenario: ui.scenario.value,
+    scenario: selectedScenario(),
     nodes: ui.nodes.value,
     sybils: ui.sybils.value,
     buckets: ui.buckets.value,
@@ -1675,7 +1696,6 @@ async function runSimulation(event) {
     sweep_runs: ui.sweepRuns.value,
     schedule_seed: ui.scheduleSeed.value,
     latency: ui.latency.value,
-    maintenance: ui.maintenance.checked ? "1" : "0",
   });
 
   try {
@@ -1711,9 +1731,10 @@ async function runSimulation(event) {
     const attack = payload.attack;
     if (attack) {
       if ("attacked_lookups" in attack) {
+        const mitigated = attack.attacked_all_attacker_lookups === 0;
         setStatus(
           `${cfg.scenario} · ${attack.honest_nodes} honest nodes · ${attack.sybils} Sybils from one IP · K ${cfg.k} · α ${cfg.alpha} · ${delivery}${cfg.maintenance ? " · maintenance 20m" : ""} · baseline lookups all honest: ${attack.baseline_all_honest_lookups}/${attack.baseline_lookups.length} · attacked lookups all Sybil: ${attack.attacked_all_attacker_lookups}/${attack.attacked_lookups.length} · ${payload.frames.length} events`,
-          "attack",
+          mitigated ? "ok" : "attack",
         );
       } else {
         setStatus(
@@ -1735,7 +1756,12 @@ async function runSimulation(event) {
     ui.play.disabled = false;
     ui.back.disabled = false;
     ui.forward.disabled = false;
-    seek(0);
+    seek(
+      cfg.scenario === "vertical-target-eclipse" ||
+        cfg.scenario === "vertical-target-eclipse-naive"
+        ? payload.frames.length
+        : 0,
+    );
   } catch (error) {
     stopPlayback();
     state.sim = null;
@@ -1754,7 +1780,9 @@ async function runSimulation(event) {
 }
 
 ui.controls.addEventListener("submit", runSimulation);
-ui.scenario.addEventListener("change", syncScenarioControls);
+document.querySelectorAll('input[name="scenario"]').forEach((input) => {
+  input.addEventListener("change", syncScenarioControls);
+});
 ui.k.addEventListener("input", syncSybilDefault);
 ui.sybils.addEventListener("input", () => {
   ui.sybils.dataset.auto = "false";
@@ -1849,4 +1877,7 @@ ui.back.disabled = true;
 ui.forward.disabled = true;
 updateTargetToolbar();
 syncScenarioControls();
-runSimulation();
+setStatus("Configure a scenario and click Run simulation.");
+ui.graph.innerHTML = `<div class="empty">Run a simulation to explore the routing graph.</div>`;
+ui.inspector.innerHTML = `<div class="empty">No node selected.</div>`;
+ui.eventDetail.innerHTML = `<div class="empty">No event selected.</div>`;

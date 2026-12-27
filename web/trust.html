@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Highline — Trust growth</title>
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/trust.css">
+</head>
+<body>
+  <div class="app trust-app">
+    <header class="topbar trust-topbar">
+      <div class="topline">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">H</div>
+          <div>
+            <h1>Highline</h1>
+            <p>Trust growth · invite graph · EigenTrust exposure</p>
+          </div>
+        </div>
+        <nav class="view-nav" aria-label="Simulations">
+          <a href="/">Routing simulator</a>
+          <a href="/trust" class="active" aria-current="page">Trust growth</a>
+        </nav>
+      </div>
+    </header>
+
+    <section class="stats trust-stats" aria-label="Trust simulation summary">
+      <article class="stat">
+        <span class="stat-label">Step</span>
+        <strong id="stat-step">0</strong>
+        <small id="stat-step-sub">of 300</small>
+      </article>
+      <article class="stat">
+        <span class="stat-label">Honest online</span>
+        <strong id="stat-honest">–</strong>
+        <small id="stat-honest-sub">–</small>
+      </article>
+      <article class="stat">
+        <span class="stat-label">Sybil identities</span>
+        <strong id="stat-sybils">–</strong>
+        <small id="stat-sybils-sub">–</small>
+      </article>
+      <article class="stat">
+        <span class="stat-label">Founder-view share</span>
+        <strong id="stat-share">–</strong>
+        <small id="stat-share-sub">–</small>
+      </article>
+      <article class="stat">
+        <span class="stat-label">Median observer</span>
+        <strong id="stat-median">–</strong>
+        <small id="stat-median-sub">–</small>
+      </article>
+    </section>
+
+    <main class="trust-workspace">
+      <aside class="panel trust-controls-panel" aria-label="Model controls">
+        <div class="trust-panel-head">
+          <div>
+            <h2>Controls</h2>
+            <p class="hint">Growth restarts at step 0.</p>
+          </div>
+          <button id="new-seed" class="text-button" type="button" title="Run the growth model with a new random seed">New seed</button>
+        </div>
+
+        <div class="seed-row">
+          <span class="seed-chip">Seed <strong id="seed-label">7</strong></span>
+          <span id="preset-note" class="seed-note">Balanced growth</span>
+        </div>
+
+        <label class="preset-field" for="preset">
+          <span>Preset</span>
+          <select id="preset" autocomplete="off">
+            <option value="balanced">Balanced growth</option>
+            <option value="sealed">Sealed communities</option>
+            <option value="open">Open web</option>
+            <option value="sybil">Sybil pressure</option>
+            <option value="custom">Custom mix</option>
+          </select>
+        </label>
+
+        <div id="control-sections" class="control-sections"></div>
+
+        <details class="model-details">
+          <summary>What this page models</summary>
+          <p>Growth and trust are separate layers. The lines show invite and friendship trust. Local scores come from a node’s social ties plus <em>K</em> service partners, and each observer runs personalised EigenTrust.</p>
+          <p>Service partners are sampled by population share, not by ID distance, so this is not a Kademlia routing or eclipse simulation. Closed groups are sealed unless their own outside-contact chance fires. Parameters are illustrative and not fitted to measured traces.</p>
+        </details>
+      </aside>
+
+      <section class="panel graph-panel trust-graph-panel" aria-label="Growing trust graph">
+        <div class="panel-heading">
+          <div>
+            <h2>Trust graph</h2>
+            <p class="hint">Circle area is trust score. Click a node to inspect it. The red cluster is the Sybil set.</p>
+          </div>
+          <div class="legend trust-legend" aria-label="Legend">
+            <span><i class="legend-dot founder"></i>Founder</span>
+            <span><i class="legend-dot invited"></i>Invited</span>
+            <span><i class="legend-dot hub"></i>Group starter</span>
+            <span><i class="legend-dot closed"></i>Closed group</span>
+            <span><i class="legend-dot solo"></i>Joined alone</span>
+            <span><i class="legend-dot sybil"></i>Sybil</span>
+            <span><i class="legend-line trust-edge"></i>trust link</span>
+            <span><i class="legend-line boundary-edge"></i>service boundary</span>
+          </div>
+        </div>
+
+        <div class="graph-toolbar trust-toolbar">
+          <div class="view-switch" role="group" aria-label="Whose trust scores size the nodes">
+            <span class="view-switch-label">Score view</span>
+            <button type="button" class="view-tab is-active" data-view="founders" aria-pressed="true">Founders</button>
+            <button type="button" class="view-tab" data-view="median" aria-pressed="false">Median</button>
+            <button type="button" class="view-tab" data-view="selected" aria-pressed="false" disabled>Selected</button>
+          </div>
+          <div class="graph-actions">
+            <span id="view-readout" class="view-readout">Founders’ view</span>
+            <button id="relayout" class="text-button" type="button" title="Scatter the active nodes and let the force layout settle again">Relayout</button>
+          </div>
+        </div>
+
+        <div id="trust-stage" class="trust-stage">
+          <canvas id="trust-canvas" aria-label="Animated trust network with node sizes showing EigenTrust score and a Sybil cluster on the right"></canvas>
+          <div id="trust-tooltip" class="trust-tooltip" role="status" hidden></div>
+          <div class="stage-note">Area = score · red arcs = honest→Sybil local trust · hover or click any node</div>
+        </div>
+
+        <div class="trust-timeline">
+          <button id="play" class="primary-btn" type="button">Play</button>
+          <button id="step-back" class="step-btn" type="button" title="Previous step (Left arrow)" aria-label="Previous step">◀</button>
+          <button id="step-forward" class="step-btn" type="button" title="Next step (Right arrow)" aria-label="Next step">▶</button>
+          <input id="scrubber" type="range" min="0" max="300" value="0" aria-label="Growth time step">
+          <span id="step-counter" class="frame-counter">0 / 300</span>
+          <label class="speed-label">
+            Speed
+            <select id="speed" autocomplete="off">
+              <option value="720">0.5×</option>
+              <option value="360" selected>1×</option>
+              <option value="180">2×</option>
+              <option value="90">4×</option>
+            </select>
+          </label>
+        </div>
+      </section>
+
+      <aside class="panel inspector trust-inspector" aria-label="Exposure and selection details">
+        <div class="trust-insp-head">
+          <h2>Exposure</h2>
+          <span id="ceiling-badge" class="pill">Ceiling –</span>
+        </div>
+
+        <section id="selection-card" class="selection-card" aria-live="polite"></section>
+
+        <section class="exposure-card" aria-label="Current view exposure">
+          <div class="exposure-head">
+            <div>
+              <span class="card-label">Sybil trust share</span>
+              <strong id="exposure-share">–</strong>
+            </div>
+            <span id="exposure-view" class="pill">Founders</span>
+          </div>
+          <div class="exposure-bar" aria-hidden="true">
+            <i id="exposure-fill"></i>
+            <b class="mark parity" title="50%: equal trust to honest and Sybil nodes"></b>
+            <b class="mark tenx" title="90.9%: Sybils hold 10× the honest trust mass"></b>
+          </div>
+          <div class="exposure-scale" aria-hidden="true">
+            <span>0</span>
+            <span>50% parity</span>
+            <span>90.9% = 10×</span>
+          </div>
+          <div class="metric-grid">
+            <div class="metric">
+              <span>Founders ratio</span>
+              <strong id="metric-founders">–</strong>
+            </div>
+            <div class="metric">
+              <span>Median observer</span>
+              <strong id="metric-median">–</strong>
+            </div>
+            <div class="metric">
+              <span>Boundary flow q</span>
+              <strong id="metric-q">–</strong>
+            </div>
+            <div class="metric">
+              <span>Direct pretrust pS</span>
+              <strong id="metric-ps">–</strong>
+            </div>
+          </div>
+          <p id="bound-note" class="panel-note"></p>
+        </section>
+
+        <section class="events-card" aria-label="Recent growth events">
+          <div class="card-head">
+            <h3>Happening now</h3>
+            <span id="event-step" class="pill">step 0</span>
+          </div>
+          <ol id="event-list" class="trust-event-list"></ol>
+        </section>
+      </aside>
+    </main>
+  </div>
+
+  <script src="/trust.js"></script>
+</body>
+</html>

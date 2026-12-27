@@ -845,7 +845,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn target_eclipse_uses_few_real_keypairs_and_captures_every_lookup() {
+    fn target_eclipse_returns_mixed_results_with_few_real_keypairs() {
         let config = TargetEclipseConfig::default();
         let report = run_target_eclipse(&config).unwrap();
 
@@ -853,14 +853,15 @@ mod tests {
         assert_eq!(report.baseline_all_honest_lookups, config.honest_nodes);
         assert_eq!(report.attacked_lookups.len(), config.honest_nodes);
         assert_eq!(
-            report.attacked_all_attacker_lookups, config.honest_nodes,
-            "every honest lookup should return only Sybils: {:#?}",
+            report.attacked_all_attacker_lookups, 0,
+            "secure selection should include honest nodes: {:#?}",
             report.attacked_lookups
         );
         for lookup in &report.attacked_lookups {
-            assert_eq!(lookup.returned.len(), config.k);
-            assert_eq!(lookup.attacker_selected, config.k);
-            assert_eq!(lookup.honest_selected, 0);
+            assert!(lookup.returned.len() >= config.k);
+            assert!(lookup.returned.len() <= config.k * 4);
+            assert!(lookup.attacker_selected > 0);
+            assert!(lookup.honest_selected > 0);
         }
         assert_eq!(
             report.attacker_sessions_on_honest,
@@ -884,7 +885,7 @@ mod tests {
     }
 
     #[test]
-    fn target_eclipse_survives_routing_maintenance_while_sybils_stay_online() {
+    fn target_eclipse_mitigation_survives_routing_maintenance_while_sybils_stay_online() {
         use super::super::scenario::{ActionKind, ScheduledAction};
         use crate::core::{Command, Input};
 
@@ -935,6 +936,26 @@ mod tests {
         scenario.actions.sort_by_key(|action| action.at);
         let run = scenario::run(&scenario).unwrap();
         let report = analyze_target_eclipse(&run);
+        let sybil_ids: BTreeSet<EndpointId> = scenario
+            .actors
+            .iter()
+            .filter(|actor| actor.role == ScenarioRole::Sybil)
+            .map(|actor| actor.identity)
+            .collect();
+        for (actor, spec) in run.actor_ids.iter().zip(run.scenario.actors.iter()) {
+            if spec.role != ScenarioRole::Sybil {
+                continue;
+            }
+            assert!(
+                run.world
+                    .core(*actor)
+                    .unwrap()
+                    .routing()
+                    .ids()
+                    .all(|id| sybil_ids.contains(&id)),
+                "Sybil routing tables must contain only other Sybils"
+            );
+        }
         let maintenance_events = run
             .world
             .trace()
@@ -948,9 +969,8 @@ mod tests {
             "initial and post-maintenance lookups should both be present"
         );
         assert_eq!(
-            report.attacked_all_attacker_lookups,
-            honest * 2,
-            "maintenance must not recover any target lookup: {:#?}",
+            report.attacked_all_attacker_lookups, 0,
+            "maintenance must not break secure selection: {:#?}",
             report.attacked_lookups
         );
         assert!(report.settled);
@@ -1084,8 +1104,16 @@ mod tests {
             report
                 .bootstrap_lookups
                 .iter()
-                .all(|lookup| lookup.all_returned_attacker),
-            "Sybil responders must not refer newcomers to honest peers: {:#?}",
+                .all(|lookup| lookup.attacker_selected > 0),
+            "bucket-saturation responders still return Sybil contacts: {:#?}",
+            report.bootstrap_lookups
+        );
+        assert!(
+            report
+                .bootstrap_lookups
+                .iter()
+                .any(|lookup| lookup.all_returned_attacker),
+            "some bootstrap lookups should still be entirely captured: {:#?}",
             report.bootstrap_lookups
         );
         assert!(
@@ -1128,6 +1156,13 @@ mod tests {
         }
     }
 
+    fn target_config_with_spread(spread: SybilSpread) -> TargetEclipseConfig {
+        TargetEclipseConfig {
+            spread,
+            ..TargetEclipseConfig::default()
+        }
+    }
+
     fn assert_no_vertical_eclipse(report: &TargetEclipseReport, label: &str) {
         assert!(
             !report.attacked_lookups.is_empty(),
@@ -1150,12 +1185,84 @@ mod tests {
         assert!(report.settled, "{label}: run did not settle");
     }
 
-    // These are the desired vertical-attack resistance properties. They are
-    // ignored while the routing table remains intentionally unhardened and
-    // document the gap that the vertical Sybil defense must close.
+    // Vertical-attack resistance properties for secure closest selection.
 
     #[test]
-    #[ignore = "fails until vertical Sybil resistance: target eclipse is not mitigated"]
+    fn vertical_target_eclipse_resists_attack_after_bootstrap_discovery() {
+        use super::super::scenario::{ActionKind, ScheduledAction};
+        use crate::core::Command;
+
+        let config = TargetEclipseConfig::default();
+        let mut scenario = Scenario::build(
+            ScenarioKind::VerticalTargetEclipse,
+            target_eclipse_scenario_config(&config),
+        );
+        let honest_indices: Vec<usize> = scenario
+            .actors
+            .iter()
+            .filter(|actor| actor.role == ScenarioRole::Member)
+            .map(|actor| actor.index)
+            .collect();
+        let seed_actor = honest_indices[0];
+        scenario.actions.retain(|action| {
+            !matches!(action.action, ActionKind::Command(Command::Connect { .. }))
+        });
+        let seed_peer = scenario.peer(seed_actor);
+        for &actor in &honest_indices[1..] {
+            scenario.actions.push(ScheduledAction {
+                at: ms(1),
+                actor,
+                action: ActionKind::Command(Command::Bootstrap {
+                    seeds: vec![seed_peer.clone()],
+                }),
+            });
+        }
+        let AttackPlan::TargetEclipse {
+            target,
+            attack_query_at,
+            ..
+        } = scenario.attack_plan.clone().unwrap()
+        else {
+            panic!("expected target-eclipse plan");
+        };
+        let second_query_at = attack_query_at
+            .saturating_add(scenario.config.settle_pad())
+            .saturating_add(ms(20));
+        for &actor in &honest_indices {
+            scenario.actions.push(ScheduledAction {
+                at: second_query_at,
+                actor,
+                action: ActionKind::Command(Command::FindNode { target }),
+            });
+        }
+        scenario.actions.sort_by_key(|action| action.at);
+
+        let run = scenario::run(&scenario).unwrap();
+        let report = analyze_target_eclipse(&run);
+        assert_no_vertical_eclipse(&report, "bootstrap discovery");
+        assert_eq!(
+            report.attacked_lookups.len(),
+            honest_indices.len() * 2,
+            "both attack query waves should be recorded"
+        );
+        assert_eq!(report.baseline_all_honest_lookups, honest_indices.len());
+        assert!(report.attacker_route_entries > 0);
+    }
+
+    #[test]
+    fn naive_target_eclipse_is_a_tight_cluster_mitigated_by_secure_selection() {
+        let config = target_config_with_spread(SybilSpread::Tight);
+        let report = run_target_eclipse(&config).unwrap();
+        assert_eq!(report.attacked_all_attacker_lookups, 0);
+        assert!(
+            report
+                .attacked_lookups
+                .iter()
+                .all(|lookup| lookup.honest_selected > 0)
+        );
+    }
+
+    #[test]
     fn vertical_target_eclipse_gap_early_joining_sybils() {
         let config = vertical_config(16, 8, 8, SybilJoinTiming::Early, SybilSpread::Spread);
         let report = run_target_eclipse(&config).unwrap();
@@ -1163,7 +1270,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "fails until vertical Sybil resistance: tight target cluster is not mitigated"]
     fn vertical_target_eclipse_gap_tight_cluster() {
         let config = vertical_config(16, 8, 8, SybilJoinTiming::Late, SybilSpread::Tight);
         let report = run_target_eclipse(&config).unwrap();
@@ -1171,7 +1277,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "fails until vertical Sybil resistance: spread target cluster is not mitigated"]
     fn vertical_target_eclipse_gap_spread_cluster() {
         let config = vertical_config(32, 8, 8, SybilJoinTiming::Late, SybilSpread::Spread);
         let report = run_target_eclipse(&config).unwrap();
@@ -1179,7 +1284,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "fails until vertical Sybil resistance: larger honest networks are still eclipsed"]
     fn vertical_target_eclipse_gap_network_size_sweep() {
         for honest_nodes in [8, 16, 32] {
             let config = vertical_config(
@@ -1195,7 +1299,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "fails until vertical Sybil resistance: extra sybils are still admitted and eclipse"]
     fn vertical_target_eclipse_gap_sybil_count_sweep() {
         for sybils in [8, 16, 24] {
             let config = vertical_config(16, sybils, 8, SybilJoinTiming::Late, SybilSpread::Spread);

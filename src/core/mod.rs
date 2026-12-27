@@ -14,6 +14,7 @@
 pub mod id;
 pub mod query;
 pub mod routing;
+pub(crate) mod selection;
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -21,11 +22,12 @@ use std::time::Duration;
 use iroh_base::{EndpointAddr, EndpointId};
 use serde::{Deserialize, Serialize};
 
-use self::id::Target;
+use self::id::{Distance, Target};
 use self::query::{ClosestNode, Query};
 use self::routing::{
     BUCKET_COUNT, BUCKET_SIZE, RoutingChange, RoutingEntry, RoutingSnapshot, RoutingTable,
 };
+use self::selection::{DhtSizeEstimator, take_until_secure};
 
 pub use self::query::{QueryId, RequestId};
 pub use self::routing::DEFAULT_STALE_TIMEOUT;
@@ -473,6 +475,7 @@ pub struct Core {
     pending_replacements: BTreeMap<u8, PendingReplacement>,
     alpha: usize,
     queries: BTreeMap<QueryId, Query>,
+    size_estimator: DhtSizeEstimator,
 }
 
 impl Core {
@@ -532,6 +535,7 @@ impl Core {
             pending_replacements: BTreeMap::new(),
             alpha,
             queries: BTreeMap::new(),
+            size_estimator: DhtSizeEstimator::default(),
         }
     }
 
@@ -574,8 +578,16 @@ impl Core {
         !self.queries.is_empty()
     }
 
+    fn query_selection_radius(&self) -> Option<Distance> {
+        Some(self.size_estimator.secure_radius().unwrap_or(Distance::MAX))
+    }
+
     pub fn routing(&self) -> &RoutingTable {
         &self.routing
+    }
+
+    pub(crate) fn retain_routes(&mut self, keep: impl FnMut(EndpointId) -> bool) {
+        self.routing.retain_entries(keep);
     }
 
     pub fn contact(&self, id: EndpointId) -> Option<&EndpointAddr> {
@@ -1173,17 +1185,31 @@ impl Core {
         let ids: Vec<QueryId> = self.queries.keys().copied().collect();
         for query_id in ids {
             self.pump_query(query_id, at, outcome);
-            let done = self.queries.get(&query_id).is_some_and(Query::is_done);
+            let radius = self.query_selection_radius();
+            let done = self
+                .queries
+                .get(&query_id)
+                .is_some_and(|query| query.is_done_secure(radius));
             if done {
                 self.bucket_refresh_queries.remove(&query_id);
                 let query = self
                     .queries
                     .remove(&query_id)
                     .expect("query was observed just above");
+                let closest = query.secure_closest(radius);
+                let self_target = query.target() == Target::from(self.identity);
+                let distances: Vec<Distance> = query
+                    .closest()
+                    .into_iter()
+                    .filter(|node| !(self_target && node.id == self.identity))
+                    .map(|node| node.distance)
+                    .collect();
+                self.size_estimator
+                    .observe(query.target(), &distances, query.k());
                 outcome.decisions.push(Decision::QueryCompleted {
                     query: query_id,
                     target: query.target(),
-                    closest: query.closest(),
+                    closest,
                 });
             }
         }
@@ -1197,7 +1223,8 @@ impl Core {
             if query.available_slots() == 0 {
                 return;
             }
-            let Some(node) = query.next_candidate() else {
+            let radius = self.query_selection_radius();
+            let Some(node) = query.secure_next_candidate(radius) else {
                 return;
             };
             let target = query.target();
@@ -1269,13 +1296,21 @@ impl Core {
         // Exclude the requester before applying K, otherwise a requester that
         // ranks in the responder's closest K silently receives only K - 1
         // contacts even when more routed peers are available.
-        self.routing
+        let ranked: Vec<(Distance, EndpointId)> = self
+            .routing
             .closest(target, self.routing.len())
             .into_iter()
             .filter(|entry| entry.id() != requester)
-            .take(self.routing.k())
-            .filter_map(|entry| self.contacts.get(&entry.id()).cloned())
-            .collect()
+            .map(|entry| (Target::from(entry.id()).distance_to(target), entry.id()))
+            .collect();
+        take_until_secure(
+            &ranked,
+            self.routing.k(),
+            Some(self.size_estimator.secure_radius().unwrap_or(Distance::MAX)),
+        )
+        .into_iter()
+        .filter_map(|(_, id)| self.contacts.get(&id).cloned())
+        .collect()
     }
 
     fn has_pending_dial(&self, id: EndpointId) -> bool {
@@ -2711,6 +2746,44 @@ mod tests {
         );
         assert!(core.routing().get(remote.id).is_some());
         assert_eq!(core.sessions().count(), 1);
+    }
+
+    #[test]
+    fn cold_responder_expands_past_k_when_its_estimate_is_unknown() {
+        let mut core = params_core(identity(0x01), 10, 2, 1);
+        let requester = peer(0x02);
+        let others = [peer(0x03), peer(0x04), peer(0x05)];
+        for p in std::iter::once(&requester).chain(others.iter()) {
+            core.step(
+                ms(0),
+                Input::Observation(Observation::InboundSessionConfirmed { peer: p.clone() }),
+            );
+        }
+        assert_eq!(core.routing().len(), 4);
+
+        let outcome = core.step(
+            ms(1),
+            Input::Observation(Observation::RequestReceived {
+                request: RequestId::new(1),
+                from: requester.clone(),
+                kind: RequestKind::FindNode {
+                    target: Target::from(requester.id),
+                },
+            }),
+        );
+        let contacts = outcome
+            .effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::SendResponse {
+                    kind: ResponseKind::FindNode { contacts },
+                    ..
+                } => Some(contacts),
+                _ => None,
+            })
+            .expect("find_node is answered");
+        assert_eq!(contacts.len(), 3);
+        assert!(contacts.iter().all(|contact| contact.id != requester.id));
     }
 
     #[test]

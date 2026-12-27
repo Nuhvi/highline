@@ -1,16 +1,18 @@
-//! Pure query preview over a snapshot of routing tables.
+//! Query preview driven by the actual harness nodes.
 //!
-//! This is a deterministic, I/O-free calculation used to explain an iterative
-//! query from one node's point of view. It explores reachable contacts in
-//! rounds of `alpha` and returns the closest `k` nodes together with the request
-//! path and each request's newly discovered contacts.
+//! The preview submits a real `FindNode` command to the source node's `Core`
+//! and lets the node's ordinary responses, timers, dials, adversarial policy,
+//! and secure selection run in the simulation world. It only observes the
+//! resulting trace; it does not implement a second query or response policy.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
 use iroh_base::EndpointId;
 use serde::{Deserialize, Serialize};
 
-use crate::core::query::{Query, RequestId};
+use crate::core::{Command, Decision, Effect, Input, RequestId, RequestKind, ResponseKind};
+use crate::harness::sim::{ActorId, World, WorldError};
 use crate::{Distance, Target};
 
 /// One requested node and the contacts first discovered through its response.
@@ -23,12 +25,12 @@ pub struct QueryStep {
     pub round: usize,
 }
 
-/// One of the final closest nodes.
+/// One of the final selected nodes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueryResult {
     pub node: EndpointId,
     pub distance: Distance,
-    /// Node whose request first returned this contact, or `None` if it was
+    /// Node whose response first returned this contact, or `None` if it was
     /// already present in the source's local routing table.
     pub discovered_by: Option<EndpointId>,
 }
@@ -40,30 +42,171 @@ pub struct QueryPreview {
     pub k: usize,
     pub alpha: usize,
     pub rounds: usize,
-    /// The closest K nodes.
+    /// Nodes returned by the source core's secure final selection.
     pub final_nodes: Vec<QueryResult>,
-    /// Every reachable node seen during the search, ranked by ring distance.
+    /// Every node seen during the search, ranked by ring distance.
     pub seen: Vec<QueryResult>,
     pub path: Vec<QueryStep>,
+    /// Contacts actually returned by each requested node during the preview.
+    pub neighbors: BTreeMap<EndpointId, Vec<EndpointId>>,
 }
 
-/// Run an iterative query preview over immutable routing-table snapshots.
-///
-/// `routes` maps each node ID to the IDs in its routing table. The query
-/// explores the reachable contact graph in best-first rounds of at most
-/// `alpha`, then returns the closest `k` reachable nodes and the shortest
-/// prefix of rounds needed to request them.
-pub fn query_preview(
-    source: EndpointId,
-    target: Target,
-    routes: &BTreeMap<EndpointId, Vec<EndpointId>>,
-    k: usize,
-    alpha: usize,
-) -> QueryPreview {
-    assert!(k > 0, "K must be positive");
-    assert!(alpha > 0, "alpha must be positive");
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PreviewError {
+    World(WorldError),
+    Offline,
+    DidNotComplete,
+}
 
+impl fmt::Display for PreviewError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::World(error) => error.fmt(f),
+            Self::Offline => f.write_str("source actor is offline"),
+            Self::DidNotComplete => f.write_str("preview query did not complete"),
+        }
+    }
+}
+
+impl std::error::Error for PreviewError {}
+
+impl From<WorldError> for PreviewError {
+    fn from(error: WorldError) -> Self {
+        Self::World(error)
+    }
+}
+
+/// Run a real `Command::FindNode` against the current harness nodes and
+/// collect the resulting request path and final selection from the trace.
+///
+/// The caller should pass an isolated world because this freezes pending
+/// scripted scenario actions before submitting the preview query.
+pub fn query_preview_in_world(
+    world: &mut World,
+    source: ActorId,
+    target: Target,
+) -> Result<QueryPreview, PreviewError> {
+    if !world.is_online(source)? {
+        return Err(PreviewError::Offline);
+    }
+    world.clear_scheduled_commands();
+
+    let source_identity = world.core(source)?.identity();
+    let k = world.k();
+    let alpha = world.alpha();
     let distance = |node: EndpointId| Target::from(node).distance_to(&target);
+    let initial_routes: Vec<EndpointId> = world.core(source)?.routing().ids().collect();
+
+    let mut known: BTreeMap<EndpointId, Option<EndpointId>> = BTreeMap::new();
+    known.insert(source_identity, None);
+    for node in initial_routes {
+        if node != source_identity {
+            known.entry(node).or_insert(None);
+        }
+    }
+
+    let at = world.now();
+    world.command(source, at, Command::FindNode { target })?;
+
+    let mut preview_query = None;
+    let mut steps = Vec::new();
+    let mut step_by_request = BTreeMap::new();
+    let mut responses: BTreeMap<RequestId, Vec<EndpointId>> = BTreeMap::new();
+    let mut neighbors: BTreeMap<EndpointId, Vec<EndpointId>> = BTreeMap::new();
+    let mut round = 0usize;
+    let mut completed = None;
+
+    while let Some(record) = world.step() {
+        for effect in &record.effects {
+            if let Effect::SendResponse {
+                request,
+                kind: ResponseKind::FindNode { contacts },
+                ..
+            } = effect
+            {
+                let contacts: Vec<EndpointId> = contacts.iter().map(|contact| contact.id).collect();
+                responses.insert(*request, contacts);
+            }
+        }
+
+        if record.actor != source {
+            continue;
+        }
+        if preview_query.is_none()
+            && let Input::Command(Command::FindNode {
+                target: command_target,
+            }) = &record.input
+            && *command_target == target
+        {
+            preview_query = record.decisions.iter().find_map(|decision| match decision {
+                Decision::QueryStarted { query, .. } => Some(*query),
+                _ => None,
+            });
+        }
+        let Some(query_id) = preview_query else {
+            continue;
+        };
+
+        let mut started_this_step = false;
+        for decision in &record.decisions {
+            match decision {
+                Decision::RequestStarted {
+                    request,
+                    peer,
+                    kind: RequestKind::FindNode { .. },
+                } => {
+                    if !started_this_step {
+                        round += 1;
+                        started_this_step = true;
+                    }
+                    let index = steps.len();
+                    steps.push(QueryStep {
+                        node: *peer,
+                        distance: distance(*peer),
+                        discovered_by: known.get(peer).copied().flatten(),
+                        discovered: Vec::new(),
+                        round,
+                    });
+                    step_by_request.insert(*request, index);
+                }
+                Decision::RequestCompleted {
+                    request,
+                    from,
+                    kind: RequestKind::FindNode { .. },
+                    ..
+                } => {
+                    let Some(index) = step_by_request.get(request).copied() else {
+                        continue;
+                    };
+                    let contacts = responses.remove(request).unwrap_or_default();
+                    neighbors.insert(*from, contacts.clone());
+                    for contact in contacts {
+                        if contact == source_identity {
+                            continue;
+                        }
+                        if let std::collections::btree_map::Entry::Vacant(entry) =
+                            known.entry(contact)
+                        {
+                            entry.insert(Some(*from));
+                            steps[index].discovered.push(contact);
+                        }
+                    }
+                }
+                Decision::QueryCompleted { query, closest, .. } if *query == query_id => {
+                    completed = Some(closest.clone());
+                }
+                _ => {}
+            }
+        }
+        if completed.is_some() {
+            break;
+        }
+    }
+
+    let Some(completed) = completed else {
+        return Err(PreviewError::DidNotComplete);
+    };
+
     let rank = |nodes: BTreeSet<EndpointId>| {
         let mut ranked: Vec<(Distance, EndpointId)> = nodes
             .into_iter()
@@ -74,85 +217,8 @@ pub fn query_preview(
         });
         ranked
     };
-
-    let mut state = Query::new(source, target, k, alpha);
-    let mut known: BTreeMap<EndpointId, Option<EndpointId>> = BTreeMap::new();
-    known.insert(source, None);
-    for node in routes.get(&source).into_iter().flatten().copied() {
-        if node != source {
-            state.add_candidate(node);
-            known.entry(node).or_insert(None);
-        }
-    }
-
-    let mut steps: Vec<QueryStep> = Vec::new();
-    let mut step_index: BTreeMap<EndpointId, usize> = BTreeMap::new();
-    let mut round = 0;
-    let mut next_request = 0;
-
-    while !state.is_done() {
-        let mut batch = Vec::new();
-        for _ in 0..alpha {
-            let Some(node) = state.next_candidate() else {
-                break;
-            };
-            next_request += 1;
-            let request = RequestId::new(next_request);
-            state.start_request(request, node);
-            batch.push((request, node));
-        }
-        if batch.is_empty() {
-            break;
-        }
-        round += 1;
-
-        let start = steps.len();
-        for (index, (_, node)) in batch.iter().copied().enumerate() {
-            let step = QueryStep {
-                node,
-                distance: distance(node),
-                discovered_by: known.get(&node).copied().flatten(),
-                discovered: Vec::new(),
-                round,
-            };
-            steps.push(step);
-            step_index.insert(node, start + index);
-        }
-
-        for (request, node) in batch {
-            let mut contacts: Vec<(Distance, EndpointId)> = routes
-                .get(&node)
-                .into_iter()
-                .flatten()
-                .copied()
-                .filter(|contact| *contact != source && *contact != node)
-                .map(|contact| (distance(contact), contact))
-                .collect();
-            contacts.sort_unstable_by(|left, right| {
-                left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1))
-            });
-            contacts.dedup_by_key(|(_, contact)| *contact);
-            let contacts: Vec<EndpointId> = contacts
-                .into_iter()
-                .take(k)
-                .map(|(_, contact)| contact)
-                .collect();
-            state
-                .complete_request(request, node, &contacts)
-                .expect("preview request is in flight");
-            let step = step_index[&node];
-            for contact in contacts {
-                if let std::collections::btree_map::Entry::Vacant(entry) = known.entry(contact) {
-                    entry.insert(Some(node));
-                    steps[step].discovered.push(contact);
-                }
-            }
-        }
-    }
-
-    let final_nodes: Vec<QueryResult> = state
-        .closest()
-        .into_iter()
+    let final_nodes: Vec<QueryResult> = completed
+        .iter()
         .map(|entry| QueryResult {
             node: entry.id,
             distance: entry.distance,
@@ -167,103 +233,59 @@ pub fn query_preview(
             discovered_by: known.get(&node).copied().flatten(),
         })
         .collect();
-    let final_ids: BTreeSet<EndpointId> = final_nodes.iter().map(|entry| entry.node).collect();
 
-    let last_round = steps
-        .iter()
-        .filter(|step| final_ids.contains(&step.node))
-        .map(|step| step.round)
-        .max()
-        .unwrap_or(0);
-    let path: Vec<QueryStep> = steps
-        .into_iter()
-        .filter(|step| step.round <= last_round)
-        .collect();
-
-    QueryPreview {
+    Ok(QueryPreview {
         target,
         k,
         alpha,
-        rounds: last_round,
+        rounds: round,
         final_nodes,
         seen,
-        path,
-    }
-}
-
-/// For every node in `routes`, return the closest `limit` contacts it knows
-/// by ring distance to `target`, excluding itself and `source`.
-pub fn closest_neighbors(
-    routes: &BTreeMap<EndpointId, Vec<EndpointId>>,
-    target: Target,
-    source: EndpointId,
-    limit: usize,
-) -> BTreeMap<EndpointId, Vec<EndpointId>> {
-    let nodes: BTreeSet<EndpointId> = routes.keys().copied().collect();
-    closest_neighbors_for(routes, target, source, limit, &nodes)
-}
-
-/// Closest neighbors for only the requested nodes.
-pub fn closest_neighbors_for(
-    routes: &BTreeMap<EndpointId, Vec<EndpointId>>,
-    target: Target,
-    source: EndpointId,
-    limit: usize,
-    nodes: &BTreeSet<EndpointId>,
-) -> BTreeMap<EndpointId, Vec<EndpointId>> {
-    assert!(limit > 0, "neighbor limit must be positive");
-    nodes
-        .iter()
-        .filter_map(|node| {
-            let neighbors = routes.get(node)?;
-            let mut ranked: Vec<(Distance, EndpointId)> = neighbors
-                .iter()
-                .copied()
-                .filter(|neighbor| *neighbor != *node && *neighbor != source)
-                .map(|neighbor| (Target::from(neighbor).distance_to(&target), neighbor))
-                .collect();
-            ranked.sort_unstable_by(|left, right| {
-                left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1))
-            });
-            ranked.dedup_by_key(|(_, neighbor)| *neighbor);
-            Some((
-                *node,
-                ranked
-                    .into_iter()
-                    .take(limit)
-                    .map(|(_, neighbor)| neighbor)
-                    .collect(),
-            ))
-        })
-        .collect()
+        path: steps,
+        neighbors,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::time::Duration;
+
     use iroh_base::SecretKey;
 
     fn identity(seed: u8) -> EndpointId {
         SecretKey::from_bytes(&[seed; 32]).public()
     }
 
-    fn node_distance(node: EndpointId, target: &Target) -> Distance {
-        Target::from(node).distance_to(target)
+    fn ip(last: u8) -> IpAddr {
+        IpAddr::V4(Ipv4Addr::new(198, 51, 100, last))
+    }
+
+    fn connect(world: &mut World, from: ActorId, to: ActorId) {
+        let peer = world.peer(to).unwrap().clone();
+        world
+            .command(from, Duration::ZERO, Command::Connect { peer })
+            .unwrap();
+    }
+
+    fn drain(world: &mut World) {
+        while world.step().is_some() {}
     }
 
     #[test]
     fn empty_source_table_still_returns_source() {
-        let source = identity(1);
+        let mut world = World::new(Duration::from_millis(5));
+        let source = world.add_node(identity(1), ip(1), Duration::from_millis(100));
         let target = Target::from(identity(2));
-        let routes = BTreeMap::new();
-        let preview = query_preview(source, target, &routes, 3, 2);
+        let preview = query_preview_in_world(&mut world, source, target).unwrap();
 
         assert_eq!(preview.rounds, 0);
         assert_eq!(preview.final_nodes.len(), 1);
-        assert_eq!(preview.final_nodes[0].node, source);
+        assert_eq!(preview.final_nodes[0].node, identity(1));
         assert_eq!(
             preview.final_nodes[0].distance,
-            node_distance(source, &target)
+            Target::from(identity(1)).distance_to(&target)
         );
         assert_eq!(preview.final_nodes[0].discovered_by, None);
         assert_eq!(preview.seen.len(), 1);
@@ -271,90 +293,38 @@ mod tests {
     }
 
     #[test]
-    fn source_is_ranked_but_never_queried() {
-        let nodes: Vec<EndpointId> = (1..=5).map(identity).collect();
-        let source = nodes[0];
-        let mut routes = BTreeMap::new();
-        routes.insert(source, nodes[1..].to_vec());
-        let target = Target::from(source);
-        let preview = query_preview(source, target, &routes, 4, 2);
+    fn requested_node_answer_comes_from_the_actual_core() {
+        let mut world = World::new(Duration::from_millis(5));
+        let source = world.add_node(identity(1), ip(1), Duration::from_millis(100));
+        let responder = world.add_node(identity(2), ip(2), Duration::from_millis(100));
+        let candidate = world.add_node(identity(3), ip(3), Duration::from_millis(100));
+        connect(&mut world, source, responder);
+        connect(&mut world, responder, candidate);
+        drain(&mut world);
 
-        assert_eq!(preview.final_nodes[0].node, source);
-        assert_eq!(preview.final_nodes[0].distance.leading_zeros(), 256);
-        assert!(preview.path.iter().all(|step| step.node != source));
-        assert!(preview.seen.iter().any(|entry| entry.node == source));
-    }
+        let target = Target::from(identity(3));
+        let preview = query_preview_in_world(&mut world, source, target).unwrap();
 
-    #[test]
-    fn returns_closest_k_and_rounds_in_alpha_batches() {
-        let nodes: Vec<EndpointId> = (1..=8).map(identity).collect();
-        let source = nodes[0];
-        let mut routes = BTreeMap::new();
-        routes.insert(source, nodes[1..].to_vec());
-        for node in &nodes[1..] {
-            let contacts = nodes
-                .iter()
-                .copied()
-                .filter(|candidate| *candidate != source && candidate != node)
-                .collect();
-            routes.insert(*node, contacts);
-        }
-        let target = Target::from(nodes[7]);
-        let preview = query_preview(source, target, &routes, 3, 2);
-
-        let mut expected: Vec<(Distance, EndpointId)> = nodes
-            .iter()
-            .map(|node| (node_distance(*node, &target), *node))
-            .collect();
-        expected.sort_unstable_by(|left, right| {
-            left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1))
-        });
-        let expected: Vec<EndpointId> =
-            expected.into_iter().take(3).map(|(_, node)| node).collect();
-        let actual: Vec<EndpointId> = preview.final_nodes.iter().map(|entry| entry.node).collect();
-
-        assert_eq!(actual, expected);
-        assert_eq!(preview.seen.len(), 8);
-        assert_eq!(preview.final_nodes, preview.seen[..3]);
-        assert_eq!(preview.k, 3);
-        assert_eq!(preview.alpha, 2);
-        assert!(preview.rounds > 0);
-        assert!(preview.path.iter().all(|step| step.round <= preview.rounds));
+        assert_eq!(preview.path[0].node, identity(2));
+        assert_eq!(preview.path[0].discovered, vec![identity(3)]);
+        assert_eq!(
+            preview.neighbors.get(&identity(2)),
+            Some(&vec![identity(3)])
+        );
         assert!(
             preview
-                .path
-                .windows(2)
-                .all(|pair| pair[0].round <= pair[1].round)
-        );
-        assert!(preview.path.iter().take(2).all(|step| step.round == 1));
-        let final_ids: BTreeSet<_> = actual.iter().copied().collect();
-        assert!(
-            preview
-                .path
+                .final_nodes
                 .iter()
-                .any(|step| final_ids.contains(&step.node))
+                .any(|result| result.node == identity(3))
         );
-    }
-
-    #[test]
-    fn closest_neighbors_are_ranked_by_distance_and_limited() {
-        let nodes: Vec<EndpointId> = (1..=6).map(identity).collect();
-        let source = nodes[0];
-        let target = Target::from(nodes[5]);
-        let mut routes = BTreeMap::new();
-        routes.insert(source, vec![nodes[1], nodes[2], nodes[3], nodes[4]]);
-        routes.insert(
-            nodes[1],
-            vec![source, nodes[2], nodes[3], nodes[4], nodes[5]],
+        assert_eq!(
+            preview
+                .seen
+                .iter()
+                .find(|result| result.node == identity(3))
+                .unwrap()
+                .discovered_by,
+            Some(identity(2))
         );
-
-        let neighbors = closest_neighbors(&routes, target, source, 2);
-        assert_eq!(neighbors[&source].len(), 2);
-        assert!(!neighbors[&nodes[1]].contains(&source));
-
-        let mut all = nodes[1..5].to_vec();
-        all.sort_by_key(|node| (node_distance(*node, &target), *node));
-        assert_eq!(neighbors[&source], all[..2]);
-        assert!(neighbors[&nodes[1]].len() <= 2);
     }
 }

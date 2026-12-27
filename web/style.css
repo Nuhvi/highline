@@ -81,10 +81,49 @@ button {
   border-bottom: 2px solid var(--ink);
 }
 
+.topline {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
 .brand {
   display: flex;
   align-items: center;
   gap: 12px;
+}
+
+.view-nav {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.view-nav a {
+  display: inline-block;
+  padding: 7px 11px;
+  border: 1px solid var(--line-strong);
+  border-radius: 3px;
+  color: var(--ink);
+  background: var(--surface);
+  font-family: var(--mono);
+  font-size: 0.7rem;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.view-nav a:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.view-nav a.active {
+  border-color: var(--ink);
+  color: var(--surface);
+  background: var(--ink);
 }
 
 .brand-mark {
@@ -152,8 +191,98 @@ button {
   font-size: 0.78rem;
 }
 
-.controls select#scenario {
-  width: 216px;
+.controls .scenario-picker {
+  flex-basis: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.controls .scenario-picker legend {
+  margin-bottom: 5px;
+  padding: 0;
+  color: var(--faint);
+  font-family: var(--mono);
+  font-size: 0.64rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.scenario-rows {
+  display: grid;
+  gap: 8px;
+}
+
+.scenario-row {
+  display: grid;
+  grid-template-columns: 82px minmax(0, 1fr);
+  align-items: start;
+  gap: 8px;
+}
+
+.scenario-row-label {
+  padding-top: 10px;
+  color: var(--faint);
+  font-family: var(--mono);
+  font-size: 0.58rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.scenario-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.controls .scenario-card {
+  position: relative;
+  display: grid;
+  gap: 2px;
+  min-width: 148px;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--surface);
+  color: var(--text);
+  cursor: pointer;
+  text-transform: none;
+  letter-spacing: 0;
+}
+
+.controls .scenario-card input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.controls .scenario-card span {
+  font-family: var(--mono);
+  font-size: 0.7rem;
+  font-weight: 600;
+}
+
+.controls .scenario-card small {
+  color: var(--faint);
+  font-family: var(--mono);
+  font-size: 0.57rem;
+}
+
+.controls .scenario-card:hover {
+  border-color: var(--line-strong);
+}
+
+.controls .scenario-card:has(input:checked) {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+.controls .scenario-card:has(input:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 
 .controls input[type="checkbox"] {
@@ -231,6 +360,20 @@ button:disabled {
   border-left: 4px solid var(--danger);
   border-radius: 4px;
   background: var(--surface);
+}
+
+.attack-brief.mitigated {
+  border-left-color: var(--green);
+}
+
+.attack-brief.mitigated .attack-kicker {
+  color: var(--green);
+}
+
+.attack-brief.mitigated .attack-tag {
+  border-color: rgba(47, 125, 79, 0.35);
+  color: var(--green);
+  background: var(--green-soft);
 }
 
 .attack-head {
@@ -1846,5 +1989,23 @@ pre {
 
   .graph {
     min-height: 360px;
+  }
+}
+
+.spinner {
+  display: inline-block;
+  width: 0.9em;
+  height: 0.9em;
+  margin-right: 0.5em;
+  vertical-align: -0.1em;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: spin 0.75s linear infinite;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
   }
 }

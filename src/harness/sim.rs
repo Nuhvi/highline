@@ -345,6 +345,27 @@ impl World {
         &self.violations
     }
 
+    /// Remove scripted commands and online/offline actions that have not run
+    /// yet, while keeping protocol timers and pending deliveries. This freezes
+    /// the current network state for an isolated preview query.
+    pub fn clear_scheduled_commands(&mut self) {
+        let mut pending = Vec::with_capacity(self.events.len());
+        while let Some(event) = self.events.pop() {
+            let scripted = matches!(
+                event.work,
+                Work::SetOnline { .. }
+                    | Work::Core {
+                        input: Input::Command(_),
+                        ..
+                    }
+            );
+            if !scripted {
+                pending.push(event);
+            }
+        }
+        self.events = BinaryHeap::from(pending);
+    }
+
     /// True when no deliveries remain and no core has an active query.
     pub fn is_quiescent(&self) -> bool {
         self.events.is_empty()
@@ -375,6 +396,14 @@ impl World {
             check_invariants: self.check_invariants,
             violations: self.violations.clone(),
         }
+    }
+
+    /// A resumable checkpoint without the accumulated trace history. Useful
+    /// for periodic UI snapshots that only need the current network state.
+    pub fn state_checkpoint(&self) -> WorldCheckpoint {
+        let mut checkpoint = self.checkpoint();
+        checkpoint.trace.clear();
+        checkpoint
     }
 
     pub fn from_checkpoint(checkpoint: WorldCheckpoint) -> Self {
@@ -591,6 +620,16 @@ impl World {
                     continue;
                 }
                 Work::Core { input, cause, .. } => {
+                    let sybil_ids: BTreeSet<EndpointId> =
+                        if self.actors.get(&actor).is_some_and(|state| state.sybil) {
+                            self.actors
+                                .values()
+                                .filter(|state| state.sybil)
+                                .map(|state| state.peer.id)
+                                .collect()
+                        } else {
+                            BTreeSet::new()
+                        };
                     let state = self
                         .actors
                         .get_mut(&actor)
@@ -600,6 +639,11 @@ impl World {
                     }
                     let outcome = state.core.step(queued.at, input.clone());
                     let sybil = state.sybil;
+                    if sybil {
+                        // Sybil routing tables are attacker-controlled: they
+                        // retain only the Sybil fleet, never honest peers.
+                        state.core.retain_routes(|id| sybil_ids.contains(&id));
+                    }
                     let revision = state.core.revision();
                     let mut effects = outcome.effects;
                     if sybil {

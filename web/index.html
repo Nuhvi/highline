@@ -9,26 +9,71 @@
 <body>
   <div class="app">
     <header class="topbar">
-      <div class="brand">
-        <div class="brand-mark" aria-hidden="true">H</div>
-        <div>
-          <h1>Highline</h1>
-          <p>Deterministic routing &amp; bootstrap simulation</p>
+      <div class="topline">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">H</div>
+          <div>
+            <h1>Highline</h1>
+            <p>Deterministic routing &amp; bootstrap simulation</p>
+          </div>
         </div>
+        <nav class="view-nav" aria-label="Simulations">
+          <a href="/" class="active" aria-current="page">Routing simulator</a>
+          <a href="/trust">Trust growth</a>
+        </nav>
       </div>
 
       <form id="controls" class="controls">
-        <label title="Scenario shape, including the two vertical Sybil attack baselines against the current unhardened table">
-          <span>Scenario</span>
-          <select id="scenario">
-            <option value="bootstrap">Bootstrap</option>
-            <option value="warm-join">Warm join</option>
-            <option value="churn-rejoin">Churn &amp; rejoin</option>
-            <option value="query-sweep">Query sweep</option>
-            <option value="vertical-target-eclipse">Vertical · target eclipse</option>
-            <option value="vertical-bucket-saturation">Vertical · bucket saturation</option>
-          </select>
-        </label>
+        <fieldset class="scenario-picker">
+          <legend>Scenario</legend>
+          <div class="scenario-rows">
+            <div class="scenario-row">
+              <span class="scenario-row-label">Routing</span>
+              <div class="scenario-options">
+                <label class="scenario-card" title="Grow a fresh routing network from seed nodes">
+                  <input type="radio" name="scenario" value="bootstrap" checked>
+                  <span>Bootstrap</span>
+                  <small>Fresh network from seeds</small>
+                </label>
+                <label class="scenario-card" title="Late joiners discover the network through existing members">
+                  <input type="radio" name="scenario" value="warm-join">
+                  <span>Warm join</span>
+                  <small>Joiners use known members</small>
+                </label>
+                <label class="scenario-card" title="Offline peers return and recover connectivity">
+                  <input type="radio" name="scenario" value="churn-rejoin">
+                  <span>Churn &amp; rejoin</span>
+                  <small>Offline peers return</small>
+                </label>
+                <label class="scenario-card" title="Run lookup sweeps and measure convergence">
+                  <input type="radio" name="scenario" value="query-sweep">
+                  <span>Query sweep</span>
+                  <small>Measure lookup convergence</small>
+                </label>
+              </div>
+            </div>
+            <div class="scenario-row">
+              <span class="scenario-row-label">Vertical Sybil attacks</span>
+              <div class="scenario-options">
+                <label class="scenario-card" title="Naive vertical Sybil attack: an extra-tight cluster ground closer to the target">
+                  <input type="radio" name="scenario" value="vertical-target-eclipse-naive">
+                  <span>Vertical · naive target eclipse (tight)</span>
+                  <small>Extra-tight cluster, more grinding</small>
+                </label>
+                <label class="scenario-card" title="Vertical Sybil cluster spread within the closest honest distance">
+                  <input type="radio" name="scenario" value="vertical-target-eclipse">
+                  <span>Vertical · target eclipse (spread)</span>
+                  <small>Cluster spread inside honest ball</small>
+                </label>
+                <label class="scenario-card" title="One address fills selected routing buckets with Sybils">
+                  <input type="radio" name="scenario" value="vertical-bucket-saturation">
+                  <span>Vertical · bucket saturation</span>
+                  <small>One address fills buckets</small>
+                </label>
+              </div>
+            </div>
+          </div>
+        </fieldset>
         <label id="control-nodes">
           <span id="label-nodes">Nodes</span>
           <input id="nodes" type="number" min="2" max="200" step="1" value="60">
@@ -80,10 +125,6 @@
         <label>
           <span>Latency ms</span>
           <input id="latency" type="number" min="1" max="100" step="1" value="5">
-        </label>
-        <label class="toggle" title="Ask every actor to run Command::Maintain once per virtual minute for 20 minutes; Core decides due pings, refreshes, and stale purges. Best with a small node count.">
-          <span>Maintain</span>
-          <input id="maintenance" type="checkbox">
         </label>
         <button id="run" type="submit">Run simulation</button>
       </form>

@@ -6,12 +6,13 @@
 //! cargo run --example web_sim --features harness
 //! ```
 //!
-//! Then open <http://127.0.0.1:8080>. The server serves the HTML, CSS, and
-//! JavaScript frontend from `web/`, reloads it in open tabs when those files
-//! change, and computes simulations on demand. No external web framework or
-//! CDN is used.
+//! Then open <http://127.0.0.1:8080> for routing or
+//! <http://127.0.0.1:8080/trust> for trust growth. The server serves the HTML,
+//! CSS, and JavaScript frontend from `web/`, reloads it in open tabs when those
+//! files change, and computes simulations on demand. No external web framework
+//! or CDN is used.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::env;
 use std::error::Error;
 use std::io::{Read, Write};
@@ -23,16 +24,23 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use highline::core::{CoreSnapshot, DEFAULT_ALPHA};
 use highline::harness::attack;
-use highline::harness::preview::{closest_neighbors_for, query_preview};
+use highline::harness::preview::query_preview_in_world;
 use highline::harness::scenario::{
-    self, AttackParams, MaintenancePoll, Scenario, ScenarioConfig, ScenarioKind, ScenarioRole,
+    self, AttackParams, MaintenancePoll, Scenario, ScenarioConfig, ScenarioKind,
     measure_find_node_queries, sweep_convergence,
 };
-use highline::harness::sim::{ActorId, TraceRecord};
+use highline::harness::sim::{ActorId, TraceRecord, World, WorldCheckpoint};
 use highline::{EndpointId, Target};
 use serde::Serialize;
 
-const WEB_ASSET_FILES: [&str; 3] = ["index.html", "app.js", "style.css"];
+const WEB_ASSET_FILES: [&str; 6] = [
+    "index.html",
+    "app.js",
+    "style.css",
+    "trust.html",
+    "trust.js",
+    "trust.css",
+];
 
 const DEFAULT_PORT: u16 = 8080;
 const MIN_NODES: usize = 2;
@@ -41,10 +49,12 @@ const DEFAULT_K: usize = 8;
 const MAX_K: usize = 64;
 const MAX_ALPHA: usize = 64;
 const MAX_STORED_RUNS: usize = 4;
+const MAX_CACHED_SIMULATIONS: usize = 12;
 const MAX_SWEEP_RUNS: usize = 16;
 const MAX_SYBILS: usize = 128;
 const MAX_ATTACK_BUCKETS: usize = 8;
 const MAX_ACTORS: usize = 400;
+const PREVIEW_CHECKPOINT_INTERVAL: usize = 250;
 
 #[derive(Serialize)]
 struct SimulationResponse {
@@ -153,23 +163,25 @@ struct StoredActor {
 
 struct StoredRun {
     frame_count: usize,
-    k: usize,
-    alpha: usize,
     by_actor: BTreeMap<u64, StoredActor>,
     by_identity: BTreeMap<EndpointId, u64>,
-    initial_routes: BTreeMap<EndpointId, Vec<EndpointId>>,
-    /// Sparse per-actor history: `(frame index, complete routing neighbors)`.
-    route_history: BTreeMap<EndpointId, Vec<(usize, Vec<EndpointId>)>>,
+    actor_ids: BTreeMap<u64, ActorId>,
+    checkpoints: Vec<(usize, WorldCheckpoint)>,
     /// Actors offline after each frame; not-yet-added actors are offline too.
     offline_by_frame: Vec<BTreeSet<EndpointId>>,
-    /// Sybil actors only advertise other Sybils in FindNode responses.
-    sybil_identities: BTreeSet<EndpointId>,
+}
+
+struct CachedSimulation {
+    key: String,
+    run_id: u64,
+    body: String,
 }
 
 #[derive(Default)]
 struct RunStore {
     next_id: u64,
     runs: BTreeMap<u64, StoredRun>,
+    simulations: VecDeque<CachedSimulation>,
 }
 
 impl RunStore {
@@ -180,8 +192,25 @@ impl RunStore {
         while self.runs.len() > MAX_STORED_RUNS {
             let oldest = *self.runs.keys().next().expect("store is not empty");
             self.runs.remove(&oldest);
+            self.simulations.retain(|entry| entry.run_id != oldest);
         }
         id
+    }
+
+    fn cached(&self, key: &str) -> Option<String> {
+        self.simulations
+            .iter()
+            .find(|entry| entry.key == key && self.runs.contains_key(&entry.run_id))
+            .map(|entry| entry.body.clone())
+    }
+
+    fn cache(&mut self, key: String, run_id: u64, body: String) {
+        self.simulations.retain(|entry| entry.key != key);
+        self.simulations
+            .push_back(CachedSimulation { key, run_id, body });
+        while self.simulations.len() > MAX_CACHED_SIMULATIONS {
+            self.simulations.pop_front();
+        }
     }
 }
 
@@ -301,6 +330,9 @@ fn handle_connection(
         "/" => serve_web_html(&mut stream, "index.html"),
         "/app.js" => serve_web_asset(&mut stream, "app.js", "text/javascript; charset=utf-8"),
         "/style.css" => serve_web_asset(&mut stream, "style.css", "text/css; charset=utf-8"),
+        "/trust" | "/trust/" | "/trust.html" => serve_web_html(&mut stream, "trust.html"),
+        "/trust.js" => serve_web_asset(&mut stream, "trust.js", "text/javascript; charset=utf-8"),
+        "/trust.css" => serve_web_asset(&mut stream, "trust.css", "text/css; charset=utf-8"),
         "/__web-version" => {
             let version = web_version();
             respond(
@@ -312,7 +344,13 @@ fn handle_connection(
             )
         }
         "/api/simulate" => match simulation_from_query(query, store) {
-            Ok(response) => respond_json(&mut stream, 200, "OK", &response),
+            Ok(body) => respond(
+                &mut stream,
+                200,
+                "OK",
+                "application/json; charset=utf-8",
+                body.as_bytes(),
+            ),
             Err(message) => {
                 let body = serde_json::json!({ "error": message }).to_string();
                 respond(
@@ -503,10 +541,25 @@ where
     }
 }
 
-fn simulation_from_query(
-    query: &str,
-    store: &Mutex<RunStore>,
-) -> Result<SimulationResponse, String> {
+fn canonical_simulation_query(query: &str) -> String {
+    let mut parts: Vec<&str> = query
+        .split('&')
+        .filter(|part| !part.is_empty() && !part.starts_with("maintenance="))
+        .collect();
+    parts.sort_unstable();
+    parts.join("&")
+}
+
+fn simulation_from_query(query: &str, store: &Mutex<RunStore>) -> Result<String, String> {
+    let cache_key = canonical_simulation_query(query);
+    {
+        let store = store
+            .lock()
+            .map_err(|_| "simulation store lock poisoned".to_string())?;
+        if let Some(body) = store.cached(&cache_key) {
+            return Ok(body);
+        }
+    }
     let kind_name = query_value(query, "scenario").unwrap_or("bootstrap");
     let kind =
         ScenarioKind::parse(kind_name).ok_or_else(|| format!("unknown scenario {kind_name:?}"))?;
@@ -521,7 +574,6 @@ fn simulation_from_query(
     let sweep_runs: usize = query_number(query, "sweep_runs", 1)?;
     let k: usize = query_number(query, "k", DEFAULT_K)?;
     let alpha: usize = query_number(query, "alpha", DEFAULT_ALPHA)?;
-    let maintenance = matches!(query_value(query, "maintenance"), Some("1" | "true" | "on"));
 
     if !(MIN_NODES..=MAX_NODES).contains(&nodes) {
         return Err(format!("nodes must be between {MIN_NODES} and {MAX_NODES}"));
@@ -564,17 +616,17 @@ fn simulation_from_query(
     config.request_timeout = Duration::from_millis(100);
     config.k = k;
     config.alpha = alpha;
-    if maintenance {
-        config.maintenance_poll = Some(MaintenancePoll {
-            interval: Duration::from_secs(60),
-            until: Duration::from_secs(20 * 60),
-        });
-    }
+    // Maintenance is always enabled. Polling at the actual ping interval
+    // avoids dozens of no-op Maintain commands per actor in the simulation.
+    config.maintenance_poll = Some(MaintenancePoll {
+        interval: Duration::from_secs(5 * 60),
+        until: Duration::from_secs(20 * 60),
+    });
     if kind.is_attack() {
         let sybils: usize = query_number(query, "sybils", k)?;
         let buckets: usize = query_number(query, "buckets", 6)?;
         match kind {
-            ScenarioKind::VerticalTargetEclipse => {
+            ScenarioKind::VerticalTargetEclipse | ScenarioKind::VerticalTargetEclipseNaive => {
                 if !(1..=MAX_SYBILS).contains(&sybils) {
                     return Err(format!("sybils must be between 1 and {MAX_SYBILS}"));
                 }
@@ -611,12 +663,14 @@ fn simulation_from_query(
         config.sweep_runs = 1;
     }
     let (mut response, stored) = run_simulation(config).map_err(|error| error.to_string())?;
-    let run_id = store
+    let mut store = store
         .lock()
-        .map_err(|_| "simulation store lock poisoned".to_string())?
-        .insert(stored);
+        .map_err(|_| "simulation store lock poisoned".to_string())?;
+    let run_id = store.insert(stored);
     response.run_id = run_id;
-    Ok(response)
+    let body = serde_json::to_string(&response).map_err(|error| error.to_string())?;
+    store.cache(cache_key, run_id, body.clone());
+    Ok(body)
 }
 
 fn run_simulation(
@@ -653,11 +707,9 @@ fn run_simulation(
         .iter()
         .map(|actor| (actor.identity, actor.actor))
         .collect();
-    let sybil_identities: BTreeSet<EndpointId> = scenario
-        .actors
+    let actor_ids_by_value: BTreeMap<u64, ActorId> = actor_ids
         .iter()
-        .filter(|actor| actor.role == ScenarioRole::Sybil)
-        .map(|actor| actor.identity)
+        .map(|actor| (actor.get(), *actor))
         .collect();
     let actor_identity: BTreeMap<ActorId, EndpointId> = scenario
         .actors
@@ -667,24 +719,21 @@ fn run_simulation(
         .collect();
 
     let mut initial_nodes = Vec::with_capacity(actor_ids.len());
-    let mut initial_routes = BTreeMap::new();
-    let mut last_routes = BTreeMap::new();
-    let mut route_history: BTreeMap<EndpointId, Vec<(usize, Vec<EndpointId>)>> = BTreeMap::new();
-    for (index, actor) in actor_ids.iter().enumerate() {
+    for actor in &actor_ids {
         let snapshot = run.world.core(*actor)?.snapshot();
         initial_nodes.push(convert_node(*actor, &snapshot, &labels));
-        let identity = scenario.actors[index].identity;
-        let routes = routing_neighbors(&snapshot);
-        initial_routes.insert(identity, routes.clone());
-        last_routes.insert(identity, routes);
     }
 
     let mut added_at: Vec<Option<usize>> = vec![None; actor_ids.len()];
     let mut frames = Vec::new();
     let mut offline_by_frame = Vec::new();
+    let mut checkpoints = Vec::new();
 
     while let Some(record) = run.world.step() {
         let frame_index = frames.len();
+        if frame_index % PREVIEW_CHECKPOINT_INTERVAL == 0 {
+            checkpoints.push((frame_index, run.world.state_checkpoint()));
+        }
         let mut offline = Vec::new();
         let mut offline_identities = BTreeSet::new();
         for (index, actor) in actor_ids.iter().enumerate() {
@@ -701,15 +750,6 @@ fn run_simulation(
         offline_by_frame.push(offline_identities);
 
         let snapshot = run.world.core(record.actor)?.snapshot();
-        let identity = actor_identity[&record.actor];
-        let neighbors = routing_neighbors(&snapshot);
-        if last_routes.get(&identity) != Some(&neighbors) {
-            last_routes.insert(identity, neighbors.clone());
-            route_history
-                .entry(identity)
-                .or_default()
-                .push((frame_index, neighbors));
-        }
         frames.push(WebFrame {
             node: convert_node(record.actor, &snapshot, &labels),
             record: compact_trace(&record, &labels_hex)?,
@@ -720,7 +760,7 @@ fn run_simulation(
         return Err(format!("invariant violations: {:#?}", run.world.violations()).into());
     }
     let attack = match scenario.kind {
-        ScenarioKind::VerticalTargetEclipse => {
+        ScenarioKind::VerticalTargetEclipse | ScenarioKind::VerticalTargetEclipseNaive => {
             Some(serde_json::to_value(attack::analyze_target_eclipse(&run))?)
         }
         ScenarioKind::VerticalBucketSaturation => Some(serde_json::to_value(
@@ -837,25 +877,13 @@ fn run_simulation(
         },
         StoredRun {
             frame_count,
-            k: scenario.config.k,
-            alpha: scenario.config.alpha,
             by_actor,
             by_identity,
-            initial_routes,
-            route_history,
+            actor_ids: actor_ids_by_value,
+            checkpoints,
             offline_by_frame,
-            sybil_identities,
         },
     ))
-}
-
-fn routing_neighbors(snapshot: &CoreSnapshot) -> Vec<EndpointId> {
-    snapshot
-        .routing
-        .buckets
-        .iter()
-        .flat_map(|bucket| bucket.entries.iter().map(|entry| entry.id()))
-        .collect()
 }
 
 fn query_required<'a>(query: &'a str, key: &str) -> Result<&'a str, String> {
@@ -887,7 +915,7 @@ fn preview_from_query(query: &str, store: &Mutex<RunStore>) -> Result<PreviewRes
         .parse()
         .map_err(|_| "invalid target: expected 64 hex characters".to_string())?;
 
-    let (k, alpha, source_identity, routes, by_identity) = {
+    let (source_identity, source_actor, checkpoint, checkpoint_index, by_identity) = {
         let store = store
             .lock()
             .map_err(|_| "simulation store lock poisoned".to_string())?;
@@ -906,36 +934,43 @@ fn preview_from_query(query: &str, store: &Mutex<RunStore>) -> Result<PreviewRes
         if offline.contains(&source_actor.identity) {
             return Err("source actor is offline at this frame".to_string());
         }
-        let mut routes = run.initial_routes.clone();
-        for (identity, history) in &run.route_history {
-            let index = history.partition_point(|(at, _)| *at <= frame);
-            if index > 0 {
-                routes.insert(*identity, history[index - 1].1.clone());
-            }
-        }
-        // A real query cannot traverse an offline peer. Remove offline actors
-        // and stale references to them from the preview's routing graph.
-        for neighbors in routes.values_mut() {
-            neighbors.retain(|identity| !offline.contains(identity));
-        }
-        routes.retain(|identity, _| !offline.contains(identity));
-        // Sybils refuse to refer queries to honest peers. Mirror the harness
-        // response policy so the preview does not show Sybil -> honest edges.
-        for sybil in &run.sybil_identities {
-            if let Some(neighbors) = routes.get_mut(sybil) {
-                neighbors.retain(|identity| run.sybil_identities.contains(identity));
-            }
-        }
+        let checkpoint_position = run
+            .checkpoints
+            .partition_point(|(index, _)| *index <= frame);
+        let (checkpoint_index, checkpoint) = run
+            .checkpoints
+            .get(checkpoint_position.saturating_sub(1))
+            .cloned()
+            .ok_or_else(|| "no preview checkpoint is available for this run".to_string())?;
+        let actor = *run
+            .actor_ids
+            .get(&source)
+            .ok_or_else(|| format!("unknown source actor {source}"))?;
         (
-            run.k,
-            run.alpha,
             source_actor.identity,
-            routes,
+            actor,
+            checkpoint,
+            checkpoint_index,
             run.by_identity.clone(),
         )
     };
 
-    let preview = query_preview(source_identity, target, &routes, k, alpha);
+    let mut replay_world = World::from_checkpoint(checkpoint);
+    for _ in checkpoint_index..frame {
+        if replay_world.step().is_none() {
+            return Err(format!("frame {frame} is outside this simulation run"));
+        }
+    }
+    if replay_world
+        .core(source_actor)
+        .map_err(|e| e.to_string())?
+        .identity()
+        != source_identity
+    {
+        return Err("source actor identity changed during replay".to_string());
+    }
+    let preview = query_preview_in_world(&mut replay_world, source_actor, target)
+        .map_err(|e| e.to_string())?;
     let actor_id = |identity: EndpointId| -> Result<u64, String> {
         by_identity
             .get(&identity)
@@ -994,17 +1029,13 @@ fn preview_from_query(query: &str, store: &Mutex<RunStore>) -> Result<PreviewRes
         })
         .collect::<Result<Vec<_>, String>>()?;
 
-    let relevant: BTreeSet<EndpointId> = preview
-        .path
-        .iter()
-        .flat_map(|step| std::iter::once(step.node).chain(step.discovered.iter().copied()))
-        .collect();
     let mut neighbors = BTreeMap::new();
-    for (node, known) in closest_neighbors_for(&routes, target, source_identity, alpha, &relevant) {
+    for (node, known) in &preview.neighbors {
         neighbors.insert(
-            actor_id(node)?,
+            actor_id(*node)?,
             known
-                .into_iter()
+                .iter()
+                .copied()
                 .map(actor_id)
                 .collect::<Result<Vec<_>, _>>()?,
         );

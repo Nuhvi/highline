@@ -257,6 +257,12 @@ impl RoutingTable {
         })
     }
 
+    pub(crate) fn retain_entries(&mut self, mut keep: impl FnMut(EndpointId) -> bool) {
+        for bucket in &mut self.buckets {
+            bucket.retain(|entry| keep(entry.id));
+        }
+    }
+
     pub fn remove(&mut self, id: EndpointId) -> Option<RoutingEntry> {
         let bucket = self.bucket_index(id)?;
         let entries = &mut self.buckets[bucket];
