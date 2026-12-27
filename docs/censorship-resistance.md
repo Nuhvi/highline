@@ -32,6 +32,11 @@ We also will not focus on attacks against bootstrapping nodes or DNS seeds:
 nodes can cache previous DHT state on disk, discover replacement bootstrap
 nodes out of band, and still converge.
 
+We take discovery of honest nodes for granted. If an attacker can undermine the
+routing layer or disrupt honest nodes enough that the closest honest nodes are
+never found, a vertical Sybil attack can succeed with less-close peers; we do
+not model that here.
+
 We will also not discuss privacy attacks such as placing nodes in ID
 ranges to read everyone's queries. Although iroh's authenticated QUIC/TLS
 transport raises the bar, users wanting query privacy should use a VPN or a
