@@ -731,6 +731,14 @@ function renderStats() {
   ui.statEvents.textContent = state.sim.frames.length;
 }
 
+function clearStats() {
+  ui.statTime.textContent = "–";
+  ui.statNodes.textContent = "–";
+  ui.statFull.textContent = "–";
+  ui.statAverage.textContent = "–";
+  ui.statEvents.textContent = "–";
+}
+
 function clearAttackBrief() {
   ui.attackBrief.hidden = true;
   ui.attackBrief.classList.remove("mitigated");
@@ -768,8 +776,6 @@ function renderAttackBrief() {
       (total, lookup) => total + lookup.returned.length,
       0,
     );
-    const routeTotal = attack.attacker_route_entries + attack.honest_route_entries;
-    const maxTries = Math.max(0, ...attack.placements.map((placement) => placement.keypairs_tried));
     const mitigated = attack.attacked_all_attacker_lookups === 0;
     ui.attackBrief.classList.toggle("mitigated", mitigated);
     const metrics = [
@@ -787,29 +793,17 @@ function renderAttackBrief() {
         `${attackedSlots} / ${returnedSlots} (${attackPercent(attackedSlots, returnedSlots)})`,
         !mitigated,
       ),
-      attackMetric(
-        "Keypairs ground",
-        `${attack.total_keypairs_tried} total · max ${maxTries} per Sybil`,
-      ),
-      attackMetric(
-        "Honest table entries · Sybil",
-        `${attack.attacker_route_entries} / ${routeTotal} (${attackPercent(attack.attacker_route_entries, routeTotal)})`,
-      ),
-      attackMetric(
-        "Sessions accepted",
-        `${attack.attacker_sessions_on_honest} Sybil sessions`,
-      ),
     ];
     ui.attackBrief.innerHTML = `
       <div class="attack-head">
-        <div>
+        <div class="attack-heading">
           <span class="attack-kicker">${mitigated ? "Secure selection active" : "Baseline vulnerability"}</span>
-          <h2>${mitigated ? `Secure selection includes honest nodes despite ${attack.sybils} Sybils` : `Target lookup captured by ${attack.sybils} Sybils`}</h2>
+          <h2>${mitigated ? `Honest nodes remain in results despite ${attack.sybils} Sybils` : `Target lookup captured by ${attack.sybils} Sybils`}</h2>
         </div>
         <span class="attack-tag">no trust plane · no IP limits</span>
       </div>
-      <p class="attack-note">All Sybils use ${escapeHtml(attack.sybil_address)} and omit honest contacts from their FindNode replies; no messages are forged. Honest lookups run first; scrub forward past the moment S nodes join to replay the same target lookup. Secure selection expands past dense clusters until the expected K-th distance is reached, so honest nodes remain in the result.</p>
-      <div class="attack-metrics">${metrics.join("")}</div>`;
+      <div class="attack-metrics">${metrics.join("")}</div>
+      <p class="attack-note">All Sybils share ${escapeHtml(attack.sybil_address)} and omit honest contacts from FindNode replies; no messages are forged. Honest lookups run before and after they join.</p>`;
     return;
   }
 
@@ -842,25 +836,17 @@ function renderAttackBrief() {
       "Bootstrap contacts · Sybil",
       `${bootstrapSybils} / ${bootstrapReturned} (${attackPercent(bootstrapSybils, bootstrapReturned)})`,
     ),
-    attackMetric(
-      "Newcomer table entries · Sybil",
-      `${attack.newcomer_sybil_route_entries} / ${attack.newcomer_route_entries} (${attackPercent(attack.newcomer_sybil_route_entries, attack.newcomer_route_entries)})`,
-    ),
-    attackMetric(
-      "Keypairs ground · one IP",
-      `${attack.total_keypairs_tried} from ${attack.sybil_address}`,
-    ),
   ];
   ui.attackBrief.innerHTML = `
     <div class="attack-head">
-      <div>
+      <div class="attack-heading">
         <span class="attack-kicker">Baseline vulnerability</span>
         <h2>One address fills the victim’s routing buckets</h2>
       </div>
       <span class="attack-tag">no trust plane · no IP limits</span>
     </div>
-    <p class="attack-note">${attack.placements.length} Sybil identities all share ${escapeHtml(attack.sybil_address)}. They open confirmed sessions and advertise only other Sybils in FindNode replies; no messages are forged. Once the buckets of the <span class="node-ref" data-node-ref="V1">victim V1</span> are full, honest newcomers bootstrap through it and inherit Sybil contacts. Hover or click the victim reference to highlight it.</p>
-    <div class="attack-metrics">${metrics.join("")}</div>`;
+    <div class="attack-metrics">${metrics.join("")}</div>
+    <p class="attack-note">${attack.placements.length} Sybils share ${escapeHtml(attack.sybil_address)}; once the buckets of the <span class="node-ref" data-node-ref="V1">victim V1</span> fill, honest newcomers bootstrap through it and inherit Sybil contacts. No messages are forged.</p>`;
 }
 
 const RING_RADIUS = 208;
@@ -2040,6 +2026,7 @@ async function runSimulation(event) {
     stopPlayback();
     state.sim = null;
     clearAttackBrief();
+    clearStats();
     ui.play.disabled = true;
     ui.back.disabled = true;
     ui.forward.disabled = true;
@@ -2057,6 +2044,7 @@ async function runSimulation(event) {
   stopPlayback();
   state.sim = null;
   clearAttackBrief();
+  clearStats();
   ui.run.disabled = true;
   setStatus("Running simulation…");
 
@@ -2113,20 +2101,14 @@ async function runSimulation(event) {
     }
 
     const cfg = payload.config;
-    const delivery = `${cfg.latency} ms${cfg.jitter ? `+${cfg.jitter} ms jitter` : ""}${cfg.reply_delay ? `+${cfg.reply_delay} ms reply` : ""}${cfg.loss_per_mille ? ` · loss ${cfg.loss_per_mille / 10}%` : ""}${cfg.duplicate_per_mille ? ` · dup ${cfg.duplicate_per_mille / 10}%` : ""}`;
     const attack = payload.attack;
+    const settled = payload.settled ? "settled" : "not settled";
     if (attack) {
       if ("attacked_lookups" in attack) {
         const mitigated = attack.attacked_all_attacker_lookups === 0;
-        setStatus(
-          `${cfg.scenario} · ${attack.honest_nodes} honest nodes · ${attack.sybils} Sybils from one IP · K ${cfg.k} · α ${cfg.alpha} · ${delivery}${cfg.maintenance ? ` · maintenance ${cfg.maintenance_minutes}m` : ""} · baseline lookups all honest: ${attack.baseline_all_honest_lookups}/${attack.baseline_lookups.length} · attacked lookups all Sybil: ${attack.attacked_all_attacker_lookups}/${attack.attacked_lookups.length} · ${payload.frames.length} events`,
-          mitigated ? "ok" : "attack",
-        );
+        setStatus(`${cfg.scenario} · ${settled}`, mitigated ? "ok" : "attack");
       } else {
-        setStatus(
-          `${cfg.scenario} · 1 victim · ${attack.placements.length} Sybils from one IP · ${attack.newcomers} newcomers · K ${cfg.k} · α ${cfg.alpha} · ${delivery}${cfg.maintenance ? ` · maintenance ${cfg.maintenance_minutes}m` : ""} · rejected by full buckets: ${attack.newcomers_rejected_bucket_full}/${attack.newcomers} · ${payload.frames.length} events`,
-          "attack",
-        );
+        setStatus(`${cfg.scenario} · ${settled}`, "attack");
       }
     } else {
       const metrics = payload.metrics;
@@ -2135,7 +2117,7 @@ async function runSimulation(event) {
           ? ` · recall ${(metrics.mean_recall * 100).toFixed(1)}% · top ${(metrics.top_correct_fraction * 100).toFixed(1)}%${metrics.sweep_runs > 1 ? ` over ${metrics.sweep_runs} seeds (worst ${(metrics.worst_run_recall * 100).toFixed(1)}%)` : ""}`
           : "";
       setStatus(
-        `${cfg.scenario} · ${cfg.nodes} nodes · ${cfg.seeds} seed node${cfg.seeds === 1 ? "" : "s"} · K ${cfg.k} · α ${cfg.alpha} · ${delivery}${cfg.maintenance ? ` · maintenance ${cfg.maintenance_minutes}m` : ""} · seed ${cfg.schedule_seed} · ${payload.frames.length} events · settled: ${payload.settled ? "yes" : "no"}${convergence}`,
+        `${cfg.scenario} · ${settled}${convergence}`,
         payload.settled ? "ok" : "",
       );
     }
@@ -2152,6 +2134,7 @@ async function runSimulation(event) {
     stopPlayback();
     state.sim = null;
     clearAttackBrief();
+    clearStats();
     ui.play.disabled = true;
     ui.back.disabled = true;
     ui.forward.disabled = true;

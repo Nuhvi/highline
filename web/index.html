@@ -135,31 +135,32 @@
       </form>
     </header>
 
-    <div id="status" class="status" role="status" aria-live="polite">
-      Loading simulation…
-    </div>
-
-    <section class="stats" aria-label="Simulation summary">
-      <article class="stat">
-        <span class="stat-label">Virtual time</span>
-        <strong id="stat-time">–</strong>
-      </article>
-      <article class="stat">
-        <span class="stat-label">Visible nodes</span>
-        <strong id="stat-nodes">–</strong>
-      </article>
-      <article class="stat" title="Buckets at the fixed bucket width across visible nodes">
-        <span class="stat-label">Full buckets</span>
-        <strong id="stat-full">–</strong>
-      </article>
-      <article class="stat">
-        <span class="stat-label">Average routes</span>
-        <strong id="stat-average">–</strong>
-      </article>
-      <article class="stat">
-        <span class="stat-label">Events</span>
-        <strong id="stat-events">–</strong>
-      </article>
+    <section class="summary-bar" aria-label="Simulation summary">
+      <div id="status" class="status" role="status" aria-live="polite">
+        Loading simulation…
+      </div>
+      <div class="stats">
+        <article class="stat">
+          <span class="stat-label">Virtual time</span>
+          <strong id="stat-time">–</strong>
+        </article>
+        <article class="stat">
+          <span class="stat-label">Visible nodes</span>
+          <strong id="stat-nodes">–</strong>
+        </article>
+        <article class="stat" title="Buckets at the fixed bucket width across visible nodes">
+          <span class="stat-label">Full buckets</span>
+          <strong id="stat-full">–</strong>
+        </article>
+        <article class="stat">
+          <span class="stat-label">Average routes</span>
+          <strong id="stat-average">–</strong>
+        </article>
+        <article class="stat">
+          <span class="stat-label">Events</span>
+          <strong id="stat-events">–</strong>
+        </article>
+      </div>
     </section>
 
     <section id="attack-brief" class="attack-brief" aria-live="polite" hidden></section>
