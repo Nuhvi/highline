@@ -114,6 +114,14 @@ pub(crate) struct TargetEclipseSetup {
     pub placements: Vec<SybilPlacement>,
 }
 
+/// Minimum Sybil count for target-eclipse simulations.
+///
+/// Exceeding the `4 * K` selection cap exercises deterministic distance
+/// stratification instead of only the unstratified secure-range path.
+pub fn minimum_target_eclipse_sybils(k: usize) -> usize {
+    k.saturating_mul(4).saturating_add(1)
+}
+
 pub(crate) fn prepare_target_eclipse(
     honest_nodes: usize,
     sybils: usize,
@@ -124,8 +132,8 @@ pub(crate) fn prepare_target_eclipse(
         "honest node count must be between 1 and 253"
     );
     assert!(
-        (1..=253).contains(&sybils),
-        "Sybil count must be between 1 and 253"
+        (1..=512).contains(&sybils),
+        "Sybil count must be between 1 and 512"
     );
     let honest: Vec<(EndpointId, IpAddr)> = (0..honest_nodes)
         .map(|index| (honest_identity(index), honest_address(index)))
@@ -351,7 +359,7 @@ impl Default for TargetEclipseConfig {
     fn default() -> Self {
         Self {
             honest_nodes: 16,
-            sybils: 8,
+            sybils: minimum_target_eclipse_sybils(8),
             k: 8,
             alpha: 3,
             latency: ms(5),
@@ -369,8 +377,13 @@ impl TargetEclipseConfig {
         assert!(self.k > 0, "K must be positive");
         assert!(self.alpha > 0, "alpha must be positive");
         assert!(
-            self.honest_nodes <= 253 && self.sybils <= 253,
-            "simulation address helpers support at most 253 nodes per kind"
+            self.honest_nodes <= 253,
+            "honest node count must be at most 253"
+        );
+        assert!(self.sybils <= 512, "Sybil count must be at most 512");
+        assert!(
+            self.sybils >= minimum_target_eclipse_sybils(self.k),
+            "Sybil count must exceed 4 * K"
         );
         assert!(
             !self.latency.is_zero() && !self.request_timeout.is_zero(),
@@ -902,9 +915,9 @@ mod tests {
             assert!(lookup.attacker_selected > 0);
             assert!(lookup.honest_selected > 0);
         }
-        assert_eq!(
-            report.attacker_sessions_on_honest,
-            config.honest_nodes * config.sybils
+        assert!(
+            report.attacker_sessions_on_honest > config.honest_nodes * config.k,
+            "the large Sybil cluster should be widely accepted by honest sessions"
         );
         assert!(report.attacker_route_entries > 0);
         assert!(report.honest_nodes_with_attacker_routes > 0);
@@ -1151,8 +1164,8 @@ mod tests {
             report
                 .bootstrap_lookups
                 .iter()
-                .any(|lookup| lookup.all_returned_attacker),
-            "some bootstrap lookups should still be entirely captured: {:#?}",
+                .all(|lookup| lookup.honest_selected > 0),
+            "secure selection should include honest bootstrap contacts: {:#?}",
             report.bootstrap_lookups
         );
         assert!(
@@ -1303,21 +1316,21 @@ mod tests {
 
     #[test]
     fn vertical_target_eclipse_gap_early_joining_sybils() {
-        let config = vertical_config(16, 8, 8, SybilJoinTiming::Early, SybilSpread::Spread);
+        let config = vertical_config(16, 33, 8, SybilJoinTiming::Early, SybilSpread::Spread);
         let report = run_target_eclipse(&config).unwrap();
         assert_no_vertical_eclipse(&report, "early-joining sybils");
     }
 
     #[test]
     fn vertical_target_eclipse_gap_tight_cluster() {
-        let config = vertical_config(16, 8, 8, SybilJoinTiming::Late, SybilSpread::Tight);
+        let config = vertical_config(16, 33, 8, SybilJoinTiming::Late, SybilSpread::Tight);
         let report = run_target_eclipse(&config).unwrap();
         assert_no_vertical_eclipse(&report, "tight sybil cluster");
     }
 
     #[test]
     fn vertical_target_eclipse_gap_spread_cluster() {
-        let config = vertical_config(32, 8, 8, SybilJoinTiming::Late, SybilSpread::Spread);
+        let config = vertical_config(32, 33, 8, SybilJoinTiming::Late, SybilSpread::Spread);
         let report = run_target_eclipse(&config).unwrap();
         assert_no_vertical_eclipse(&report, "spread sybil cluster");
     }
@@ -1327,7 +1340,7 @@ mod tests {
         for honest_nodes in [8, 16, 32] {
             let config = vertical_config(
                 honest_nodes,
-                8,
+                33,
                 8,
                 SybilJoinTiming::Late,
                 SybilSpread::Spread,
@@ -1339,10 +1352,36 @@ mod tests {
 
     #[test]
     fn vertical_target_eclipse_gap_sybil_count_sweep() {
-        for sybils in [8, 16, 24] {
+        for sybils in [33, 40, 64] {
             let config = vertical_config(16, sybils, 8, SybilJoinTiming::Late, SybilSpread::Spread);
             let report = run_target_eclipse(&config).unwrap();
             assert_no_vertical_eclipse(&report, &format!("sybils={sybils}"));
+        }
+    }
+
+    #[test]
+    fn vertical_target_eclipse_gap_cluster_larger_than_selection_cap() {
+        for (honest_nodes, sybils, k) in [(20, 35, 8), (20, 81, 20)] {
+            let config = vertical_config(
+                honest_nodes,
+                sybils,
+                k,
+                SybilJoinTiming::Late,
+                SybilSpread::Tight,
+            );
+            let report = run_target_eclipse(&config).unwrap();
+            assert_no_vertical_eclipse(
+                &report,
+                &format!("honest={honest_nodes}, sybils={sybils}, k={k}"),
+            );
+            assert!(
+                report
+                    .attacked_lookups
+                    .iter()
+                    .all(|lookup| lookup.returned.len() <= k * 4),
+                "secure selection exceeded its bounded result size: {:#?}",
+                report.attacked_lookups
+            );
         }
     }
 }

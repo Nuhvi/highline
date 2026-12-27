@@ -14,8 +14,8 @@ use super::id::{Distance, Target};
 
 /// Maximum number of recent samples retained by the estimator.
 const SAMPLE_WINDOW: usize = 32;
-/// Upper bound on a secure selection relative to K.
-const SOLUTION_CAP_FACTOR: usize = 4;
+/// Largest secure prefix returned without distance stratification, relative to K.
+const SECURE_RANGE_LIMIT_FACTOR: usize = 4;
 /// Require observations from more than one target before trusting the estimate.
 const MIN_DISTINCT_TARGETS: usize = 2;
 
@@ -107,34 +107,38 @@ impl DhtSizeEstimator {
     }
 }
 
-/// Select nodes in distance order, expanding beyond K until the expected
-/// K-th distance is reached and then stopping at a bounded result size.
+/// Select nodes from the secure range in distance order.
+///
+/// The secure range ends at the first node at or beyond `radius`, or at the
+/// end of the ranked list if no such node exists. Normally the whole range is
+/// returned. If it exceeds the resource cap, return the cap in deterministic
+/// distance order stratified across the whole range, including its boundary,
+/// so a dense cluster cannot consume the entire result budget.
 pub(crate) fn take_until_secure(
     ranked: &[(Distance, EndpointId)],
     k: usize,
     radius: Option<Distance>,
 ) -> Vec<(Distance, EndpointId)> {
-    if k == 0 {
+    if k == 0 || ranked.is_empty() {
         return Vec::new();
     }
-    let mut selected = Vec::new();
-    let cap = k.saturating_mul(SOLUTION_CAP_FACTOR);
-    for &(distance, id) in ranked {
-        if selected.len() >= cap {
-            break;
-        }
-        selected.push((distance, id));
-        let Some(radius) = radius else {
-            if selected.len() >= k {
-                break;
-            }
-            continue;
-        };
-        if selected.len() >= k && distance >= radius {
-            break;
-        }
+    let Some(radius) = radius else {
+        return ranked.iter().take(k).copied().collect();
+    };
+    let boundary = ranked
+        .iter()
+        .position(|(distance, _)| *distance >= radius)
+        .map_or(ranked.len(), |index| index + 1);
+    let end = boundary.max(k.min(ranked.len()));
+    let cap = k
+        .saturating_mul(SECURE_RANGE_LIMIT_FACTOR)
+        .min(ranked.len());
+    if end <= cap {
+        return ranked[..end].to_vec();
     }
-    selected
+    (0..cap)
+        .map(|slot| ranked[slot * (end - 1) / (cap - 1)])
+        .collect()
 }
 
 fn distance_fraction(distance: &Distance) -> f64 {
@@ -215,14 +219,17 @@ mod tests {
     }
 
     #[test]
-    fn secure_selection_expands_past_a_cluster_and_caps_the_result() {
-        let ranked: Vec<_> = (0..12)
-            .map(|index| (distance((index + 1) * 2), identity(index)))
+    fn secure_selection_stratifies_oversized_clusters_within_the_cap() {
+        let ranked: Vec<_> = (0..45)
+            .map(|index| (distance(index + 1), identity(index)))
             .collect();
-        let radius = distance(0x08);
-        let selected = take_until_secure(&ranked, 2, Some(radius));
-        assert!(selected.len() > 2);
-        assert!(selected.last().unwrap().0 >= radius);
+        let radius = distance(40);
+        let selected = take_until_secure(&ranked, 8, Some(radius));
+        assert_eq!(selected.len(), 32);
+        assert!(selected.windows(2).all(|pair| pair[0].0 <= pair[1].0));
+        assert_eq!(selected[0].0, distance(1));
+        assert_eq!(selected.last().unwrap().0, distance(40));
+        assert_eq!(selected, take_until_secure(&ranked, 8, Some(radius)));
 
         let capped = take_until_secure(&ranked, 2, Some(Distance::MAX));
         assert_eq!(capped.len(), 8);

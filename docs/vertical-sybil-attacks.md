@@ -53,36 +53,37 @@ reason to cluster around any particular target.
 ### Expected distance to `k` (`E[D_k]`)
 
 Using the [DHT size estimate](./dht_size_estimate.md), we estimate the expected
-distance of the `k`-th closest node. If a dense Sybil cluster sits inside that
-radius, we keep selecting beyond it until we have a node at least as far as
-`E[D_k]`.
-
-For the same example with `8` honest nodes and `k=2`, `E[D_k]` is about slot
-`4`:
+distance of the `k`-th closest honest node on the 256-bit ring:
 
 ```text
-slot:       0   1   2   3   4   5   6   7   8   9  10  11  12  13  14  15
-           +---+---+---+---+---+---+---+---+---+---+---+---+---+---+---+---+
-attacked   | T | s1| s2| h1| h2|   | h3|   | h4|   | h5|   | h6|   | h7| h8|
-           +---+---+---+---+---+---+---+---+---+---+---+---+---+---+---+---+
-E[D_k]     |   |   |   |   | E |   |   |   |   |   |   |   |   |   |   |   |
-           +---+---+---+---+---+---+---+---+---+---+---+---+---+---+---+---+
+E[D_k] ≈ k / (2 * (N + 1))  of the full keyspace
 ```
 
-If we select nodes until `E[D_k]`, we include honest nodes beyond the cluster
-instead of returning only the two Sybil nodes.
+For `8` honest nodes and `k=2`, `E[D_k]` is about `1/9` of the ring distance
+from the target. An individual honest placement can vary, so this is a
+statistical threshold rather than the exact position of an honest node.
 
-Selection behavior:
+```text
+distance from target T, increasing outward (not to scale):
 
-- Selection relies on previous DHT size estimates and uses the conservative
-  (largest) recent radius, so a localized Sybil cluster cannot poison the
-  estimate to shrink the selection radius.
-- Queries keep contacting and returning nodes beyond the cluster until a
-  selected node reaches `E[D_k]`, with a bounded maximum result size. This
-  applies to query results, candidate selection, and contacts returned to
-  peers.
-- Before enough observations are available, responses fall back to plain `k`
-  selection.
+0  s1 s2 s3 ... sN              h1          h2          hK
+|--[ dense Sybil cluster ]--|---|-----------|---- ... ---|------>  0.5
+                                                          ^
+                                                       E[D_K]
+                                 expected distance of the k-th honest node
+```
+
+Selection stops once it has at least `k` nodes and the last selected node
+reaches `E[D_k]`, so honest nodes beyond a close Sybil cluster remain in the
+result. If the secure range exceeds `4 * K` candidates, selection returns
+`4 * K` deterministic distance-stratified picks spanning the whole range,
+including its boundary.
+
+- The radius uses the largest recent estimate, so a Sybil cluster cannot shrink
+  it by poisoning the size estimate.
+- The same rule applies to final query results, the query frontier, and
+  `FindNode` replies.
+- With no estimate yet, responses fall back to plain `k` selection.
 
 ## Extreme Vertical Sybil Attacks
 

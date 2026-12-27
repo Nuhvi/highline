@@ -61,7 +61,7 @@ const MAX_ALPHA: usize = 64;
 const MAX_STORED_RUNS: usize = 4;
 const MAX_CACHED_SIMULATIONS: usize = 12;
 const MAX_SWEEP_RUNS: usize = 16;
-const MAX_SYBILS: usize = 128;
+const MAX_SYBILS: usize = 512;
 const MAX_ATTACK_BUCKETS: usize = 8;
 const MAX_ACTORS: usize = 400;
 const DEFAULT_MAINTENANCE_MINUTES: u64 = 20;
@@ -993,12 +993,19 @@ fn simulation_from_query(query: &str, store: &Mutex<RunStore>) -> Result<Arc<Vec
         until: Duration::from_secs(maintenance_minutes.saturating_mul(60)),
     });
     if kind.is_attack() {
-        let sybils: usize = query_number(query, "sybils", k)?;
+        let sybils: usize =
+            query_number(query, "sybils", attack::minimum_target_eclipse_sybils(k))?;
         let buckets: usize = query_number(query, "buckets", 6)?;
         match kind {
             ScenarioKind::VerticalTargetEclipse | ScenarioKind::VerticalTargetEclipseNaive => {
-                if !(1..=MAX_SYBILS).contains(&sybils) {
-                    return Err(format!("sybils must be between 1 and {MAX_SYBILS}"));
+                if sybils < attack::minimum_target_eclipse_sybils(k) {
+                    return Err(format!(
+                        "sybils must be greater than 4 * K (minimum {})",
+                        attack::minimum_target_eclipse_sybils(k)
+                    ));
+                }
+                if sybils > MAX_SYBILS {
+                    return Err(format!("sybils must be at most {MAX_SYBILS}"));
                 }
                 if nodes + sybils > MAX_ACTORS {
                     return Err(format!("attack actors must be at most {MAX_ACTORS}"));

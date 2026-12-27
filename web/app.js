@@ -2094,10 +2094,11 @@ function syncSybilDefault() {
     return;
   }
   const k = Math.max(1, Number(ui.k.value) || 1);
-  ui.sybils.min = String(k);
+  const minimum = k * 4 + 1;
+  ui.sybils.min = String(minimum);
   const current = Number(ui.sybils.value) || 0;
-  if (ui.sybils.dataset.auto !== "false" || current < k) {
-    ui.sybils.value = String(k);
+  if (ui.sybils.dataset.auto !== "false" || current < minimum) {
+    ui.sybils.value = String(minimum);
     ui.sybils.dataset.auto = "true";
   }
 }

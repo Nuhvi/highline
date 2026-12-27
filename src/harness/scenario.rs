@@ -346,12 +346,15 @@ impl Scenario {
     fn build_sybil_eclipse(&mut self) {
         let sybils = match self.config.attack {
             Some(AttackParams::TargetEclipse { sybils }) => sybils,
-            None => self.config.k,
+            None => attack::minimum_target_eclipse_sybils(self.config.k),
             Some(AttackParams::BucketSaturation { .. }) => {
                 panic!("vertical target-eclipse scenario requires TargetEclipse attack params")
             }
         };
-        assert!(sybils > 0, "target-eclipse Sybil count must be positive");
+        assert!(
+            sybils >= attack::minimum_target_eclipse_sybils(self.config.k),
+            "target-eclipse Sybil count must exceed 4 * K"
+        );
         let setup =
             attack::prepare_target_eclipse(self.config.nodes, sybils, self.config.sybil_spread);
         let honest_count = setup.honest.len();

@@ -56,12 +56,12 @@
             <div class="scenario-row">
               <span class="scenario-row-label">Vertical Sybil attacks</span>
               <div class="scenario-options">
-                <label class="scenario-card" title="Naive vertical Sybil attack: an extra-tight cluster ground closer to the target">
+                <label class="scenario-card" title="Naive vertical Sybil attack: a cluster larger than 4 × K ground extremely close to the target">
                   <input type="radio" name="scenario" value="vertical-target-eclipse-naive">
                   <span>Vertical · naive target eclipse (tight)</span>
                   <small>Extra-tight cluster, more grinding</small>
                 </label>
-                <label class="scenario-card" title="Vertical Sybil cluster spread within the closest honest distance">
+                <label class="scenario-card" title="Vertical Sybil cluster larger than 4 × K spread within the closest honest distance">
                   <input type="radio" name="scenario" value="vertical-target-eclipse">
                   <span>Vertical · target eclipse (spread)</span>
                   <small>Cluster spread inside honest ball</small>
@@ -79,9 +79,9 @@
           <span id="label-nodes">Nodes</span>
           <input id="nodes" type="number" min="2" max="200" step="1" value="60">
         </label>
-        <label id="control-sybils" title="Number of Sybil identities ground to sit closer to the target than every honest node" hidden>
+        <label id="control-sybils" title="Number of Sybil identities ground to sit closer to the target than every honest node; must exceed 4 × K" hidden>
           <span>Sybils</span>
-          <input id="sybils" type="number" min="1" max="128" step="1" value="8">
+          <input id="sybils" type="number" min="33" max="512" step="1" value="33">
         </label>
         <label id="control-buckets" title="Victim routing buckets to fill with K Sybils each" hidden>
           <span>Buckets</span>
