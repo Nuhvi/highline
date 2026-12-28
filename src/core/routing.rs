@@ -63,21 +63,6 @@ pub enum RoutingChange {
     },
 }
 
-/// Point-in-time routing table view for trace inspection.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RoutingSnapshot {
-    pub local: Id,
-    pub bucket_size: u32,
-    pub node_count: u32,
-    pub buckets: Vec<BucketSnapshot>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BucketSnapshot {
-    pub index: u8,
-    pub entries: Vec<RoutingEntry>,
-}
-
 /// A local node's routing table.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoutingTable {
@@ -104,10 +89,6 @@ impl RoutingTable {
         self.k
     }
 
-    pub(crate) fn buckets(&self) -> &[Vec<RoutingEntry>] {
-        &self.buckets
-    }
-
     pub fn local(&self) -> Id {
         self.local
     }
@@ -125,7 +106,6 @@ impl RoutingTable {
         self.buckets[bucket].iter().find(|entry| entry.id == id)
     }
 
-    /// Iterate over routed nodes without allocating a snapshot.
     pub fn ids(&self) -> impl Iterator<Item = Id> + '_ {
         self.buckets
             .iter()
@@ -137,13 +117,23 @@ impl RoutingTable {
         self.buckets.iter().flat_map(|entries| entries.iter())
     }
 
-    /// Indices of buckets that currently contain at least one routed node.
-    pub(crate) fn non_empty_buckets(&self) -> impl Iterator<Item = u8> + '_ {
+    /// Non-empty buckets in index order with their entries.
+    pub fn buckets(&self) -> impl Iterator<Item = (u8, &[RoutingEntry])> + '_ {
         self.buckets
             .iter()
             .enumerate()
             .filter(|(_, entries)| !entries.is_empty())
-            .map(|(index, _)| u8::try_from(index).expect("bucket index is below 256"))
+            .map(|(index, entries)| {
+                (
+                    u8::try_from(index).expect("bucket index is below 256"),
+                    entries.as_slice(),
+                )
+            })
+    }
+
+    /// Indices of buckets that currently contain at least one routed node.
+    pub(crate) fn non_empty_buckets(&self) -> impl Iterator<Item = u8> + '_ {
+        self.buckets().map(|(index, _)| index)
     }
 
     /// Index of the bucket that would hold `id`, or `None` for the local node.
@@ -261,38 +251,6 @@ impl RoutingTable {
             .take(limit)
             .map(|(_, entry)| entry)
             .collect()
-    }
-
-    pub fn snapshot(&self) -> RoutingSnapshot {
-        RoutingSnapshot {
-            local: self.local,
-            bucket_size: self.k as u32,
-            node_count: self.len() as u32,
-            buckets: self
-                .buckets
-                .iter()
-                .enumerate()
-                .filter(|(_, entries)| !entries.is_empty())
-                .map(|(index, entries)| BucketSnapshot {
-                    index: u8::try_from(index).expect("bucket index is below 256"),
-                    entries: entries.clone(),
-                })
-                .collect(),
-        }
-    }
-}
-
-impl RoutingSnapshot {
-    /// Index of the bucket that would hold `id` relative to this snapshot's
-    /// local node, or `None` for the local node itself.
-    pub(crate) fn bucket_index(&self, id: Id) -> Option<usize> {
-        let distance = ring_distance(&self.local, &id);
-        let bytes = distance.as_bytes();
-        let Some(position) = bytes.iter().position(|&byte| byte != 0) else {
-            return None;
-        };
-        let index = usize::from(position) * 8 + bytes[position].leading_zeros() as usize;
-        (index < BUCKET_COUNT).then_some(index)
     }
 }
 
@@ -426,7 +384,7 @@ mod tests {
                 bucket
             }
         );
-        assert_eq!(table.snapshot().bucket_size, 3);
+        assert_eq!(table.k(), 3);
     }
 
     #[test]
@@ -451,17 +409,16 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_contains_only_nonempty_buckets() {
+    fn buckets_iterate_only_nonempty_buckets() {
         let mut table = RoutingTable::new(identity(0));
         let remote = identity(1);
         let bucket = table.bucket_index(remote).unwrap() as u8;
         table.insert(remote, ms(7));
 
-        let snapshot = table.snapshot();
-        assert_eq!(snapshot.local, table.local());
-        assert_eq!(snapshot.node_count, 1);
-        assert_eq!(snapshot.buckets.len(), 1);
-        assert_eq!(snapshot.buckets[0].index, bucket);
-        assert_eq!(snapshot.buckets[0].entries[0].id(), remote);
+        let buckets: Vec<_> = table.buckets().collect();
+        assert_eq!(table.len(), 1);
+        assert_eq!(buckets.len(), 1);
+        assert_eq!(buckets[0].0, bucket);
+        assert_eq!(buckets[0].1[0].id(), remote);
     }
 }

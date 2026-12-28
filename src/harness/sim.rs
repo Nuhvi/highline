@@ -21,8 +21,8 @@ use super::invariants::{self, InvariantViolation};
 use crate::Id;
 use crate::core::routing::BUCKET_SIZE;
 use crate::core::{
-    self, Command, Core, CoreSnapshot, DEFAULT_ALPHA, DEFAULT_REQUEST_TIMEOUT, DialId, Effect,
-    Input, MaintenanceConfig, Observation, TimerId,
+    self, Command, Core, DEFAULT_ALPHA, DEFAULT_REQUEST_TIMEOUT, DialId, Effect, Input,
+    MaintenanceConfig, Observation, TimerId,
 };
 use std::time::Duration;
 
@@ -138,22 +138,6 @@ impl Rng {
             self.next_u64() % upper
         }
     }
-}
-
-/// Serializable state of every actor at a point in time.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorldSnapshot {
-    pub now: Duration,
-    pub pending_events: usize,
-    pub actors: Vec<ActorSnapshot>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ActorSnapshot {
-    pub actor: ActorId,
-    pub address: IpAddr,
-    pub online: bool,
-    pub core: CoreSnapshot,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -455,7 +439,7 @@ impl World {
     }
 
     /// A resumable checkpoint without the accumulated trace history. Useful
-    /// for periodic UI snapshots that only need the current network state.
+    /// for periodic UI state capture that only needs the current network state.
     pub fn state_checkpoint(&self) -> WorldCheckpoint {
         self.checkpoint_inner(false)
     }
@@ -598,21 +582,8 @@ impl World {
         &self.trace
     }
 
-    pub fn snapshot(&self) -> WorldSnapshot {
-        WorldSnapshot {
-            now: self.now,
-            pending_events: self.events.len(),
-            actors: self
-                .actors
-                .iter()
-                .map(|(&actor, state)| ActorSnapshot {
-                    actor,
-                    address: state.address,
-                    online: state.online,
-                    core: state.core.snapshot(),
-                })
-                .collect(),
-        }
+    pub fn actor_ids(&self) -> impl Iterator<Item = ActorId> + '_ {
+        self.actors.keys().copied()
     }
 
     /// Submit a local command at `at` without processing it immediately.
@@ -1077,6 +1048,13 @@ fn drops_while_offline(input: &Input) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn assert_same_state(left: &World, right: &World) {
+        assert_eq!(
+            serde_json::to_value(left.checkpoint()).unwrap(),
+            serde_json::to_value(right.checkpoint()).unwrap()
+        );
+    }
     use crate::Id;
     use crate::core::{Decision, SessionOrigin, StaleObservation};
     use std::net::Ipv4Addr;
@@ -1184,7 +1162,7 @@ mod tests {
         }
         assert!(world.core(alice).unwrap().sessions().next().is_none());
         assert!(world.core(bob).unwrap().sessions().next().is_none());
-        assert_eq!(world.snapshot().pending_events, 0);
+        assert!(!world.has_pending_work());
     }
 
     #[test]
@@ -1228,7 +1206,7 @@ mod tests {
         // transition when it is eventually popped.
         while world.step().is_some() {}
         assert_eq!(world.trace().len(), 3);
-        assert!(world.snapshot().pending_events == 0);
+        assert!(!world.has_pending_work());
         assert!(world.trace().iter().all(|record| !matches!(
             record.decisions.as_slice(),
             [Decision::StaleObservationIgnored {
@@ -1259,16 +1237,7 @@ mod tests {
 
         let expected = actors.len() - 1;
         for &actor in &actors {
-            let routed: Vec<_> = world
-                .core(actor)
-                .unwrap()
-                .routing()
-                .snapshot()
-                .buckets
-                .into_iter()
-                .flat_map(|bucket| bucket.entries)
-                .map(|entry| entry.id())
-                .collect();
+            let routed: Vec<_> = world.core(actor).unwrap().routing().ids().collect();
             assert_eq!(
                 routed.len(),
                 expected,
@@ -1277,7 +1246,7 @@ mod tests {
                 routed.len(),
                 expected
             );
-            assert!(world.core(actor).unwrap().snapshot().queries.is_empty());
+            assert!(!world.core(actor).unwrap().has_active_queries());
         }
     }
 
@@ -1289,11 +1258,8 @@ mod tests {
 
         assert_eq!(world.k(), 3);
         assert_eq!(world.alpha(), 2);
-        assert_eq!(
-            world.core(alice).unwrap().routing().snapshot().bucket_size,
-            3
-        );
-        assert_eq!(world.core(bob).unwrap().routing().snapshot().bucket_size, 3);
+        assert_eq!(world.core(alice).unwrap().routing().k(), 3);
+        assert_eq!(world.core(bob).unwrap().routing().k(), 3);
     }
 
     #[test]
@@ -1311,7 +1277,7 @@ mod tests {
         while replay.step().is_some() {}
 
         assert_eq!(original.trace(), replay.trace());
-        assert_eq!(original.snapshot(), replay.snapshot());
+        assert_same_state(&original, &replay);
 
         // Branch after the completed connection by issuing another command
         // only in one clone.
@@ -1361,7 +1327,7 @@ mod tests {
         let first = seeded_run(7, 4);
         let replay = seeded_run(7, 4);
         assert_eq!(first.trace(), replay.trace());
-        assert_eq!(first.snapshot(), replay.snapshot());
+        assert_same_state(&first, &replay);
         assert!(
             first
                 .trace()
@@ -1638,7 +1604,7 @@ mod tests {
         }
         assert_eq!(original_future, restored_future);
         assert_eq!(original.trace(), restored.trace());
-        assert_eq!(original.snapshot(), restored.snapshot());
+        assert_same_state(&original, &restored);
         assert!(
             original.violations().is_empty(),
             "{:?}",

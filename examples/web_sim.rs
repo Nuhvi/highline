@@ -28,11 +28,13 @@ use std::time::{Duration, UNIX_EPOCH};
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
+use highline::Id;
+use highline::core::query::Query;
 use highline::core::routing::RoutingChange;
 use highline::core::{
-    Command, CoreSnapshot, DEFAULT_ALPHA, Decision, DialId, DialResult, Effect, Input, Observation,
-    QueryId, QuerySnapshot, RequestId, RequestIgnoreReason, RequestKind, ResponseKind, SessionId,
-    SessionOrigin, StaleObservation, TimerId,
+    Command, Core, DEFAULT_ALPHA, Decision, DialId, DialResult, Effect, Input, Observation,
+    QueryId, RequestId, RequestIgnoreReason, RequestKind, ResponseKind, SessionId, SessionOrigin,
+    StaleObservation, TimerId,
 };
 use highline::harness::attack;
 use highline::harness::preview::query_preview_in_world;
@@ -40,7 +42,6 @@ use highline::harness::scenario::{
     self, AttackParams, MaintenancePoll, Scenario, ScenarioConfig, ScenarioKind, sweep_convergence,
 };
 use highline::harness::sim::{ActorId, TraceRecord, World, WorldCheckpoint};
-use highline::Id;
 use serde::Serialize;
 
 const WEB_ASSET_FILES: [&str; 6] = [
@@ -430,7 +431,7 @@ struct StoredRun {
     actor_ids: BTreeMap<u64, ActorId>,
     labels: BTreeMap<Id, String>,
     labels_hex: BTreeMap<String, String>,
-    /// Resumable state snapshots before selected frame indices.
+    /// Resumable state checkpoints before selected frame indices.
     checkpoints: Vec<(usize, WorldCheckpoint)>,
     /// Online state before the first frame, keyed by actor number.
     initial_online: BTreeMap<u64, bool>,
@@ -1087,10 +1088,10 @@ fn run_simulation(
     let mut initial_online: BTreeMap<u64, bool> = BTreeMap::new();
     let mut online_flags: BTreeMap<u64, bool> = BTreeMap::new();
     for (index, actor) in actor_ids.iter().enumerate() {
-        let snapshot = run.world.core(*actor)?.snapshot();
-        let node = convert_node(*actor, &snapshot, &labels);
+        let core = run.world.core(*actor)?;
+        let node = convert_node(*actor, core, &labels);
         let actor_number = actor.get();
-        tracker.record_initial(actor_number, &snapshot);
+        tracker.record_initial(actor_number, core);
         let online = scenario.actors[index].initial_online;
         initial_online.insert(actor_number, online);
         online_flags.insert(actor_number, online);
@@ -1150,8 +1151,8 @@ fn run_simulation(
             }
         }
 
-        let snapshot = run.world.core(record.actor)?.snapshot();
-        let node = tracker.delta(record.actor.get(), snapshot, &labels);
+        let core = run.world.core(record.actor)?;
+        let node = tracker.delta(record.actor.get(), core, &labels);
         let trace = compact_trace(&record, &labels, &labels_hex, false);
         if frame_count > 0 {
             frames_json.push(b',');
@@ -1898,38 +1899,36 @@ struct RawQuery {
 }
 
 impl RawQuery {
-    fn from_snapshot(query: &QuerySnapshot) -> Self {
+    fn from_query(query: &Query) -> Self {
         Self {
-            target: query.target,
-            candidates: query.candidates.clone(),
-            requested: query.requested.clone(),
-            failed: query.failed.clone(),
-            in_flight: query.in_flight.len(),
+            target: query.target(),
+            candidates: query.candidates().iter().copied().collect(),
+            requested: query.requested().iter().copied().collect(),
+            failed: query.failed().iter().copied().collect(),
+            in_flight: query.in_flight().len(),
         }
     }
 
-    fn matches(&self, query: &QuerySnapshot) -> bool {
-        self.target == query.target
-            && self.in_flight == query.in_flight.len()
-            && self.candidates.len() == query.candidates.len()
-            && self.candidates.iter().eq(query.candidates.iter())
-            && self.requested.len() == query.requested.len()
-            && self.requested.iter().eq(query.requested.iter())
-            && self.failed.len() == query.failed.len()
-            && self.failed.iter().eq(query.failed.iter())
+    fn matches(&self, query: &Query) -> bool {
+        self.target == query.target()
+            && self.in_flight == query.in_flight().len()
+            && self.candidates.len() == query.candidates().len()
+            && self.candidates.iter().eq(query.candidates().iter())
+            && self.requested.len() == query.requested().len()
+            && self.requested.iter().eq(query.requested().iter())
+            && self.failed.len() == query.failed().len()
+            && self.failed.iter().eq(query.failed().iter())
     }
 }
 
 impl NodeTracker {
-    fn record_initial(&mut self, actor: u64, snapshot: &CoreSnapshot) {
-        let buckets = snapshot
-            .routing
-            .buckets
-            .iter()
-            .map(|bucket| RawBucket {
-                index: bucket.index,
-                entries: bucket
-                    .entries
+    fn record_initial(&mut self, actor: u64, core: &Core) {
+        let buckets = core
+            .routing()
+            .buckets()
+            .map(|(index, entries)| RawBucket {
+                index,
+                entries: entries
                     .iter()
                     .map(|entry| RawRoute {
                         id: entry.id(),
@@ -1938,15 +1937,18 @@ impl NodeTracker {
                     .collect(),
             })
             .collect();
-        let query = snapshot.queries.first().map(RawQuery::from_snapshot);
-        let estimator = web_estimator(snapshot);
+        let query = core
+            .queries()
+            .next()
+            .map(|(_, query)| RawQuery::from_query(query));
+        let estimator = web_estimator(core);
         self.nodes.insert(
             actor,
             RawNode {
                 buckets,
                 query,
-                sessions: snapshot.sessions.len(),
-                dials: snapshot.dials.len(),
+                sessions: core.sessions().count(),
+                dials: core.dials().count(),
                 estimator,
             },
         );
@@ -1955,7 +1957,7 @@ impl NodeTracker {
     fn delta(
         &mut self,
         actor: u64,
-        snapshot: CoreSnapshot,
+        core: &Core,
         labels: &BTreeMap<Id, String>,
     ) -> Option<WebNodeDelta> {
         let Some(raw) = self.nodes.get_mut(&actor) else {
@@ -1963,35 +1965,34 @@ impl NodeTracker {
         };
         let mut buckets = Vec::new();
         let mut old_buckets = std::mem::take(&mut raw.buckets).into_iter().peekable();
-        for bucket in &snapshot.routing.buckets {
+        for (bucket_index, entries) in core.routing().buckets() {
             let old = loop {
                 match old_buckets.peek() {
-                    Some(previous) if previous.index < bucket.index => {
+                    Some(previous) if previous.index < bucket_index => {
                         let removed = old_buckets.next().expect("peeked");
                         buckets.push(WebBucket {
                             index: removed.index,
                             entries: Vec::new(),
                         });
                     }
-                    Some(previous) if previous.index == bucket.index => {
+                    Some(previous) if previous.index == bucket_index => {
                         break old_buckets.next();
                     }
                     _ => break None,
                 }
             };
             let changed = old.as_ref().is_none_or(|previous| {
-                previous.entries.len() != bucket.entries.len()
+                previous.entries.len() != entries.len()
                     || previous
                         .entries
                         .iter()
-                        .zip(bucket.entries.iter())
+                        .zip(entries.iter())
                         .any(|(old, new)| old.id != new.id() || old.last_seen != new.last_seen())
             });
             if changed {
                 buckets.push(WebBucket {
-                    index: bucket.index,
-                    entries: bucket
-                        .entries
+                    index: bucket_index,
+                    entries: entries
                         .iter()
                         .map(|entry| {
                             WebRoute(
@@ -2002,9 +2003,8 @@ impl NodeTracker {
                         .collect(),
                 });
                 raw.buckets.push(RawBucket {
-                    index: bucket.index,
-                    entries: bucket
-                        .entries
+                    index: bucket_index,
+                    entries: entries
                         .iter()
                         .map(|entry| RawRoute {
                             id: entry.id(),
@@ -2024,48 +2024,50 @@ impl NodeTracker {
         }
         buckets.sort_by_key(|bucket| bucket.index);
 
-        let snapshot_query = snapshot.queries.first();
-        let query_changed = match (&raw.query, snapshot_query) {
+        let core_query = core.queries().next().map(|(_, query)| query);
+        let query_changed = match (&raw.query, core_query) {
             (None, None) => false,
             (Some(_), None) | (None, Some(_)) => true,
             (Some(previous), Some(current)) => !previous.matches(current),
         };
         let query = if query_changed {
-            let formatted = snapshot_query.map(|query| WebQuery {
-                target: query.target.to_string(),
+            let formatted = core_query.map(|query| WebQuery {
+                target: query.target().to_string(),
                 candidates: query
-                    .candidates
+                    .candidates()
                     .iter()
                     .map(|id| label_for(*id, labels))
                     .collect(),
                 requested: query
-                    .requested
+                    .requested()
                     .iter()
                     .map(|id| label_for(*id, labels))
                     .collect(),
                 failed: query
-                    .failed
+                    .failed()
                     .iter()
                     .map(|id| label_for(*id, labels))
                     .collect(),
-                in_flight: query.in_flight.len(),
+                in_flight: query.in_flight().len(),
             });
-            raw.query = snapshot_query.map(RawQuery::from_snapshot);
+            raw.query = core_query.map(RawQuery::from_query);
             Some(formatted)
         } else {
             None
         };
 
-        let sessions = (raw.sessions != snapshot.sessions.len()).then(|| snapshot.sessions.len());
+        let session_count = core.sessions().count();
+        let sessions = (raw.sessions != session_count).then_some(session_count);
         if let Some(value) = sessions {
             raw.sessions = value;
         }
-        let dials = (raw.dials != snapshot.dials.len()).then(|| snapshot.dials.len());
+        let dial_count = core.dials().count();
+        let dials = (raw.dials != dial_count).then_some(dial_count);
         if let Some(value) = dials {
             raw.dials = value;
         }
 
-        let estimator = web_estimator(&snapshot);
+        let estimator = web_estimator(core);
         let estimator_delta = if raw.estimator != estimator {
             raw.estimator = estimator.clone();
             Some(estimator)
@@ -2092,27 +2094,21 @@ impl NodeTracker {
     }
 }
 
-fn web_estimator(snapshot: &CoreSnapshot) -> Option<WebEstimator> {
+fn web_estimator(core: &Core) -> Option<WebEstimator> {
     Some(WebEstimator {
-        radius: format!("{:032x}", snapshot.secure_radius?),
-        dht_size: snapshot.dht_size_estimate?,
-        dht_size_std_dev_bps: snapshot.dht_size_std_dev_bps?,
+        radius: format!("{:032x}", core.secure_radius()?),
+        dht_size: core.dht_size_estimate()?,
+        dht_size_std_dev_bps: core.dht_size_std_dev_bps()?,
     })
 }
 
-fn convert_node(
-    actor: ActorId,
-    snapshot: &CoreSnapshot,
-    labels: &BTreeMap<Id, String>,
-) -> WebNode {
-    let buckets = snapshot
-        .routing
-        .buckets
-        .iter()
-        .map(|bucket| WebBucket {
-            index: bucket.index,
-            entries: bucket
-                .entries
+fn convert_node(actor: ActorId, core: &Core, labels: &BTreeMap<Id, String>) -> WebNode {
+    let buckets = core
+        .routing()
+        .buckets()
+        .map(|(index, entries)| WebBucket {
+            index,
+            entries: entries
                 .iter()
                 .map(|entry| {
                     WebRoute(
@@ -2124,33 +2120,33 @@ fn convert_node(
         })
         .collect();
 
-    let query = snapshot.queries.first().map(|query| WebQuery {
-        target: query.target.to_string(),
+    let query = core.queries().next().map(|(_, query)| WebQuery {
+        target: query.target().to_string(),
         candidates: query
-            .candidates
+            .candidates()
             .iter()
             .map(|id| label_for(*id, labels))
             .collect(),
         requested: query
-            .requested
+            .requested()
             .iter()
             .map(|id| label_for(*id, labels))
             .collect(),
         failed: query
-            .failed
+            .failed()
             .iter()
             .map(|id| label_for(*id, labels))
             .collect(),
-        in_flight: query.in_flight.len(),
+        in_flight: query.in_flight().len(),
     });
 
     WebNode {
         actor: actor.get(),
-        revision: snapshot.revision,
+        revision: core.revision(),
         buckets,
         query,
-        sessions: snapshot.sessions.len(),
-        dials: snapshot.dials.len(),
-        estimator: web_estimator(snapshot),
+        sessions: core.sessions().count(),
+        dials: core.dials().count(),
+        estimator: web_estimator(core),
     }
 }

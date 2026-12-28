@@ -47,8 +47,6 @@ const state = {
   frame: -1,
   nodeStates: new Map(),
   onlineActors: new Set(),
-  nodeSnapshots: new Map(),
-  snapshotInterval: 256,
   selectedActor: null,
   playing: false,
   timer: null,
@@ -597,19 +595,7 @@ function loadInitialNodeState() {
 }
 
 function resetNodeState() {
-  state.snapshotInterval = Math.max(128, Math.ceil(state.sim.frames.length / 32));
-  state.nodeSnapshots = new Map();
   loadInitialNodeState();
-}
-
-function captureNodeSnapshot(index) {
-  if (index % state.snapshotInterval !== 0) return;
-  if (state.nodeSnapshots.has(index) || state.nodeSnapshots.size >= 48) return;
-  const nodes = new Map();
-  for (const [actor, node] of state.nodeStates) {
-    nodes.set(actor, cloneNode(node));
-  }
-  state.nodeSnapshots.set(index, { nodes, online: new Set(state.onlineActors) });
 }
 
 function applyNodeDelta(node, delta) {
@@ -662,29 +648,12 @@ function applyFrame(index) {
       node.revision = frame.record.revision;
     }
   }
-  captureNodeSnapshot(index);
 }
 
 function rebuildState(target) {
   const lastEvent = Math.min(target, state.sim.frames.length - 1);
-  let snapshotKey = -1;
-  let snapshot = null;
-  for (const [index, candidate] of state.nodeSnapshots) {
-    if (index <= lastEvent && index > snapshotKey) {
-      snapshotKey = index;
-      snapshot = candidate;
-    }
-  }
-  if (snapshot) {
-    state.nodeStates = new Map();
-    for (const [actor, node] of snapshot.nodes) {
-      state.nodeStates.set(actor, cloneNode(node));
-    }
-    state.onlineActors = new Set(snapshot.online);
-  } else {
-    loadInitialNodeState();
-  }
-  for (let index = snapshotKey + 1; index <= lastEvent; index += 1) {
+  loadInitialNodeState();
+  for (let index = 0; index <= lastEvent; index += 1) {
     applyFrame(index);
   }
 }

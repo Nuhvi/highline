@@ -461,26 +461,22 @@ pub fn analyze_target_eclipse(run: &ScenarioRun) -> TargetEclipseReport {
     let mut honest_route_entries = 0usize;
     let mut honest_nodes_with_attacker_routes = 0usize;
     for &actor in &honest_actors {
-        let snapshot = run
+        let core = run
             .world
             .core(actor)
-            .expect("honest actor belongs to the world")
-            .snapshot();
-        let sessions_to_attackers = snapshot
-            .sessions
-            .iter()
-            .filter(|session| sybil_ids.contains(&Id::from(session.peer.id)))
+            .expect("honest actor belongs to the world");
+        let sessions_to_attackers = core
+            .sessions()
+            .filter(|(_, session)| sybil_ids.contains(&Id::from(session.peer().id)))
             .count();
         attacker_sessions_on_honest += sessions_to_attackers;
         let mut node_attackers = 0usize;
-        for bucket in &snapshot.routing.buckets {
-            for entry in &bucket.entries {
-                if sybil_ids.contains(&entry.id()) {
-                    attacker_route_entries += 1;
-                    node_attackers += 1;
-                } else {
-                    honest_route_entries += 1;
-                }
+        for entry in core.routing().entries() {
+            if sybil_ids.contains(&entry.id()) {
+                attacker_route_entries += 1;
+                node_attackers += 1;
+            } else {
+                honest_route_entries += 1;
             }
         }
         if node_attackers > 0 {

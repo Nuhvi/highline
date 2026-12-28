@@ -1028,19 +1028,9 @@ mod tests {
             "invariant violations: {:#?}",
             run.world.violations()
         );
-        assert!(
-            run.world.snapshot().pending_events == 0,
-            "world did not settle"
-        );
+        assert!(!run.world.has_pending_work(), "world did not settle");
         for actor in &run.actor_ids {
-            assert!(
-                run.world
-                    .core(*actor)
-                    .unwrap()
-                    .snapshot()
-                    .queries
-                    .is_empty()
-            );
+            assert!(!run.world.core(*actor).unwrap().has_active_queries());
         }
     }
 

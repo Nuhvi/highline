@@ -28,9 +28,7 @@ use self::closest_nodes::select_secure;
 use self::dht_size::DhtSizeEstimator;
 use self::id::{ID_LEN, Id};
 use self::query::{ClosestNode, Query};
-use self::routing::{
-    BUCKET_COUNT, BUCKET_SIZE, RoutingChange, RoutingEntry, RoutingSnapshot, RoutingTable,
-};
+use self::routing::{BUCKET_COUNT, BUCKET_SIZE, RoutingChange, RoutingEntry, RoutingTable};
 
 pub use self::query::{QueryId, RequestId};
 pub use self::routing::DEFAULT_STALE_TIMEOUT;
@@ -400,51 +398,6 @@ struct PendingReplacement {
     victim: Id,
 }
 
-/// Serializable point-in-time view of a core for trace inspection.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CoreSnapshot {
-    pub identity: Id,
-    pub revision: u64,
-    pub alpha: usize,
-    pub dials: Vec<DialSnapshot>,
-    pub sessions: Vec<SessionSnapshot>,
-    pub routing: RoutingSnapshot,
-    pub queries: Vec<QuerySnapshot>,
-    /// Conservative secure-selection radius E[D_k], when the size estimator
-    /// has trusted observations from enough distinct targets.
-    pub secure_radius: Option<u128>,
-    /// Robust median DHT size estimate from observed lookup distances.
-    pub dht_size_estimate: Option<u64>,
-    /// Relative standard deviation of the DHT size estimate in basis points.
-    pub dht_size_std_dev_bps: Option<u64>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DialSnapshot {
-    pub dial: DialId,
-    pub peer: EndpointAddr,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionSnapshot {
-    pub session: SessionId,
-    pub peer: EndpointAddr,
-    pub established_at: Duration,
-    pub origin: SessionOrigin,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QuerySnapshot {
-    pub query: QueryId,
-    pub target: Id,
-    pub candidates: Vec<Id>,
-    pub requested: Vec<Id>,
-    pub in_flight: Vec<RequestId>,
-    pub in_flight_peers: Vec<Id>,
-    pub failed: Vec<Id>,
-    pub dialing: Vec<Id>,
-}
-
 /// Per-node protocol state.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Core {
@@ -600,8 +553,29 @@ impl Core {
         self.alpha
     }
 
-    pub(crate) fn queries(&self) -> impl Iterator<Item = (QueryId, &Query)> {
+    pub fn queries(&self) -> impl Iterator<Item = (QueryId, &Query)> {
         self.queries.iter().map(|(&id, query)| (id, query))
+    }
+
+    /// Conservative secure-selection radius E[D_k], when the size estimator
+    /// has trusted observations from enough distinct targets.
+    pub fn secure_radius(&self) -> Option<u128> {
+        (!self.size_estimator.is_empty()).then(|| self.size_estimator.estimated_radius())
+    }
+
+    /// Robust median DHT size estimate from observed lookup distances.
+    pub fn dht_size_estimate(&self) -> Option<u64> {
+        (!self.size_estimator.is_empty()).then(|| {
+            self.size_estimator
+                .dht_size_estimate(self.routing.k())
+                .round() as u64
+        })
+    }
+
+    /// Relative standard deviation of the DHT size estimate in basis points.
+    pub fn dht_size_std_dev_bps(&self) -> Option<u64> {
+        (!self.size_estimator.is_empty())
+            .then(|| (self.size_estimator.dht_size_relative_std_dev() * 10_000.0).round() as u64)
     }
 
     /// Cheap incremental session sanity check for per-step invariants.
@@ -631,65 +605,8 @@ impl Core {
         self.sessions.iter().map(|(&id, session)| (id, session))
     }
 
-    pub fn snapshot(&self) -> CoreSnapshot {
-        // TODO: rethink all this and see what is worth caching
-        let (secure_radius, dht_size_estimate, dht_size_std_dev_bps) = if self
-            .size_estimator
-            .is_empty()
-        {
-            (None, None, None)
-        } else {
-            (
-                Some(self.size_estimator.estimated_radius()),
-                Some(
-                    self.size_estimator
-                        .dht_size_estimate(self.routing.k())
-                        .round() as u64,
-                ),
-                Some((self.size_estimator.dht_size_relative_std_dev() * 10_000.0).round() as u64),
-            )
-        };
-        CoreSnapshot {
-            identity: self.identity,
-            revision: self.revision,
-            alpha: self.alpha,
-            secure_radius,
-            dht_size_estimate,
-            dht_size_std_dev_bps,
-            dials: self
-                .dials
-                .iter()
-                .map(|(&dial, pending)| DialSnapshot {
-                    dial,
-                    peer: pending.peer.clone(),
-                })
-                .collect(),
-            sessions: self
-                .sessions
-                .iter()
-                .map(|(&session, value)| SessionSnapshot {
-                    session,
-                    peer: value.peer.clone(),
-                    established_at: value.established_at,
-                    origin: value.origin,
-                })
-                .collect(),
-            routing: self.routing.snapshot(),
-            queries: self
-                .queries
-                .iter()
-                .map(|(&query, value)| QuerySnapshot {
-                    query,
-                    target: value.target(),
-                    candidates: value.candidates().iter().copied().collect(),
-                    requested: value.requested().iter().copied().collect(),
-                    in_flight: value.in_flight().keys().copied().collect(),
-                    in_flight_peers: value.in_flight().values().copied().collect(),
-                    failed: value.failed().iter().copied().collect(),
-                    dialing: value.dialing().iter().copied().collect(),
-                })
-                .collect(),
-        }
+    pub fn dials(&self) -> impl Iterator<Item = (DialId, &EndpointAddr)> {
+        self.dials.iter().map(|(&id, pending)| (id, &pending.peer))
     }
 
     /// Advance the state machine by one event.
@@ -1661,6 +1578,17 @@ mod tests {
         EndpointAddr::new(identity(byte).into())
     }
 
+    fn first_query_in_flight(core: &Core) -> Vec<RequestId> {
+        core.queries()
+            .next()
+            .expect("core has an active query")
+            .1
+            .in_flight()
+            .keys()
+            .copied()
+            .collect()
+    }
+
     #[test]
     fn connect_schedules_dial_and_timeout_then_establishes_session() {
         let mut core = Core::new(identity(0x01), ms(30));
@@ -1815,10 +1743,9 @@ mod tests {
             Decision::Routing(RoutingChange::Inserted { id, .. }) if id == Id::from(peer.id)
         ));
 
-        let snapshot = core.snapshot();
-        assert_eq!(snapshot.revision, 1);
-        assert_eq!(snapshot.sessions.len(), 1);
-        assert_eq!(snapshot.routing.node_count, 1);
+        assert_eq!(core.revision(), 1);
+        assert_eq!(core.sessions().count(), 1);
+        assert_eq!(core.routing().len(), 1);
         assert_eq!(core.contact(peer.id.into()), Some(&peer));
     }
 
@@ -1920,10 +1847,7 @@ mod tests {
             from: identity(0x03),
             reason: RequestIgnoreReason::PeerMismatch,
         }));
-        assert_eq!(
-            core.snapshot().queries[0].in_flight,
-            vec![RequestId::new(1)]
-        );
+        assert_eq!(first_query_in_flight(&core), vec![RequestId::new(1)]);
 
         let real = core.step(
             ms(4),
@@ -1941,7 +1865,7 @@ mod tests {
             },
             contacts: 0,
         }));
-        assert!(core.snapshot().queries.is_empty());
+        assert!(!core.has_active_queries());
     }
 
     #[test]
@@ -1970,7 +1894,7 @@ mod tests {
             })
             .collect();
         assert_eq!(sent.len(), 2);
-        assert_eq!(core.snapshot().queries[0].in_flight.len(), 2);
+        assert_eq!(first_query_in_flight(&core).len(), 2);
 
         let (request, from) = sent[0];
         let responded = core.step(
@@ -1991,7 +1915,7 @@ mod tests {
             .collect();
         assert_eq!(next.len(), 1);
         assert_ne!(next[0].0, request);
-        assert_eq!(core.snapshot().queries[0].in_flight.len(), 2);
+        assert_eq!(first_query_in_flight(&core).len(), 2);
     }
 
     #[test]
@@ -2088,12 +2012,10 @@ mod tests {
             })
             .unwrap();
         assert_ne!(first_query, second_query);
-        assert_eq!(core.snapshot().queries.len(), 2);
+        assert_eq!(core.queries().count(), 2);
         assert!(
-            core.snapshot()
-                .queries
-                .iter()
-                .all(|query| query.in_flight.len() == 1)
+            core.queries()
+                .all(|(_, query)| query.in_flight().len() == 1)
         );
 
         let completed = core.step(
@@ -2108,10 +2030,13 @@ mod tests {
             decision,
             Decision::QueryCompleted { query, .. } if *query == QueryId::new(1)
         )));
-        let snapshot = core.snapshot();
-        assert_eq!(snapshot.queries.len(), 1);
-        assert_eq!(snapshot.queries[0].query, QueryId::new(2));
-        assert_eq!(snapshot.queries[0].in_flight, vec![second_query]);
+        let queries: Vec<_> = core.queries().collect();
+        assert_eq!(queries.len(), 1);
+        assert_eq!(queries[0].0, QueryId::new(2));
+        assert_eq!(
+            queries[0].1.in_flight().keys().copied().collect::<Vec<_>>(),
+            vec![second_query]
+        );
     }
 
     #[test]
@@ -2765,7 +2690,7 @@ mod tests {
             from: remote.id.into(),
             reason: RequestIgnoreReason::KindMismatch,
         }));
-        assert_eq!(core.snapshot().queries[0].in_flight, vec![request]);
+        assert_eq!(first_query_in_flight(&core), vec![request]);
 
         let completed = core.step(
             ms(3),
@@ -2784,7 +2709,7 @@ mod tests {
                 ..
             } if *completed_request == request
         )));
-        assert!(core.snapshot().queries.is_empty());
+        assert!(!core.has_active_queries());
     }
 
     #[test]

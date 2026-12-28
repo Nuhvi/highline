@@ -1,4 +1,4 @@
-//! Structural invariants checked against world and core snapshots.
+//! Structural invariants checked against live world and core state.
 //!
 //! These checks describe facts that must hold after every transition,
 //! independent of a scenario's goals. Liveness and convergence properties are
@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use super::sim::{ActorId, TraceRecord, World};
 use crate::Id;
 use crate::core::routing::RoutingChange;
-use crate::core::{Core, CoreSnapshot, Decision, Effect, Input};
+use crate::core::{Core, Decision, Effect, Input};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InvariantViolation {
@@ -40,11 +40,12 @@ impl InvariantViolation {
 /// This is intended for explicit on-demand audits; the per-step hot path uses
 /// [`check_step`].
 pub fn check(world: &World, record: Option<&TraceRecord>) -> Vec<InvariantViolation> {
-    let snapshot = world.snapshot();
     let mut violations = Vec::new();
 
-    for actor in &snapshot.actors {
-        check_core(actor.actor, &actor.core, &mut violations);
+    for actor in world.actor_ids() {
+        if let Ok(core) = world.core(actor) {
+            check_core_live(actor, core, true, &mut violations);
+        }
     }
 
     let trace = world.trace();
@@ -197,8 +198,7 @@ fn check_trace_record(
     let _ = world;
 }
 
-/// Check the live core without allocating a full snapshot for every
-/// simulation step. Mirrors [`check_core`] against borrowed state.
+/// Check the live core without copying its state.
 fn check_core_live(
     actor: ActorId,
     core: &Core,
@@ -216,7 +216,8 @@ fn check_core_live(
                 "routing table belongs to a different identity",
             ));
         }
-        for (index, entries) in routing.buckets().iter().enumerate() {
+        for (bucket, entries) in routing.buckets() {
+            let index = usize::from(bucket);
             if entries.len() > routing.k() {
                 violations.push(InvariantViolation::new(
                     "routing-capacity",
@@ -405,229 +406,6 @@ fn check_core_live(
             None,
             "duplicate sessions exist for one peer",
         ));
-    }
-}
-
-fn check_core(actor: ActorId, core: &CoreSnapshot, violations: &mut Vec<InvariantViolation>) {
-    if core.routing.local != core.identity {
-        violations.push(InvariantViolation::new(
-            "routing-local",
-            Some(actor),
-            None,
-            "routing table belongs to a different identity",
-        ));
-    }
-    let mut routed = 0u32;
-    for bucket in &core.routing.buckets {
-        if bucket.entries.len() > core.routing.bucket_size as usize {
-            violations.push(InvariantViolation::new(
-                "routing-capacity",
-                Some(actor),
-                None,
-                format!(
-                    "bucket {} has {} entries, capacity {}",
-                    bucket.index,
-                    bucket.entries.len(),
-                    core.routing.bucket_size
-                ),
-            ));
-        }
-        for entry in &bucket.entries {
-            routed += 1;
-            if entry.id() == core.identity {
-                violations.push(InvariantViolation::new(
-                    "routing-no-self",
-                    Some(actor),
-                    None,
-                    "local node is present in its own routing table",
-                ));
-            }
-            let leading = core.routing.bucket_index(entry.id());
-            if leading != Some(usize::from(bucket.index)) {
-                violations.push(InvariantViolation::new(
-                    "routing-bucket-index",
-                    Some(actor),
-                    None,
-                    format!(
-                        "entry belongs in bucket {:?}, found in {}",
-                        leading, bucket.index
-                    ),
-                ));
-            }
-        }
-    }
-    if routed != core.routing.node_count {
-        violations.push(InvariantViolation::new(
-            "routing-count",
-            Some(actor),
-            None,
-            format!(
-                "node_count is {}, found {} entries",
-                core.routing.node_count, routed
-            ),
-        ));
-    }
-
-    if core.alpha == 0 {
-        violations.push(InvariantViolation::new(
-            "query-alpha",
-            Some(actor),
-            None,
-            "alpha must be positive",
-        ));
-    }
-
-    let mut query_ids = std::collections::BTreeSet::new();
-    for query in &core.queries {
-        if !query_ids.insert(query.query) {
-            violations.push(InvariantViolation::new(
-                "query-id-unique",
-                Some(actor),
-                None,
-                format!("duplicate query id {}", query.query.get()),
-            ));
-        }
-        let candidates: std::collections::BTreeSet<_> = query.candidates.iter().copied().collect();
-        if candidates.len() != query.candidates.len() {
-            violations.push(InvariantViolation::new(
-                "query-candidates-unique",
-                Some(actor),
-                None,
-                "candidate list contains duplicates",
-            ));
-        }
-        if !candidates.contains(&core.identity) {
-            violations.push(InvariantViolation::new(
-                "query-includes-source",
-                Some(actor),
-                None,
-                "query does not rank its own source",
-            ));
-        }
-        let requested: std::collections::BTreeSet<_> = query.requested.iter().copied().collect();
-        let failed: std::collections::BTreeSet<_> = query.failed.iter().copied().collect();
-        let dialing: std::collections::BTreeSet<_> = query.dialing.iter().copied().collect();
-        if requested.contains(&core.identity) {
-            violations.push(InvariantViolation::new(
-                "query-never-requests-source",
-                Some(actor),
-                None,
-                "query source appears in requested set",
-            ));
-        }
-        if requested.iter().any(|id| failed.contains(id)) {
-            violations.push(InvariantViolation::new(
-                "query-states-disjoint",
-                Some(actor),
-                None,
-                "a node is both requested and failed",
-            ));
-        }
-        if dialing
-            .iter()
-            .any(|id| requested.contains(id) || failed.contains(id))
-        {
-            violations.push(InvariantViolation::new(
-                "query-states-disjoint",
-                Some(actor),
-                None,
-                "a dialing node is also requested or failed",
-            ));
-        }
-        if dialing.contains(&core.identity) {
-            violations.push(InvariantViolation::new(
-                "query-never-dials-source",
-                Some(actor),
-                None,
-                "query source is being dialed",
-            ));
-        }
-        if !requested.is_subset(&candidates)
-            || !failed.is_subset(&candidates)
-            || !dialing.is_subset(&candidates)
-        {
-            violations.push(InvariantViolation::new(
-                "query-membership",
-                Some(actor),
-                None,
-                "query state contains a node that is not a candidate",
-            ));
-        }
-        for request in &query.in_flight {
-            if request.get() == 0 {
-                violations.push(InvariantViolation::new(
-                    "request-id-nonzero",
-                    Some(actor),
-                    None,
-                    "request id zero is not allocated",
-                ));
-            }
-        }
-        let in_flight_peers: std::collections::BTreeSet<_> =
-            query.in_flight_peers.iter().copied().collect();
-        if in_flight_peers.len() != query.in_flight_peers.len() {
-            violations.push(InvariantViolation::new(
-                "query-in-flight-unique",
-                Some(actor),
-                None,
-                "the same peer has more than one in-flight request in a query",
-            ));
-        }
-        if !in_flight_peers.is_subset(&candidates)
-            || in_flight_peers.contains(&core.identity)
-            || in_flight_peers
-                .iter()
-                .any(|id| requested.contains(id) || failed.contains(id) || dialing.contains(id))
-        {
-            violations.push(InvariantViolation::new(
-                "query-in-flight-state",
-                Some(actor),
-                None,
-                "in-flight request peer is not an eligible candidate",
-            ));
-        }
-        if failed.contains(&core.identity) {
-            violations.push(InvariantViolation::new(
-                "query-failed-source",
-                Some(actor),
-                None,
-                "query source appears in failed set",
-            ));
-        }
-        if query.in_flight.len() + query.dialing.len() > core.alpha {
-            violations.push(InvariantViolation::new(
-                "query-alpha",
-                Some(actor),
-                None,
-                format!(
-                    "{} requests and {} dials exceed alpha {}",
-                    query.in_flight.len(),
-                    query.dialing.len(),
-                    core.alpha
-                ),
-            ));
-        }
-    }
-
-    let mut session_peers = std::collections::BTreeSet::new();
-    for session in &core.sessions {
-        let peer_id = Id::from(session.peer.id);
-        if peer_id == core.identity {
-            violations.push(InvariantViolation::new(
-                "session-no-self",
-                Some(actor),
-                None,
-                "session peer is the local node",
-            ));
-        }
-        if !session_peers.insert(peer_id) {
-            violations.push(InvariantViolation::new(
-                "session-one-per-peer",
-                Some(actor),
-                None,
-                "duplicate sessions exist for one peer",
-            ));
-        }
     }
 }
 
