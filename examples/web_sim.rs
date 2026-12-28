@@ -40,7 +40,7 @@ use highline::harness::scenario::{
     self, AttackParams, MaintenancePoll, Scenario, ScenarioConfig, ScenarioKind, sweep_convergence,
 };
 use highline::harness::sim::{ActorId, TraceRecord, World, WorldCheckpoint};
-use highline::{Distance, EndpointId, Target};
+use highline::Id;
 use serde::Serialize;
 
 const WEB_ASSET_FILES: [&str; 6] = [
@@ -142,7 +142,7 @@ struct SimConfig {
 struct WebActor {
     actor: u64,
     label: String,
-    identity: EndpointId,
+    identity: Id,
     /// Online state before the first recorded event.
     online: bool,
     /// Initial seed node, online at time zero.
@@ -184,7 +184,7 @@ struct WebNodeDelta {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 struct WebEstimator {
     /// Conservative secure-selection radius E[D_k], encoded as hex distance.
-    radius: Distance,
+    radius: String,
     /// Robust DHT size estimate.
     dht_size: u64,
     /// Relative standard deviation of the DHT size estimate in basis points.
@@ -420,15 +420,15 @@ struct CompactClosestNode {
 #[derive(Clone)]
 struct StoredActor {
     actor: u64,
-    identity: EndpointId,
+    identity: Id,
 }
 
 struct StoredRun {
     frame_count: usize,
     by_actor: BTreeMap<u64, StoredActor>,
-    by_identity: BTreeMap<EndpointId, u64>,
+    by_identity: BTreeMap<Id, u64>,
     actor_ids: BTreeMap<u64, ActorId>,
-    labels: BTreeMap<EndpointId, String>,
+    labels: BTreeMap<Id, String>,
     labels_hex: BTreeMap<String, String>,
     /// Resumable state snapshots before selected frame indices.
     checkpoints: Vec<(usize, WorldCheckpoint)>,
@@ -1045,7 +1045,7 @@ fn run_simulation(
     }
     let actor_ids = run.actor_ids.clone();
 
-    let labels: BTreeMap<EndpointId, String> = scenario
+    let labels: BTreeMap<Id, String> = scenario
         .actors
         .iter()
         .map(|actor| (actor.identity, actor.label.clone()))
@@ -1067,7 +1067,7 @@ fn run_simulation(
         .iter()
         .map(|actor| (actor.actor, actor.clone()))
         .collect();
-    let by_identity: BTreeMap<EndpointId, u64> = stored_actors
+    let by_identity: BTreeMap<Id, u64> = stored_actors
         .iter()
         .map(|actor| (actor.identity, actor.actor))
         .collect();
@@ -1075,7 +1075,7 @@ fn run_simulation(
         .iter()
         .map(|actor| (actor.get(), *actor))
         .collect();
-    let actor_identity: BTreeMap<ActorId, EndpointId> = scenario
+    let actor_identity: BTreeMap<ActorId, Id> = scenario
         .actors
         .iter()
         .enumerate()
@@ -1371,7 +1371,7 @@ fn preview_from_query(query: &str, store: &Mutex<RunStore>) -> Result<PreviewRes
     let frame: usize = query_parsed(query, "frame")?;
     let source: u64 = query_parsed(query, "source")?;
     let target_text = query_required(query, "target")?;
-    let target: Target = target_text
+    let target: Id = target_text
         .strip_prefix("0x")
         .unwrap_or(target_text)
         .parse()
@@ -1434,7 +1434,7 @@ fn preview_from_query(query: &str, store: &Mutex<RunStore>) -> Result<PreviewRes
     }
     let preview = query_preview_in_world(&mut replay_world, source_actor, target)
         .map_err(|e| e.to_string())?;
-    let actor_id = |identity: EndpointId| -> Result<u64, String> {
+    let actor_id = |identity: Id| -> Result<u64, String> {
         by_identity
             .get(&identity)
             .copied()
@@ -1447,7 +1447,7 @@ fn preview_from_query(query: &str, store: &Mutex<RunStore>) -> Result<PreviewRes
         .map(|entry| {
             Ok(PreviewFinal {
                 actor: actor_id(entry.node)?,
-                distance: entry.distance.to_string(),
+                distance: format!("{:032x}", entry.distance),
                 discovered_by: match entry.discovered_by {
                     Some(identity) => Some(actor_id(identity)?),
                     None => None,
@@ -1462,7 +1462,7 @@ fn preview_from_query(query: &str, store: &Mutex<RunStore>) -> Result<PreviewRes
         .map(|entry| {
             Ok(PreviewFinal {
                 actor: actor_id(entry.node)?,
-                distance: entry.distance.to_string(),
+                distance: format!("{:032x}", entry.distance),
                 discovered_by: match entry.discovered_by {
                     Some(identity) => Some(actor_id(identity)?),
                     None => None,
@@ -1477,7 +1477,7 @@ fn preview_from_query(query: &str, store: &Mutex<RunStore>) -> Result<PreviewRes
         .map(|entry| {
             Ok(PreviewFinal {
                 actor: actor_id(entry.node)?,
-                distance: entry.distance.to_string(),
+                distance: format!("{:032x}", entry.distance),
                 discovered_by: match entry.discovered_by {
                     Some(identity) => Some(actor_id(identity)?),
                     None => None,
@@ -1492,7 +1492,7 @@ fn preview_from_query(query: &str, store: &Mutex<RunStore>) -> Result<PreviewRes
         .map(|step| {
             Ok(PreviewStep {
                 actor: actor_id(step.node)?,
-                distance: step.distance.to_string(),
+                distance: format!("{:032x}", step.distance),
                 discovered_by: match step.discovered_by {
                     Some(identity) => Some(actor_id(identity)?),
                     None => None,
@@ -1533,32 +1533,32 @@ fn preview_from_query(query: &str, store: &Mutex<RunStore>) -> Result<PreviewRes
     })
 }
 
-fn label_for(id: EndpointId, labels: &BTreeMap<EndpointId, String>) -> String {
+fn label_for(id: Id, labels: &BTreeMap<Id, String>) -> String {
     labels.get(&id).cloned().unwrap_or_else(|| {
         let text = id.to_string();
         text[..8.min(text.len())].to_string()
     })
 }
 
-fn identity_text(id: EndpointId, labels: &BTreeMap<EndpointId, String>) -> String {
+fn identity_text(id: Id, labels: &BTreeMap<Id, String>) -> String {
     labels.get(&id).cloned().unwrap_or_else(|| id.to_string())
 }
 
-fn target_text(target: Target, labels_hex: &BTreeMap<String, String>) -> String {
+fn target_text(target: Id, labels_hex: &BTreeMap<String, String>) -> String {
     let text = target.to_string();
     labels_hex.get(&text).cloned().unwrap_or(text)
 }
 
 fn compact_trace(
     record: &TraceRecord,
-    labels: &BTreeMap<EndpointId, String>,
+    labels: &BTreeMap<Id, String>,
     labels_hex: &BTreeMap<String, String>,
     include_details: bool,
 ) -> CompactRecord {
     let input = match &record.input {
         Input::Command(command) => CompactInput::Command(match command {
             Command::Connect { peer } => CompactCommand::Connect {
-                peer: identity_text(peer.id, labels),
+                peer: identity_text(peer.id.into(), labels),
             },
             Command::FindNode { target } => CompactCommand::FindNode {
                 target: target_text(*target, labels_hex),
@@ -1566,7 +1566,7 @@ fn compact_trace(
             Command::Bootstrap { seeds } => CompactCommand::Bootstrap {
                 seeds: seeds
                     .iter()
-                    .map(|seed| identity_text(seed.id, labels))
+                    .map(|seed| identity_text(seed.id.into(), labels))
                     .collect(),
             },
             Command::Maintain => CompactCommand::Maintain,
@@ -1578,7 +1578,7 @@ fn compact_trace(
             },
             Observation::InboundSessionConfirmed { peer } => {
                 CompactObservation::InboundSessionConfirmed {
-                    peer: identity_text(peer.id, labels),
+                    peer: identity_text(peer.id.into(), labels),
                 }
             }
             Observation::RequestReceived {
@@ -1587,7 +1587,7 @@ fn compact_trace(
                 kind,
             } => CompactObservation::RequestReceived {
                 request: *request,
-                from: identity_text(from.id, labels),
+                from: identity_text(from.id.into(), labels),
                 kind: compact_request_kind(kind, labels_hex),
             },
             Observation::ResponseReceived {
@@ -1596,7 +1596,7 @@ fn compact_trace(
                 kind,
             } => CompactObservation::ResponseReceived {
                 request: *request,
-                from: identity_text(from.id, labels),
+                from: identity_text(from.id.into(), labels),
                 kind: compact_response_kind(kind, labels),
             },
             Observation::TimerFired { timer } => CompactObservation::TimerFired { timer: *timer },
@@ -1610,7 +1610,7 @@ fn compact_trace(
             .map(|effect| match effect {
                 Effect::Dial { dial, peer } => CompactEffect::Dial {
                     dial: *dial,
-                    peer: identity_text(peer.id, labels),
+                    peer: identity_text(peer.id.into(), labels),
                 },
                 Effect::CancelDial { dial } => CompactEffect::CancelDial { dial: *dial },
                 Effect::ScheduleTimer { timer, at } => CompactEffect::ScheduleTimer {
@@ -1620,12 +1620,12 @@ fn compact_trace(
                 Effect::CancelTimer { timer } => CompactEffect::CancelTimer { timer: *timer },
                 Effect::SendRequest { request, to, kind } => CompactEffect::SendRequest {
                     request: *request,
-                    to: identity_text(to.id, labels),
+                    to: identity_text(to.id.into(), labels),
                     kind: compact_request_kind(kind, labels_hex),
                 },
                 Effect::SendResponse { request, to, kind } => CompactEffect::SendResponse {
                     request: *request,
-                    to: identity_text(to.id, labels),
+                    to: identity_text(to.id.into(), labels),
                     kind: compact_response_kind(kind, labels),
                 },
             })
@@ -1641,15 +1641,15 @@ fn compact_trace(
             .map(|decision| match decision {
                 Decision::DialStarted { dial, peer } => CompactDecision::DialStarted {
                     dial: *dial,
-                    peer: identity_text(peer.id, labels),
+                    peer: identity_text(peer.id.into(), labels),
                 },
                 Decision::DialFailed { dial, peer } => CompactDecision::DialFailed {
                     dial: *dial,
-                    peer: identity_text(peer.id, labels),
+                    peer: identity_text(peer.id.into(), labels),
                 },
                 Decision::DialTimedOut { dial, peer } => CompactDecision::DialTimedOut {
                     dial: *dial,
-                    peer: identity_text(peer.id, labels),
+                    peer: identity_text(peer.id.into(), labels),
                 },
                 Decision::SessionEstablished {
                     session,
@@ -1657,7 +1657,7 @@ fn compact_trace(
                     origin,
                 } => CompactDecision::SessionEstablished {
                     session: *session,
-                    peer: identity_text(peer.id, labels),
+                    peer: identity_text(peer.id.into(), labels),
                     origin: *origin,
                 },
                 Decision::SessionRefreshed {
@@ -1666,7 +1666,7 @@ fn compact_trace(
                     origin,
                 } => CompactDecision::SessionRefreshed {
                     session: *session,
-                    peer: identity_text(peer.id, labels),
+                    peer: identity_text(peer.id.into(), labels),
                     origin: *origin,
                 },
                 Decision::Routing(change) => {
@@ -1750,7 +1750,7 @@ fn compact_trace(
                         .iter()
                         .map(|node| CompactClosestNode {
                             id: identity_text(node.id, labels),
-                            distance: node.distance.to_string(),
+                            distance: format!("{:032x}", node.distance),
                         })
                         .collect(),
                 },
@@ -1791,14 +1791,14 @@ fn compact_request_kind(
 
 fn compact_response_kind(
     kind: &ResponseKind,
-    labels: &BTreeMap<EndpointId, String>,
+    labels: &BTreeMap<Id, String>,
 ) -> CompactResponseKind {
     match kind {
         ResponseKind::Ping => CompactResponseKind::Ping,
         ResponseKind::FindNode { contacts } => CompactResponseKind::FindNode {
             contacts: contacts
                 .iter()
-                .map(|contact| identity_text(contact.id, labels))
+                .map(|contact| identity_text(contact.id.into(), labels))
                 .collect(),
         },
     }
@@ -1806,7 +1806,7 @@ fn compact_response_kind(
 
 fn compact_routing_change(
     change: &RoutingChange,
-    labels: &BTreeMap<EndpointId, String>,
+    labels: &BTreeMap<Id, String>,
 ) -> CompactRoutingChange {
     match change {
         RoutingChange::Inserted { id, bucket } => CompactRoutingChange::Inserted {
@@ -1885,15 +1885,15 @@ struct RawBucket {
 }
 
 struct RawRoute {
-    id: EndpointId,
+    id: Id,
     last_seen: Duration,
 }
 
 struct RawQuery {
-    target: Target,
-    candidates: Vec<EndpointId>,
-    requested: Vec<EndpointId>,
-    failed: Vec<EndpointId>,
+    target: Id,
+    candidates: Vec<Id>,
+    requested: Vec<Id>,
+    failed: Vec<Id>,
     in_flight: usize,
 }
 
@@ -1956,7 +1956,7 @@ impl NodeTracker {
         &mut self,
         actor: u64,
         snapshot: CoreSnapshot,
-        labels: &BTreeMap<EndpointId, String>,
+        labels: &BTreeMap<Id, String>,
     ) -> Option<WebNodeDelta> {
         let Some(raw) = self.nodes.get_mut(&actor) else {
             return None;
@@ -2094,7 +2094,7 @@ impl NodeTracker {
 
 fn web_estimator(snapshot: &CoreSnapshot) -> Option<WebEstimator> {
     Some(WebEstimator {
-        radius: snapshot.secure_radius?,
+        radius: format!("{:032x}", snapshot.secure_radius?),
         dht_size: snapshot.dht_size_estimate?,
         dht_size_std_dev_bps: snapshot.dht_size_std_dev_bps?,
     })
@@ -2103,7 +2103,7 @@ fn web_estimator(snapshot: &CoreSnapshot) -> Option<WebEstimator> {
 fn convert_node(
     actor: ActorId,
     snapshot: &CoreSnapshot,
-    labels: &BTreeMap<EndpointId, String>,
+    labels: &BTreeMap<Id, String>,
 ) -> WebNode {
     let buckets = snapshot
         .routing

@@ -8,38 +8,37 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use iroh_base::EndpointId;
 use serde::{Deserialize, Serialize};
 
 use crate::core::query::Query;
 use crate::core::{Command, Decision, Effect, Input, RequestId, RequestKind, ResponseKind};
 use crate::harness::sim::{ActorId, World, WorldError};
-use crate::{Distance, Target};
+use crate::Id;
 
 /// One requested node and the contacts first discovered through its response.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueryStep {
-    pub node: EndpointId,
-    pub distance: Distance,
-    pub discovered_by: Option<EndpointId>,
-    pub discovered: Vec<EndpointId>,
+    pub node: Id,
+    pub distance: u128,
+    pub discovered_by: Option<Id>,
+    pub discovered: Vec<Id>,
     pub round: usize,
 }
 
 /// One of the final selected nodes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueryResult {
-    pub node: EndpointId,
-    pub distance: Distance,
+    pub node: Id,
+    pub distance: u128,
     /// Node whose response first returned this contact, or `None` if it was
     /// already present in the source's local routing table.
-    pub discovered_by: Option<EndpointId>,
+    pub discovered_by: Option<Id>,
 }
 
 /// Deterministic result of a preview query.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueryPreview {
-    pub target: Target,
+    pub target: Id,
     pub k: usize,
     pub alpha: usize,
     pub rounds: usize,
@@ -54,7 +53,7 @@ pub struct QueryPreview {
     pub seen: Vec<QueryResult>,
     pub path: Vec<QueryStep>,
     /// Contacts actually returned by each requested node during the preview.
-    pub neighbors: BTreeMap<EndpointId, Vec<EndpointId>>,
+    pub neighbors: BTreeMap<Id, Vec<Id>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,7 +89,7 @@ impl From<WorldError> for PreviewError {
 pub fn query_preview_in_world(
     world: &mut World,
     source: ActorId,
-    target: Target,
+    target: Id,
 ) -> Result<QueryPreview, PreviewError> {
     if !world.is_online(source)? {
         return Err(PreviewError::Offline);
@@ -99,11 +98,11 @@ pub fn query_preview_in_world(
 
     let k = world.k();
     let alpha = world.alpha();
-    let distance = |node: EndpointId| Target::from(node).distance_to(&target);
+    let distance = |node: Id| Id::from(node).distance_to(&target);
     let (source_identity, initial_routes, initial) = {
         let core = world.core(source)?;
         let source_identity = core.identity();
-        let initial_routes: Vec<EndpointId> = core.routing().ids().collect();
+        let initial_routes: Vec<Id> = core.routing().ids().collect();
         let mut initial_query = Query::new(source_identity, target, k, alpha);
         for node in &initial_routes {
             initial_query.add_candidate(*node);
@@ -121,7 +120,7 @@ pub fn query_preview_in_world(
     };
     let initial_known = initial_routes.len();
 
-    let mut known: BTreeMap<EndpointId, Option<EndpointId>> = BTreeMap::new();
+    let mut known: BTreeMap<Id, Option<Id>> = BTreeMap::new();
     known.insert(source_identity, None);
     for node in initial_routes {
         if node != source_identity {
@@ -135,8 +134,8 @@ pub fn query_preview_in_world(
     let mut preview_query = None;
     let mut steps = Vec::new();
     let mut step_by_request = BTreeMap::new();
-    let mut responses: BTreeMap<RequestId, Vec<EndpointId>> = BTreeMap::new();
-    let mut neighbors: BTreeMap<EndpointId, Vec<EndpointId>> = BTreeMap::new();
+    let mut responses: BTreeMap<RequestId, Vec<Id>> = BTreeMap::new();
+    let mut neighbors: BTreeMap<Id, Vec<Id>> = BTreeMap::new();
     let mut round = 0usize;
     let mut completed = None;
 
@@ -148,7 +147,7 @@ pub fn query_preview_in_world(
                 ..
             } = effect
             {
-                let contacts: Vec<EndpointId> = contacts.iter().map(|contact| contact.id).collect();
+                let contacts: Vec<Id> = contacts.iter().map(|contact| contact.id.into()).collect();
                 responses.insert(*request, contacts);
             }
         }
@@ -231,8 +230,8 @@ pub fn query_preview_in_world(
         return Err(PreviewError::DidNotComplete);
     };
 
-    let rank = |nodes: BTreeSet<EndpointId>| {
-        let mut ranked: Vec<(Distance, EndpointId)> = nodes
+    let rank = |nodes: BTreeSet<Id>| {
+        let mut ranked: Vec<(u128, Id)> = nodes
             .into_iter()
             .map(|node| (distance(node), node))
             .collect();
@@ -280,8 +279,8 @@ mod tests {
 
     use iroh_base::SecretKey;
 
-    fn identity(seed: u8) -> EndpointId {
-        SecretKey::from_bytes(&[seed; 32]).public()
+    fn identity(seed: u8) -> Id {
+        SecretKey::from_bytes(&[seed; 32]).public().into()
     }
 
     fn ip(last: u8) -> IpAddr {
@@ -303,7 +302,7 @@ mod tests {
     fn empty_source_table_still_returns_source() {
         let mut world = World::new(Duration::from_millis(5));
         let source = world.add_node(identity(1), ip(1), Duration::from_millis(100));
-        let target = Target::from(identity(2));
+        let target = Id::from(identity(2));
         let preview = query_preview_in_world(&mut world, source, target).unwrap();
 
         assert_eq!(preview.rounds, 0);
@@ -313,7 +312,7 @@ mod tests {
         assert_eq!(preview.final_nodes[0].node, identity(1));
         assert_eq!(
             preview.final_nodes[0].distance,
-            Target::from(identity(1)).distance_to(&target)
+            Id::from(identity(1)).distance_to(&target)
         );
         assert_eq!(preview.final_nodes[0].discovered_by, None);
         assert_eq!(preview.seen.len(), 1);
@@ -330,7 +329,7 @@ mod tests {
         connect(&mut world, responder, candidate);
         drain(&mut world);
 
-        let target = Target::from(identity(3));
+        let target = Id::from(identity(3));
         let preview = query_preview_in_world(&mut world, source, target).unwrap();
 
         assert_eq!(preview.initial_known, 1);

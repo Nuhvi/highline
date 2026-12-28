@@ -14,10 +14,11 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::fmt;
 use std::net::IpAddr;
 
-use iroh_base::{EndpointAddr, EndpointId, SecretKey};
+use iroh_base::{EndpointAddr, SecretKey};
 use serde::{Deserialize, Serialize};
 
 use super::invariants::{self, InvariantViolation};
+use crate::Id;
 use crate::core::routing::BUCKET_SIZE;
 use crate::core::{
     self, Command, Core, CoreSnapshot, DEFAULT_ALPHA, DEFAULT_REQUEST_TIMEOUT, DialId, Effect,
@@ -30,8 +31,8 @@ use std::time::Duration;
 /// This is offline Ed25519 key generation: no transport endpoint is bound and
 /// no connection is made. It exists for reproducible simulations and is not a
 /// source of production keys.
-pub fn identity_from_seed(seed: [u8; 32]) -> EndpointId {
-    SecretKey::from_bytes(&seed).public()
+pub fn identity_from_seed(seed: [u8; 32]) -> Id {
+    SecretKey::from_bytes(&seed).public().into()
 }
 
 /// Stable identifier for an actor in one simulation world.
@@ -239,8 +240,8 @@ pub struct World {
     rng: Rng,
     now: Duration,
     actors: BTreeMap<ActorId, SimActor>,
-    by_peer: BTreeMap<EndpointId, ActorId>,
-    sybil_ids: BTreeSet<EndpointId>,
+    by_peer: BTreeMap<Id, ActorId>,
+    sybil_ids: BTreeSet<Id>,
     events: BinaryHeap<Queued>,
     cancelled: BTreeSet<CancelKey>,
     pending_cancels: BTreeMap<CancelKey, usize>,
@@ -267,8 +268,8 @@ pub struct WorldCheckpoint {
     rng: Rng,
     now: Duration,
     actors: BTreeMap<ActorId, SimActor>,
-    by_peer: BTreeMap<EndpointId, ActorId>,
-    sybil_ids: BTreeSet<EndpointId>,
+    by_peer: BTreeMap<Id, ActorId>,
+    sybil_ids: BTreeSet<Id>,
     pending: Vec<Queued>,
     cancelled: BTreeSet<CancelKey>,
     pending_cancels: Vec<(CancelKey, usize)>,
@@ -488,7 +489,7 @@ impl World {
     /// ID. Network location remains separate world metadata.
     pub fn add_node(
         &mut self,
-        identity: EndpointId,
+        identity: Id,
         address: IpAddr,
         connect_timeout: Duration,
     ) -> ActorId {
@@ -499,7 +500,7 @@ impl World {
     /// scheduled [`World::set_online`] action.
     pub fn add_node_offline(
         &mut self,
-        identity: EndpointId,
+        identity: Id,
         address: IpAddr,
         connect_timeout: Duration,
     ) -> ActorId {
@@ -508,7 +509,7 @@ impl World {
 
     pub fn add_node_with_online(
         &mut self,
-        identity: EndpointId,
+        identity: Id,
         address: IpAddr,
         connect_timeout: Duration,
         online: bool,
@@ -520,7 +521,7 @@ impl World {
             actor,
             SimActor {
                 address,
-                peer: identity.into(),
+                peer: EndpointAddr::new(identity.into()),
                 online,
                 sybil: false,
                 core: Core::with_maintenance(
@@ -551,7 +552,7 @@ impl World {
             .get_mut(&actor)
             .ok_or(WorldError::UnknownActor(actor))?;
         state.sybil = true;
-        self.sybil_ids.insert(state.peer.id);
+        self.sybil_ids.insert(state.peer.id.into());
         Ok(())
     }
 
@@ -725,7 +726,7 @@ impl World {
                                 {
                                     contacts.retain(|contact| {
                                         by_peer
-                                            .get(&contact.id)
+                                            .get(&Id::from(contact.id))
                                             .and_then(|actor| actors.get(actor))
                                             .is_some_and(|actor| actor.sybil)
                                     });
@@ -1056,7 +1057,7 @@ impl World {
     }
 
     fn resolve_peer(&self, peer: &EndpointAddr) -> Option<ActorId> {
-        self.by_peer.get(&peer.id).copied()
+        self.by_peer.get(&Id::from(peer.id)).copied()
     }
 }
 
@@ -1076,7 +1077,7 @@ fn drops_while_offline(input: &Input) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Target;
+    use crate::Id;
     use crate::core::{Decision, SessionOrigin, StaleObservation};
     use std::net::Ipv4Addr;
 
@@ -1084,7 +1085,7 @@ mod tests {
         Duration::from_millis(value)
     }
 
-    fn identity(byte: u8) -> EndpointId {
+    fn identity(byte: u8) -> Id {
         identity_from_seed([byte; 32])
     }
 
@@ -1156,11 +1157,11 @@ mod tests {
         assert_eq!(result.at, ms(10));
 
         let alice_session = world.core(alice).unwrap().sessions().next().unwrap().1;
-        assert_eq!(alice_session.peer().id, identity(0x02));
+        assert_eq!(Id::from(alice_session.peer().id), identity(0x02));
         assert_eq!(alice_session.origin(), SessionOrigin::Outbound);
 
         let bob_session = world.core(bob).unwrap().sessions().next().unwrap().1;
-        assert_eq!(bob_session.peer().id, identity(0x01));
+        assert_eq!(Id::from(bob_session.peer().id), identity(0x01));
         assert_eq!(bob_session.origin(), SessionOrigin::Inbound);
     }
 
@@ -1192,7 +1193,7 @@ mod tests {
         let alice = world.add_node(identity(0x01), ip(1), ms(20));
         let bob = world.add_node(identity(0x02), ip(2), ms(20));
 
-        let wrong_id = EndpointAddr::new(identity(0x99));
+        let wrong_id = EndpointAddr::new(identity(0x99).into());
         world
             .command(alice, ms(0), Command::Connect { peer: wrong_id })
             .unwrap();
@@ -1409,7 +1410,7 @@ mod tests {
         while world.step().is_some() {}
 
         assert!(world.is_online(bob).unwrap());
-        let alice_peer = world
+        let alice_peer: Id = world
             .core(alice)
             .unwrap()
             .sessions()
@@ -1417,8 +1418,9 @@ mod tests {
             .unwrap()
             .1
             .peer()
-            .id;
-        let bob_peer = world
+            .id
+            .into();
+        let bob_peer: Id = world
             .core(bob)
             .unwrap()
             .sessions()
@@ -1426,7 +1428,8 @@ mod tests {
             .unwrap()
             .1
             .peer()
-            .id;
+            .id
+            .into();
         assert_eq!(alice_peer, identity(0x02));
         assert_eq!(bob_peer, identity(0x01));
         assert!(world.violations().is_empty(), "{:?}", world.violations());
@@ -1568,7 +1571,7 @@ mod tests {
                 alice,
                 request_at,
                 Command::FindNode {
-                    target: Target::from(bob_identity),
+                    target: Id::from(bob_identity),
                 },
             )
             .unwrap();
@@ -1744,7 +1747,7 @@ mod tests {
             })
             .collect();
         assert_eq!(completed.len(), 1);
-        assert!(completed[0].iter().all(|entry| entry.id != bob_peer.id));
+        assert!(completed[0].iter().all(|entry| entry.id != Id::from(bob_peer.id)));
 
         let rejoin_at = world.now().saturating_add(ms(1));
         world.set_online(bob, rejoin_at, true).unwrap();
@@ -1770,7 +1773,7 @@ mod tests {
                 })
             })
             .unwrap();
-        assert!(final_closest.iter().any(|entry| entry.id == bob_peer.id));
+        assert!(final_closest.iter().any(|entry| entry.id == Id::from(bob_peer.id)));
         assert!(world.trace().iter().any(|record| {
             record
                 .decisions

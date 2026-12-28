@@ -19,7 +19,6 @@ use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
-use iroh_base::EndpointId;
 use serde::{Deserialize, Serialize};
 
 use super::scenario::{
@@ -28,7 +27,7 @@ use super::scenario::{
 };
 use super::sim::{ActorId, TraceRecord, identity_from_seed};
 use crate::core::Decision;
-use crate::{Distance, Target};
+use crate::Id;
 
 const KEYPAIR_LIMIT: u64 = 1 << 24;
 /// Upper bound for target-eclipse Sybil simulations.
@@ -49,7 +48,7 @@ fn seed_bytes(domain: u8, first: u64, second: u64) -> [u8; 32] {
     bytes
 }
 
-fn honest_identity(index: usize) -> EndpointId {
+fn honest_identity(index: usize) -> Id {
     identity_from_seed(seed_bytes(b'H', index as u64, 0))
 }
 
@@ -61,7 +60,7 @@ fn honest_address(index: usize) -> IpAddr {
 /// One Sybil identity and the number of real keypairs generated to place it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SybilPlacement {
-    pub identity: EndpointId,
+    pub identity: Id,
     pub address: IpAddr,
     pub keypairs_tried: u64,
 }
@@ -70,7 +69,7 @@ pub struct SybilPlacement {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LookupOutcome {
     pub actor: ActorId,
-    pub returned: Vec<EndpointId>,
+    pub returned: Vec<Id>,
     pub attacker_selected: usize,
     pub honest_selected: usize,
     pub all_returned_attacker: bool,
@@ -80,7 +79,7 @@ pub struct LookupOutcome {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AttackPlan {
     TargetEclipse {
-        target: Target,
+        target: Id,
         closest_honest_leading_zeros: u16,
         placements: Vec<SybilPlacement>,
         baseline_query_at: Duration,
@@ -90,8 +89,8 @@ pub enum AttackPlan {
 }
 
 pub(crate) struct TargetEclipseSetup {
-    pub honest: Vec<(EndpointId, IpAddr)>,
-    pub target: Target,
+    pub honest: Vec<(Id, IpAddr)>,
+    pub target: Id,
     pub closest_honest_leading_zeros: u16,
     pub placements: Vec<SybilPlacement>,
 }
@@ -118,20 +117,20 @@ pub(crate) fn prepare_target_eclipse(
         (1..=MAX_TARGET_ECLIPSE_SYBILS).contains(&sybils),
         "Sybil count must be between 1 and {MAX_TARGET_ECLIPSE_SYBILS}"
     );
-    let honest: Vec<(EndpointId, IpAddr)> = (0..honest_nodes)
+    let honest: Vec<(Id, IpAddr)> = (0..honest_nodes)
         .map(|index| (honest_identity(index), honest_address(index)))
         .collect();
-    let honest_identities: Vec<EndpointId> = honest.iter().map(|(identity, _)| *identity).collect();
+    let honest_identities: Vec<Id> = honest.iter().map(|(identity, _)| *identity).collect();
     let (target, closest_honest, closest_honest_leading_zeros) =
         choose_eclipse_target(&honest_identities);
     let placement_bound = match spread {
         SybilSpread::Spread => kth_closest_honest_distance(&honest_identities, &target, k),
-        SybilSpread::Tight => narrow_distance(&closest_honest, 4),
+        SybilSpread::Tight => narrow_distance(closest_honest, 4),
     };
     let placements: Vec<SybilPlacement> = parallel_slots(sybils, |slot| {
         grind_closer_than(&target, &placement_bound, slot)
     });
-    let unique: BTreeSet<EndpointId> = placements
+    let unique: BTreeSet<Id> = placements
         .iter()
         .map(|placement| placement.identity)
         .collect();
@@ -159,8 +158,8 @@ fn actors_in_role(run: &ScenarioRun, role: ScenarioRole) -> Vec<ActorId> {
 fn collect_lookups(
     records: &[TraceRecord],
     honest_actors: &[ActorId],
-    attacker_identities: &BTreeSet<EndpointId>,
-    target: Option<Target>,
+    attacker_identities: &BTreeSet<Id>,
+    target: Option<Id>,
 ) -> Vec<LookupOutcome> {
     let honest: BTreeSet<ActorId> = honest_actors.iter().copied().collect();
     let mut outcomes = Vec::new();
@@ -180,7 +179,7 @@ fn collect_lookups(
             if target.is_some_and(|target| *completed_target != target) {
                 continue;
             }
-            let returned: Vec<EndpointId> = closest.iter().map(|entry| entry.id).collect();
+            let returned: Vec<Id> = closest.iter().map(|entry| entry.id).collect();
             let attacker_selected = returned
                 .iter()
                 .filter(|id| attacker_identities.contains(*id))
@@ -238,37 +237,29 @@ fn parallel_slots<T: Send>(count: usize, work: impl Fn(usize) -> T + Sync) -> Ve
 /// honest ball secure selection expands over, so spreading Sybils uniformly
 /// within it populates every distance band instead of only the nearest one.
 fn kth_closest_honest_distance(
-    honest_identities: &[EndpointId],
-    target: &Target,
+    honest_identities: &[Id],
+    target: &Id,
     k: usize,
-) -> Distance {
-    let mut distances: Vec<Distance> = honest_identities
+) -> u128 {
+    let mut distances: Vec<u128> = honest_identities
         .iter()
-        .map(|identity| Target::from(*identity).distance_to(target))
+        .map(|identity| Id::from(*identity).distance_to(target))
         .collect();
     distances.sort_unstable();
     let rank = k.max(1).min(distances.len());
     distances[rank - 1]
 }
 
-fn narrow_distance(distance: &Distance, bits: usize) -> Distance {
-    assert!(bits < 8, "narrow_distance only supports sub-byte shifts");
-    let source = distance.as_bytes();
-    let mut out = [0u8; 32];
-    let mut carry = 0u8;
-    let mask = (1u8 << bits) - 1;
-    for (index, &byte) in source.iter().enumerate() {
-        out[index] = (byte >> bits) | (carry << (8 - bits));
-        carry = byte & mask;
-    }
-    Distance::from_bytes(out)
+fn narrow_distance(distance: u128, bits: usize) -> u128 {
+    assert!(bits < 128, "narrow_distance only supports sub-u128 shifts");
+    distance >> bits
 }
 
-fn grind_closer_than(target: &Target, threshold: &Distance, slot: usize) -> SybilPlacement {
+fn grind_closer_than(target: &Id, threshold: &u128, slot: usize) -> SybilPlacement {
     let mut attempt = 1u64;
     loop {
         let identity = identity_from_seed(seed_bytes(b'S', slot as u64, attempt));
-        let distance = Target::from(identity).distance_to(target);
+        let distance = Id::from(identity).distance_to(target);
         if distance < *threshold {
             return SybilPlacement {
                 identity,
@@ -344,7 +335,7 @@ pub struct TargetEclipseReport {
     pub sybils: usize,
     pub k: usize,
     pub alpha: usize,
-    pub target: Target,
+    pub target: Id,
     pub sybil_address: IpAddr,
     /// Leading zeros of the closest honest node's distance to the target.
     pub closest_honest_leading_zeros: u16,
@@ -366,24 +357,24 @@ pub struct TargetEclipseReport {
     pub settled: bool,
 }
 
-fn choose_eclipse_target(honest_identities: &[EndpointId]) -> (Target, Distance, u16) {
+fn choose_eclipse_target(honest_identities: &[Id]) -> (Id, u128, u16) {
     // Select a representative external target. If the honest network happened
     // to contain a pathologically close node, try another deterministic target
     // so the demonstration stays cheap to reproduce.
     for target_attempt in 0..64u64 {
-        let target = Target::from(identity_from_seed(seed_bytes(b'T', target_attempt, 0)));
+        let target = Id::from(identity_from_seed(seed_bytes(b'T', target_attempt, 0)));
         if honest_identities
             .iter()
-            .any(|identity| Target::from(*identity) == target)
+            .any(|identity| Id::from(*identity) == target)
         {
             continue;
         }
         let closest = honest_identities
             .iter()
-            .map(|identity| Target::from(*identity).distance_to(&target))
+            .map(|identity| Id::from(*identity).distance_to(&target))
             .min()
             .expect("honest network is not empty");
-        let leading = closest.leading_zeros();
+        let leading = u16::try_from(closest.leading_zeros()).expect("u128 leading zeros fit u16");
         if leading <= 8 {
             return (target, closest, leading);
         }
@@ -437,7 +428,7 @@ pub fn analyze_target_eclipse(run: &ScenarioRun) -> TargetEclipseReport {
         .as_ref()
         .expect("target-eclipse scenario has an attack plan");
     let honest_actors = actors_in_role(run, ScenarioRole::Member);
-    let sybil_ids: BTreeSet<EndpointId> = placements
+    let sybil_ids: BTreeSet<Id> = placements
         .iter()
         .map(|placement| placement.identity)
         .collect();
@@ -478,7 +469,7 @@ pub fn analyze_target_eclipse(run: &ScenarioRun) -> TargetEclipseReport {
         let sessions_to_attackers = snapshot
             .sessions
             .iter()
-            .filter(|session| sybil_ids.contains(&session.peer.id))
+            .filter(|session| sybil_ids.contains(&Id::from(session.peer.id)))
             .count();
         attacker_sessions_on_honest += sessions_to_attackers;
         let mut node_attackers = 0usize;
@@ -557,7 +548,7 @@ mod tests {
         assert!(report.placements.iter().all(|placement| {
             placement.address == SYBIL_ADDRESS
                 && placement.keypairs_tried >= 1
-                && Target::from(placement.identity) != report.target
+                && Id::from(placement.identity) != report.target
         }));
         // With 16 honest nodes and a representative target this should be tiny;
         // the assertion guards against accidental expensive test runs.
@@ -618,7 +609,7 @@ mod tests {
         scenario.actions.sort_by_key(|action| action.at);
         let run = scenario::run(&scenario).unwrap();
         let report = analyze_target_eclipse(&run);
-        let sybil_ids: BTreeSet<EndpointId> = scenario
+        let sybil_ids: BTreeSet<Id> = scenario
             .actors
             .iter()
             .filter(|actor| actor.role == ScenarioRole::Sybil)
@@ -798,9 +789,11 @@ mod tests {
                 .placements
                 .iter()
                 .map(|placement| {
-                    Target::from(placement.identity)
-                        .distance_to(&setup.target)
-                        .band(&bound, k)
+                    crate::core::closest_nodes::band(
+                        Id::from(placement.identity).distance_to(&setup.target),
+                        bound,
+                        k,
+                    )
                 })
                 .collect()
         };

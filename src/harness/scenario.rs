@@ -7,7 +7,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 
-use iroh_base::EndpointId;
 use serde::{Deserialize, Serialize};
 
 use super::attack::{self, AttackPlan};
@@ -15,7 +14,7 @@ use super::sim::{ActorId, World, WorldConfig, WorldError, identity_from_seed};
 use crate::core::{Command, Decision};
 use std::time::Duration;
 
-use crate::{Distance, Target};
+use crate::Id;
 
 const fn ms(value: u64) -> Duration {
     Duration::from_millis(value)
@@ -230,7 +229,7 @@ impl ScenarioConfig {
 pub struct ScenarioActor {
     pub index: usize,
     pub label: String,
-    pub identity: EndpointId,
+    pub identity: Id,
     pub address: IpAddr,
     pub seed: bool,
     pub initial_online: bool,
@@ -391,7 +390,7 @@ impl Scenario {
                             ms(1),
                             left,
                             Command::Connect {
-                                peer: (*identity).into(),
+                                peer: iroh_base::EndpointAddr::new((*identity).into()),
                             },
                         );
                     }
@@ -406,7 +405,7 @@ impl Scenario {
                         join_at.saturating_add(ms(1 + offset as u64)),
                         actor,
                         Command::Bootstrap {
-                            seeds: vec![setup.honest[0].0.into()],
+                            seeds: vec![iroh_base::EndpointAddr::new(setup.honest[0].0.into())],
                         },
                     );
                 }
@@ -421,7 +420,7 @@ impl Scenario {
                         join_at.saturating_add(ms(1 + offset as u64)),
                         actor,
                         Command::Bootstrap {
-                            seeds: vec![setup.honest[0].0.into()],
+                            seeds: vec![iroh_base::EndpointAddr::new(setup.honest[0].0.into())],
                         },
                     );
                 }
@@ -432,7 +431,7 @@ impl Scenario {
                             honest_connect_at,
                             left,
                             Command::Connect {
-                                peer: (*identity).into(),
+                                peer: iroh_base::EndpointAddr::new((*identity).into()),
                             },
                         );
                     }
@@ -458,12 +457,12 @@ impl Scenario {
         });
     }
 
-    pub fn actor_identity(&self, index: usize) -> EndpointId {
+    pub fn actor_identity(&self, index: usize) -> Id {
         self.actors[index].identity
     }
 
     pub fn peer(&self, index: usize) -> iroh_base::EndpointAddr {
-        self.actors[index].identity.into()
+        iroh_base::EndpointAddr::new(self.actors[index].identity.into())
     }
 
     fn schedule_online(&mut self, at: Duration, actor: usize, online: bool) {
@@ -675,10 +674,10 @@ fn actor_spec(index: usize) -> ScenarioActor {
     }
 }
 
-fn target_for(index: usize) -> Target {
+fn target_for(index: usize) -> Id {
     let mut bytes = [0xa5u8; 32];
     bytes[..8].copy_from_slice(&(0x1000u64 + index as u64).to_le_bytes());
-    Target::from(identity_from_seed(bytes))
+    Id::from(identity_from_seed(bytes))
 }
 
 pub struct ScenarioRun {
@@ -688,7 +687,7 @@ pub struct ScenarioRun {
 }
 
 impl ScenarioRun {
-    pub fn actor_identity_map(&self) -> BTreeMap<ActorId, EndpointId> {
+    pub fn actor_identity_map(&self) -> BTreeMap<ActorId, Id> {
         self.actor_ids
             .iter()
             .enumerate()
@@ -696,7 +695,7 @@ impl ScenarioRun {
             .collect()
     }
 
-    pub fn labels(&self) -> BTreeMap<EndpointId, String> {
+    pub fn labels(&self) -> BTreeMap<Id, String> {
         self.scenario
             .actors
             .iter()
@@ -745,10 +744,10 @@ pub fn run(scenario: &Scenario) -> Result<ScenarioRun, WorldError> {
 pub struct QueryMeasurement {
     pub actor: ActorId,
     pub query: crate::core::QueryId,
-    pub target: Target,
+    pub target: Id,
     pub completed_at: Duration,
-    pub returned: Vec<EndpointId>,
-    pub expected: Vec<EndpointId>,
+    pub returned: Vec<Id>,
+    pub expected: Vec<Id>,
     pub hits: usize,
     pub recall: f64,
     pub top_correct: bool,
@@ -766,7 +765,7 @@ pub struct ConvergenceSummary {
 /// stable while queries complete, such as query sweeps.
 pub fn measure_queries(
     world: &World,
-    identities: &BTreeMap<ActorId, EndpointId>,
+    identities: &BTreeMap<ActorId, Id>,
     k: usize,
 ) -> ConvergenceSummary {
     measure_queries_inner(world, identities, k, false)
@@ -776,7 +775,7 @@ pub fn measure_queries(
 /// self-queries (whose target is the source's own ID).
 pub fn measure_find_node_queries(
     world: &World,
-    identities: &BTreeMap<ActorId, EndpointId>,
+    identities: &BTreeMap<ActorId, Id>,
     k: usize,
 ) -> ConvergenceSummary {
     measure_queries_inner(world, identities, k, true)
@@ -787,15 +786,15 @@ pub fn measure_find_node_queries(
 pub struct QueryCompletion {
     pub actor: ActorId,
     pub query: crate::core::QueryId,
-    pub target: Target,
+    pub target: Id,
     pub completed_at: Duration,
-    pub returned: Vec<EndpointId>,
+    pub returned: Vec<Id>,
 }
 
 /// Append every `QueryCompleted` decision in `record` to `out`.
 pub fn collect_query_completions(
     record: &super::sim::TraceRecord,
-    identities: &BTreeMap<ActorId, EndpointId>,
+    identities: &BTreeMap<ActorId, Id>,
     out: &mut Vec<QueryCompletion>,
 ) {
     if !identities.contains_key(&record.actor) {
@@ -821,8 +820,8 @@ pub fn collect_query_completions(
 
 /// Evaluate captured query completions against the true closest nodes.
 pub fn measure_completions(
-    identities: &BTreeMap<ActorId, EndpointId>,
-    live: &[EndpointId],
+    identities: &BTreeMap<ActorId, Id>,
+    live: &[Id],
     k: usize,
     completions: impl IntoIterator<Item = QueryCompletion>,
     find_node_only: bool,
@@ -832,12 +831,12 @@ pub fn measure_completions(
         let Some(&actor_identity) = identities.get(&completion.actor) else {
             continue;
         };
-        if find_node_only && completion.target == Target::from(actor_identity) {
+        if find_node_only && completion.target == Id::from(actor_identity) {
             continue;
         }
         let expected = closest_of(live, &completion.target, k);
         let returned = completion.returned;
-        let expected_set: BTreeSet<EndpointId> = expected.iter().copied().collect();
+        let expected_set: BTreeSet<Id> = expected.iter().copied().collect();
         let hits = returned
             .iter()
             .filter(|identity| expected_set.contains(*identity))
@@ -865,8 +864,8 @@ pub fn measure_completions(
 
 pub fn live_identities(
     world: &World,
-    identities: &BTreeMap<ActorId, EndpointId>,
-) -> Vec<EndpointId> {
+    identities: &BTreeMap<ActorId, Id>,
+) -> Vec<Id> {
     identities
         .iter()
         .filter(|(actor, _)| world.is_online(**actor).unwrap_or(false))
@@ -876,7 +875,7 @@ pub fn live_identities(
 
 fn measure_queries_inner(
     world: &World,
-    identities: &BTreeMap<ActorId, EndpointId>,
+    identities: &BTreeMap<ActorId, Id>,
     k: usize,
     find_node_only: bool,
 ) -> ConvergenceSummary {
@@ -997,11 +996,11 @@ pub fn sweep_convergence(
     })
 }
 
-pub fn closest_of(nodes: &[EndpointId], target: &Target, k: usize) -> Vec<EndpointId> {
-    let mut ranked: Vec<(Distance, EndpointId)> = nodes
+pub fn closest_of(nodes: &[Id], target: &Id, k: usize) -> Vec<Id> {
+    let mut ranked: Vec<(u128, Id)> = nodes
         .iter()
         .copied()
-        .map(|node| (Target::from(node).distance_to(target), node))
+        .map(|node| (Id::from(node).distance_to(target), node))
         .collect();
     ranked.sort_unstable_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
     ranked.into_iter().take(k).map(|(_, node)| node).collect()
@@ -1137,7 +1136,7 @@ mod tests {
                             scenario
                                 .actors
                                 .iter()
-                                .position(|actor| actor.identity == peer.id)
+                                .position(|actor| actor.identity == Id::from(peer.id))
                                 .unwrap()
                         })
                         .collect(),
@@ -1209,7 +1208,7 @@ mod tests {
 
         let identities = run.actor_identity_map();
         let summary = measure_queries(&run.world, &identities, scenario.config.k);
-        let live_sweep_targets: BTreeSet<Target> = run
+        let live_sweep_targets: BTreeSet<Id> = run
             .actor_ids
             .iter()
             .enumerate()
@@ -1243,7 +1242,7 @@ mod tests {
         assert_clean(&run);
         let identities = run.actor_identity_map();
         let summary = measure_queries(&run.world, &identities, scenario.config.k);
-        let sweep_targets: BTreeSet<Target> = (0..scenario.config.nodes).map(target_for).collect();
+        let sweep_targets: BTreeSet<Id> = (0..scenario.config.nodes).map(target_for).collect();
         let sweep: Vec<_> = summary
             .queries
             .iter()

@@ -120,7 +120,7 @@ The same selection rule governs:
 
 The threshold is the median of the last 32 per-lookup radius estimates, so a
 minority of poisoned lookups does not collapse the secure range. With no samples
-yet, the radius is `Distance::MAX` (half the ring), so selection spans the ring
+yet, the radius is the maximum distance (half the ring), so selection spans the ring
 up to its `4k` budget rather than trusting only the closest `k` nodes.
 
 ## Limits

@@ -8,10 +8,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use iroh_base::EndpointId;
 use serde::{Deserialize, Serialize};
 
-use super::id::{Distance, Target};
+use super::id::Id;
 use super::closest_nodes::select_secure;
 
 /// A local identifier for a query owned by one core.
@@ -51,8 +50,8 @@ impl RequestId {
 /// One of the closest reachable nodes a query discovered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClosestNode {
-    pub id: EndpointId,
-    pub distance: Distance,
+    pub id: Id,
+    pub distance: u128,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,19 +63,19 @@ pub enum QueryRequestError {
 /// State of one iterative query.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Query {
-    source: EndpointId,
-    target: Target,
+    source: Id,
+    target: Id,
     k: usize,
     alpha: usize,
-    candidates: BTreeSet<EndpointId>,
-    requested: BTreeSet<EndpointId>,
-    failed: BTreeSet<EndpointId>,
-    in_flight: BTreeMap<RequestId, EndpointId>,
-    dialing: BTreeSet<EndpointId>,
+    candidates: BTreeSet<Id>,
+    requested: BTreeSet<Id>,
+    failed: BTreeSet<Id>,
+    in_flight: BTreeMap<RequestId, Id>,
+    dialing: BTreeSet<Id>,
 }
 
 impl Query {
-    pub fn new(source: EndpointId, target: Target, k: usize, alpha: usize) -> Self {
+    pub fn new(source: Id, target: Id, k: usize, alpha: usize) -> Self {
         assert!(k > 0, "K must be positive");
         assert!(alpha > 0, "alpha must be positive");
         let mut candidates = BTreeSet::new();
@@ -96,11 +95,11 @@ impl Query {
         }
     }
 
-    pub fn source(&self) -> EndpointId {
+    pub fn source(&self) -> Id {
         self.source
     }
 
-    pub fn target(&self) -> Target {
+    pub fn target(&self) -> Id {
         self.target
     }
 
@@ -112,27 +111,27 @@ impl Query {
         self.alpha
     }
 
-    pub fn candidates(&self) -> &BTreeSet<EndpointId> {
+    pub fn candidates(&self) -> &BTreeSet<Id> {
         &self.candidates
     }
 
-    pub fn requested(&self) -> &BTreeSet<EndpointId> {
+    pub fn requested(&self) -> &BTreeSet<Id> {
         &self.requested
     }
 
-    pub fn failed(&self) -> &BTreeSet<EndpointId> {
+    pub fn failed(&self) -> &BTreeSet<Id> {
         &self.failed
     }
 
-    pub fn in_flight(&self) -> &BTreeMap<RequestId, EndpointId> {
+    pub fn in_flight(&self) -> &BTreeMap<RequestId, Id> {
         &self.in_flight
     }
 
-    pub fn dialing(&self) -> &BTreeSet<EndpointId> {
+    pub fn dialing(&self) -> &BTreeSet<Id> {
         &self.dialing
     }
 
-    pub fn add_candidate(&mut self, node: EndpointId) {
+    pub fn add_candidate(&mut self, node: Id) {
         self.candidates.insert(node);
     }
 
@@ -147,7 +146,7 @@ impl Query {
 
     /// Closest reachable nodes, expanding past a dense cluster until the
     /// estimated expected K-th distance is covered.
-    pub(crate) fn secure_closest(&self, radius: Distance) -> Vec<ClosestNode> {
+    pub(crate) fn secure_closest(&self, radius: u128) -> Vec<ClosestNode> {
         select_secure(self.reachable_distances(), self.k, radius)
             .into_iter()
             .map(|(distance, id)| ClosestNode { id, distance })
@@ -158,11 +157,11 @@ impl Query {
     ///
     /// Failed nodes leave the frontier so a dead closest node is replaced by
     /// the next reachable one rather than ending the search early.
-    pub fn next_candidate(&self) -> Option<EndpointId> {
+    pub fn next_candidate(&self) -> Option<Id> {
         self.next_candidate_in(&self.ranked().into_iter().take(self.k).collect::<Vec<_>>())
     }
 
-    pub(crate) fn secure_next_candidate(&self, radius: Distance) -> Option<EndpointId> {
+    pub(crate) fn secure_next_candidate(&self, radius: u128) -> Option<Id> {
         self.next_candidate_in(&select_secure(
             self.reachable_distances(),
             self.k,
@@ -170,7 +169,7 @@ impl Query {
         ))
     }
 
-    fn next_candidate_in(&self, ranked: &[(Distance, EndpointId)]) -> Option<EndpointId> {
+    fn next_candidate_in(&self, ranked: &[(u128, Id)]) -> Option<Id> {
         ranked.iter().copied().find_map(|(_, node)| {
             (node != self.source
                 && !self.requested.contains(&node)
@@ -180,20 +179,20 @@ impl Query {
         })
     }
 
-    fn reachable_candidates(&self) -> impl Iterator<Item = EndpointId> + '_ {
+    fn reachable_candidates(&self) -> impl Iterator<Item = Id> + '_ {
         self.candidates
             .iter()
             .copied()
             .filter(|node| !self.failed.contains(node))
     }
 
-    fn reachable_distances(&self) -> impl Iterator<Item = (Distance, EndpointId)> + '_ {
+    fn reachable_distances(&self) -> impl Iterator<Item = (u128, Id)> + '_ {
         self.reachable_candidates()
             .map(|node| (self.distance(node), node))
     }
 
-    fn ranked(&self) -> Vec<(Distance, EndpointId)> {
-        let mut ranked: Vec<(Distance, EndpointId)> = self.reachable_distances().collect();
+    fn ranked(&self) -> Vec<(u128, Id)> {
+        let mut ranked: Vec<(u128, Id)> = self.reachable_distances().collect();
         sort_ranked(&mut ranked);
         ranked
     }
@@ -204,7 +203,7 @@ impl Query {
             .saturating_sub(self.in_flight.len() + self.dialing.len())
     }
 
-    pub fn begin_dial(&mut self, node: EndpointId) {
+    pub fn begin_dial(&mut self, node: Id) {
         if self.candidates.contains(&node)
             && node != self.source
             && !self.requested.contains(&node)
@@ -216,18 +215,18 @@ impl Query {
         }
     }
 
-    pub fn dial_succeeded(&mut self, node: EndpointId) {
+    pub fn dial_succeeded(&mut self, node: Id) {
         self.dialing.remove(&node);
     }
 
-    pub fn dial_failed(&mut self, node: EndpointId) {
+    pub fn dial_failed(&mut self, node: Id) {
         if self.dialing.remove(&node) {
             self.mark_failed(node);
         }
     }
 
     /// Mark a known candidate unusable for this query.
-    pub fn mark_failed(&mut self, node: EndpointId) {
+    pub fn mark_failed(&mut self, node: Id) {
         if node == self.source || self.requested.contains(&node) {
             return;
         }
@@ -235,7 +234,7 @@ impl Query {
         self.failed.insert(node);
     }
 
-    pub fn start_request(&mut self, request: RequestId, node: EndpointId) {
+    pub fn start_request(&mut self, request: RequestId, node: Id) {
         assert!(node != self.source, "query source is never requested");
         assert!(
             self.candidates.contains(&node),
@@ -258,7 +257,7 @@ impl Query {
         self.in_flight.insert(request, node);
     }
 
-    pub fn in_flight_peer(&self, request: RequestId) -> Option<EndpointId> {
+    pub fn in_flight_peer(&self, request: RequestId) -> Option<Id> {
         self.in_flight.get(&request).copied()
     }
 
@@ -266,9 +265,9 @@ impl Query {
     pub fn complete_request(
         &mut self,
         request: RequestId,
-        from: EndpointId,
-        contacts: &[EndpointId],
-    ) -> Result<EndpointId, QueryRequestError> {
+        from: Id,
+        contacts: &[Id],
+    ) -> Result<Id, QueryRequestError> {
         let Some(expected) = self.in_flight.get(&request).copied() else {
             return Err(QueryRequestError::NotInFlight);
         };
@@ -284,7 +283,7 @@ impl Query {
     }
 
     /// Fail an in-flight request after its deadline and return the peer.
-    pub fn timeout_request(&mut self, request: RequestId) -> Option<EndpointId> {
+    pub fn timeout_request(&mut self, request: RequestId) -> Option<Id> {
         let peer = self.in_flight.remove(&request)?;
         self.mark_failed(peer);
         Some(peer)
@@ -294,18 +293,18 @@ impl Query {
         self.in_flight.is_empty() && self.dialing.is_empty() && self.next_candidate().is_none()
     }
 
-    pub(crate) fn is_done_secure(&self, radius: Distance) -> bool {
+    pub(crate) fn is_done_secure(&self, radius: u128) -> bool {
         self.in_flight.is_empty()
             && self.dialing.is_empty()
             && self.secure_next_candidate(radius).is_none()
     }
 
-    fn distance(&self, node: EndpointId) -> Distance {
-        Target::from(node).distance_to(&self.target)
+    fn distance(&self, node: Id) -> u128 {
+        Id::from(node).distance_to(&self.target)
     }
 }
 
-fn sort_ranked(ranked: &mut [(Distance, EndpointId)]) {
+fn sort_ranked(ranked: &mut [(u128, Id)]) {
     ranked.sort_unstable_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
 }
 
@@ -314,12 +313,12 @@ mod tests {
     use super::*;
     use iroh_base::SecretKey;
 
-    fn identity(seed: u8) -> EndpointId {
-        SecretKey::from_bytes(&[seed; 32]).public()
+    fn identity(seed: u8) -> Id {
+        SecretKey::from_bytes(&[seed; 32]).public().into()
     }
 
-    fn query(source: EndpointId, target: EndpointId) -> Query {
-        Query::new(source, Target::from(target), 3, 2)
+    fn query(source: Id, target: Id) -> Query {
+        Query::new(source, Id::from(target), 3, 2)
     }
 
     #[test]
@@ -335,7 +334,7 @@ mod tests {
     #[test]
     fn closest_k_includes_source_and_ranks_by_distance() {
         let nodes: Vec<_> = (1..=6).map(identity).collect();
-        let mut query = Query::new(nodes[0], Target::from(nodes[5]), 3, 2);
+        let mut query = Query::new(nodes[0], Id::from(nodes[5]), 3, 2);
         for node in &nodes[1..] {
             query.add_candidate(*node);
         }
@@ -383,7 +382,7 @@ mod tests {
         let target = identity(10);
         let near = identity(2);
         let next = identity(3);
-        let mut query = Query::new(source, Target::from(target), 2, 1);
+        let mut query = Query::new(source, Id::from(target), 2, 1);
         query.add_candidate(near);
         query.add_candidate(next);
         assert_eq!(query.next_candidate(), Some(near));
@@ -399,7 +398,7 @@ mod tests {
     fn query_never_requests_beyond_the_closest_k_frontier() {
         let nodes: Vec<_> = (1..=12).map(identity).collect();
         let source = nodes[0];
-        let target = Target::from(nodes[1]);
+        let target = Id::from(nodes[1]);
         let mut query = Query::new(source, target, 2, 4);
         for node in &nodes[1..] {
             query.add_candidate(*node);
@@ -432,7 +431,7 @@ mod tests {
     fn timeout_fails_the_peer_and_frees_the_slot() {
         let source = identity(1);
         let peer = identity(2);
-        let mut query = Query::new(source, Target::from(identity(3)), 1, 1);
+        let mut query = Query::new(source, Id::from(identity(3)), 1, 1);
         query.add_candidate(peer);
         query.start_request(RequestId::new(1), peer);
         assert_eq!(query.timeout_request(RequestId::new(1)), Some(peer));

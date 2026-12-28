@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 
 use serde::{Deserialize, Serialize};
 
-use super::id::Distance;
+use super::distance::{MAX_DISTANCE, distance_fraction, distance_from_fraction};
 
 /// Maximum number of recent samples retained by the estimator.
 const SAMPLE_WINDOW: usize = 32;
@@ -21,18 +21,18 @@ const STD_DEV_EXPONENT: f64 = -0.529;
 /// so isolated poisoned samples do not blow up the displayed size.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct DhtSizeEstimator {
-    samples: VecDeque<Distance>,
+    samples: VecDeque<u128>,
 }
 
 impl DhtSizeEstimator {
-    pub(crate) fn observe(&mut self, distances: &[Distance], k: usize) {
+    pub(crate) fn observe(&mut self, distances: &[u128], k: usize) {
         let count = distances.len();
         if count == 0 || k == 0 || count < k {
             return;
         }
         let mut weighted = 0.0;
         for (index, distance) in distances.iter().enumerate() {
-            weighted += (index + 1) as f64 * distance.fraction();
+            weighted += (index + 1) as f64 * distance_fraction(*distance);
         }
         // For m samples, the least-squares estimate of N + 1 is
         // C * keyspace / sum(i * d_i), so E[D_k] = k * sum(i * d_i) / C.
@@ -42,7 +42,7 @@ impl DhtSizeEstimator {
         if !radius.is_finite() || radius <= 0.0 {
             return;
         }
-        self.samples.push_back(Distance::from_fraction(radius));
+        self.samples.push_back(distance_from_fraction(radius));
         if self.samples.len() > SAMPLE_WINDOW {
             self.samples.pop_front();
         }
@@ -52,11 +52,15 @@ impl DhtSizeEstimator {
         self.samples.is_empty()
     }
 
-    pub(crate) fn estimated_radius(&self) -> Distance {
-        let mut radii: Vec<f64> = self.samples.iter().map(Distance::fraction).collect();
+    pub(crate) fn estimated_radius(&self) -> u128 {
+        let mut radii: Vec<f64> = self
+            .samples
+            .iter()
+            .map(|sample| distance_fraction(*sample))
+            .collect();
         median(&mut radii)
-            .map(Distance::from_fraction)
-            .unwrap_or(Distance::MAX)
+            .map(distance_from_fraction)
+            .unwrap_or(MAX_DISTANCE)
     }
 
     /// Robust estimate of the uniformly distributed background DHT size.
@@ -86,7 +90,7 @@ impl DhtSizeEstimator {
             .samples
             .iter()
             .filter_map(|sample| {
-                let fraction = sample.fraction();
+                let fraction = distance_fraction(*sample);
                 if !fraction.is_finite() || fraction <= 0.0 {
                     return None;
                 }
@@ -118,10 +122,8 @@ fn median(values: &mut [f64]) -> Option<f64> {
 mod tests {
     use super::*;
 
-    fn distance(byte: u8) -> Distance {
-        let mut bytes = [0u8; 32];
-        bytes[0] = byte;
-        Distance::from_bytes(bytes)
+    fn distance(byte: u8) -> u128 {
+        u128::from(byte) << 120
     }
 
     #[test]
@@ -140,9 +142,9 @@ mod tests {
     fn estimator_reports_median_dht_size() {
         let mut estimator = DhtSizeEstimator::default();
         let distances = [
-            Distance::from_fraction(0.025),
-            Distance::from_fraction(0.05),
-            Distance::from_fraction(0.075),
+            distance_from_fraction(0.025),
+            distance_from_fraction(0.05),
+            distance_from_fraction(0.075),
         ];
         estimator.observe(&distances, 3);
         let first = estimator.dht_size_estimate(3);
@@ -156,14 +158,14 @@ mod tests {
     fn dht_size_estimate_ignores_isolated_poisoned_samples() {
         let mut estimator = DhtSizeEstimator::default();
         let honest = [
-            Distance::from_fraction(0.025),
-            Distance::from_fraction(0.05),
-            Distance::from_fraction(0.075),
+            distance_from_fraction(0.025),
+            distance_from_fraction(0.05),
+            distance_from_fraction(0.075),
         ];
         let poisoned = [
-            Distance::from_fraction(0.000_001),
-            Distance::from_fraction(0.000_002),
-            Distance::from_fraction(0.000_003),
+            distance_from_fraction(0.000_001),
+            distance_from_fraction(0.000_002),
+            distance_from_fraction(0.000_003),
         ];
         estimator.observe(&honest, 3);
         estimator.observe(&honest, 3);
@@ -177,14 +179,14 @@ mod tests {
     fn dht_size_estimate_does_not_inherit_secure_radius_bias() {
         let mut estimator = DhtSizeEstimator::default();
         let tiny_network = [
-            Distance::from_fraction(0.15),
-            Distance::from_fraction(0.18),
-            Distance::from_fraction(0.20),
+            distance_from_fraction(0.15),
+            distance_from_fraction(0.18),
+            distance_from_fraction(0.20),
         ];
         let honest = [
-            Distance::from_fraction(0.025),
-            Distance::from_fraction(0.05),
-            Distance::from_fraction(0.075),
+            distance_from_fraction(0.025),
+            distance_from_fraction(0.05),
+            distance_from_fraction(0.075),
         ];
         estimator.observe(&tiny_network, 3);
         estimator.observe(&honest, 3);

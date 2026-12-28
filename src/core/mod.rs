@@ -13,6 +13,7 @@
 
 pub(crate) mod closest_nodes;
 pub(crate) mod dht_size;
+pub(crate) mod distance;
 pub mod id;
 pub mod query;
 pub mod routing;
@@ -20,12 +21,12 @@ pub mod routing;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use iroh_base::{EndpointAddr, EndpointId};
+use iroh_base::EndpointAddr;
 use serde::{Deserialize, Serialize};
 
 use self::closest_nodes::select_secure;
 use self::dht_size::DhtSizeEstimator;
-use self::id::{Distance, Target};
+use self::id::{ID_LEN, Id};
 use self::query::{ClosestNode, Query};
 use self::routing::{
     BUCKET_COUNT, BUCKET_SIZE, RoutingChange, RoutingEntry, RoutingSnapshot, RoutingTable,
@@ -91,7 +92,7 @@ pub enum RequestKind {
     /// Ask a peer to confirm it is alive.
     Ping,
     /// Ask `peer` for up to K nodes near `target`.
-    FindNode { target: Target },
+    FindNode { target: Id },
 }
 
 /// Payload of one response.
@@ -151,7 +152,7 @@ pub enum Command {
     Connect { peer: EndpointAddr },
     /// Search for the closest nodes to an arbitrary target, starting from the
     /// node's current routing table.
-    FindNode { target: Target },
+    FindNode { target: Id },
     /// Join the network through the supplied seed contacts.
     ///
     /// The node searches toward its own ID, confirming each returned contact
@@ -273,44 +274,44 @@ pub enum Decision {
     Routing(RoutingChange),
     QueryStarted {
         query: QueryId,
-        target: Target,
+        target: Id,
         seeds: usize,
     },
     BucketRefreshStarted {
         bucket: u8,
         query: QueryId,
-        target: Target,
+        target: Id,
     },
     RequestStarted {
         request: RequestId,
-        peer: EndpointId,
+        peer: Id,
         kind: RequestKind,
     },
     RequestAnswered {
         request: RequestId,
-        from: EndpointId,
+        from: Id,
         kind: RequestKind,
         contacts: usize,
     },
     RequestCompleted {
         request: RequestId,
-        from: EndpointId,
+        from: Id,
         kind: RequestKind,
         contacts: usize,
     },
     RequestTimedOut {
         query: Option<QueryId>,
         request: RequestId,
-        peer: EndpointId,
+        peer: Id,
     },
     RequestIgnored {
         request: RequestId,
-        from: EndpointId,
+        from: Id,
         reason: RequestIgnoreReason,
     },
     QueryCompleted {
         query: QueryId,
-        target: Target,
+        target: Id,
         closest: Vec<ClosestNode>,
     },
     StaleObservationIgnored {
@@ -380,7 +381,7 @@ enum RequestOwner {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct PendingRequest {
-    peer: EndpointId,
+    peer: Id,
     kind: RequestKind,
     owner: RequestOwner,
 }
@@ -395,14 +396,14 @@ enum TimerPurpose {
 /// liveness probe. Only one pending candidate is retained per bucket.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct PendingReplacement {
-    candidate: EndpointId,
-    victim: EndpointId,
+    candidate: Id,
+    victim: Id,
 }
 
 /// Serializable point-in-time view of a core for trace inspection.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoreSnapshot {
-    pub identity: EndpointId,
+    pub identity: Id,
     pub revision: u64,
     pub alpha: usize,
     pub dials: Vec<DialSnapshot>,
@@ -411,7 +412,7 @@ pub struct CoreSnapshot {
     pub queries: Vec<QuerySnapshot>,
     /// Conservative secure-selection radius E[D_k], when the size estimator
     /// has trusted observations from enough distinct targets.
-    pub secure_radius: Option<Distance>,
+    pub secure_radius: Option<u128>,
     /// Robust median DHT size estimate from observed lookup distances.
     pub dht_size_estimate: Option<u64>,
     /// Relative standard deviation of the DHT size estimate in basis points.
@@ -435,19 +436,19 @@ pub struct SessionSnapshot {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuerySnapshot {
     pub query: QueryId,
-    pub target: Target,
-    pub candidates: Vec<EndpointId>,
-    pub requested: Vec<EndpointId>,
+    pub target: Id,
+    pub candidates: Vec<Id>,
+    pub requested: Vec<Id>,
     pub in_flight: Vec<RequestId>,
-    pub in_flight_peers: Vec<EndpointId>,
-    pub failed: Vec<EndpointId>,
-    pub dialing: Vec<EndpointId>,
+    pub in_flight_peers: Vec<Id>,
+    pub failed: Vec<Id>,
+    pub dialing: Vec<Id>,
 }
 
 /// Per-node protocol state.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Core {
-    identity: EndpointId,
+    identity: Id,
     connect_timeout: Duration,
     request_timeout: Duration,
     maintenance: MaintenanceConfig,
@@ -462,12 +463,12 @@ pub struct Core {
     request_timers: BTreeMap<RequestId, TimerId>,
     requests: BTreeMap<RequestId, PendingRequest>,
     sessions: BTreeMap<SessionId, Session>,
-    sessions_by_peer: BTreeMap<EndpointId, SessionId>,
+    sessions_by_peer: BTreeMap<Id, SessionId>,
     /// Transport hints keyed by node ID. Membership here is not routing or
     /// trust admission.
-    contacts: BTreeMap<EndpointId, EndpointAddr>,
+    contacts: BTreeMap<Id, EndpointAddr>,
     /// Seed identities retained for automatic re-bootstrap.
-    bootstrap: Vec<EndpointId>,
+    bootstrap: Vec<Id>,
     last_refresh: Duration,
     last_ping: Duration,
     /// Last time each non-empty bucket was refreshed or changed by an
@@ -479,7 +480,7 @@ pub struct Core {
     /// Monotonic entropy counter for deterministic bucket-refresh targets.
     refresh_nonce: u64,
     routing: RoutingTable,
-    failures: BTreeMap<EndpointId, u32>,
+    failures: BTreeMap<Id, u32>,
     /// Bounded one-candidate-per-bucket replacement state for full buckets.
     pending_replacements: BTreeMap<u8, PendingReplacement>,
     alpha: usize,
@@ -488,7 +489,7 @@ pub struct Core {
 }
 
 impl Core {
-    pub fn new(identity: EndpointId, connect_timeout: Duration) -> Self {
+    pub fn new(identity: Id, connect_timeout: Duration) -> Self {
         Self::with_config(
             identity,
             connect_timeout,
@@ -501,7 +502,7 @@ impl Core {
     /// Create a core with explicit query limits, timeouts, and maintenance
     /// intervals.
     pub fn with_maintenance(
-        identity: EndpointId,
+        identity: Id,
         connect_timeout: Duration,
         request_timeout: Duration,
         k: usize,
@@ -550,7 +551,7 @@ impl Core {
 
     #[cfg(test)]
     pub(crate) fn with_params(
-        identity: EndpointId,
+        identity: Id,
         connect_timeout: Duration,
         k: usize,
         alpha: usize,
@@ -559,7 +560,7 @@ impl Core {
     }
 
     pub(crate) fn with_config(
-        identity: EndpointId,
+        identity: Id,
         connect_timeout: Duration,
         request_timeout: Duration,
         k: usize,
@@ -575,7 +576,7 @@ impl Core {
         )
     }
 
-    pub fn identity(&self) -> EndpointId {
+    pub fn identity(&self) -> Id {
         self.identity
     }
 
@@ -587,7 +588,7 @@ impl Core {
         !self.queries.is_empty()
     }
 
-    pub(crate) fn query_selection_radius(&self) -> Distance {
+    pub(crate) fn query_selection_radius(&self) -> u128 {
         self.size_estimator.estimated_radius()
     }
 
@@ -610,11 +611,11 @@ impl Core {
         (no_self, one_per_peer)
     }
 
-    pub(crate) fn retain_routes(&mut self, keep: impl FnMut(EndpointId) -> bool) {
+    pub(crate) fn retain_routes(&mut self, keep: impl FnMut(Id) -> bool) {
         self.routing.retain_entries(keep);
     }
 
-    pub fn contact(&self, id: EndpointId) -> Option<&EndpointAddr> {
+    pub fn contact(&self, id: Id) -> Option<&EndpointAddr> {
         self.contacts.get(&id)
     }
 
@@ -720,19 +721,20 @@ impl Core {
                 self.start_query(target, initial, outcome);
             }
             Command::Bootstrap { seeds } => {
-                let target = Target::from(self.identity);
+                let target = Id::from(self.identity);
                 let mut initial = Vec::new();
                 let mut bootstrap = Vec::new();
                 for seed in seeds {
-                    if seed.id == self.identity {
+                    let seed_id: Id = seed.id.into();
+                    if seed_id == self.identity {
                         continue;
                     }
-                    self.contacts.entry(seed.id).or_insert_with(|| seed.clone());
-                    if !bootstrap.contains(&seed.id) {
-                        bootstrap.push(seed.id);
+                    self.contacts.entry(seed_id).or_insert_with(|| seed.clone());
+                    if !bootstrap.contains(&seed_id) {
+                        bootstrap.push(seed_id);
                     }
-                    if !initial.contains(&seed.id) {
-                        initial.push(seed.id);
+                    if !initial.contains(&seed_id) {
+                        initial.push(seed_id);
                     }
                 }
                 self.bootstrap = bootstrap;
@@ -775,7 +777,7 @@ impl Core {
 
         for bucket in due {
             let target = self.next_bucket_refresh_target(bucket);
-            let initial: Vec<EndpointId> = self
+            let initial: Vec<Id> = self
                 .routing
                 .closest(&target, self.routing.k())
                 .into_iter()
@@ -795,20 +797,19 @@ impl Core {
         }
     }
 
-    fn next_bucket_refresh_target(&mut self, bucket: u8) -> Target {
+    fn next_bucket_refresh_target(&mut self, bucket: u8) -> Id {
         let mut hasher = blake3::Hasher::new();
         hasher.update(self.identity.as_bytes());
         hasher.update(&[bucket]);
         hasher.update(&self.refresh_nonce.to_le_bytes());
         let digest = hasher.finalize();
         let material = *digest.as_bytes();
-        let subtract = material[0] & 1 != 0;
         self.refresh_nonce = self.refresh_nonce.wrapping_add(1);
-        Target::in_ring_bucket(&Target::from(self.identity), bucket, &material, subtract)
+        in_ring_bucket(&Id::from(self.identity), bucket, &material)
     }
 
     fn ping_and_purge(&mut self, at: Duration, outcome: &mut Outcome) {
-        let probes: Vec<EndpointId> = self
+        let probes: Vec<Id> = self
             .routing
             .entries()
             .filter(|entry| at.saturating_sub(entry.last_seen()) > self.maintenance.ping_backoff)
@@ -830,7 +831,7 @@ impl Core {
         }
     }
 
-    fn start_probe(&mut self, node: EndpointId, at: Duration, outcome: &mut Outcome) {
+    fn start_probe(&mut self, node: Id, at: Duration, outcome: &mut Outcome) {
         let Some(peer) = self.contacts.get(&node).cloned() else {
             return;
         };
@@ -864,12 +865,12 @@ impl Core {
     }
 
     fn populate(&mut self, outcome: &mut Outcome) {
-        let target = Target::from(self.identity);
+        let target = Id::from(self.identity);
         if self.queries.values().any(|query| query.target() == target) {
             return;
         }
 
-        let mut initial: Vec<EndpointId> = self.routing.ids().collect();
+        let mut initial: Vec<Id> = self.routing.ids().collect();
         if initial.is_empty() || initial.len() < self.bootstrap.len() {
             for &seed in &self.bootstrap {
                 if !initial.contains(&seed) {
@@ -886,17 +887,17 @@ impl Core {
 
     fn start_query(
         &mut self,
-        target: Target,
-        initial: Vec<EndpointId>,
+        target: Id,
+        initial: Vec<Id>,
         outcome: &mut Outcome,
     ) -> QueryId {
         let query_id = self.allocate_query();
         let mut query = Query::new(self.identity, target, self.routing.k(), self.alpha);
         if self.size_estimator.is_empty() && initial.len() >= self.routing.k() {
-            let mut distances: Vec<Distance> = initial
+            let mut distances: Vec<u128> = initial
                 .iter()
                 .filter(|node| **node != self.identity)
-                .map(|node| Target::from(*node).distance_to(&target))
+                .map(|node| Id::from(*node).distance_to(&target))
                 .collect();
             distances.sort_unstable();
             distances.truncate(self.routing.k());
@@ -935,7 +936,7 @@ impl Core {
                     outcome.effects.push(Effect::CancelTimer {
                         timer: pending.timeout_timer,
                     });
-                    self.dial_succeeded_queries(pending.peer.id);
+                    self.dial_succeeded_queries(pending.peer.id.into());
                     self.establish_session(at, pending.peer, SessionOrigin::Outbound, outcome);
                 }
                 DialResult::Failed => {
@@ -953,11 +954,11 @@ impl Core {
                     // Another dial, an inbound session, or a query retry may
                     // already have connected this peer. A later failure of this
                     // particular dial must not fail queries or evict the peer.
-                    if self.has_session(pending.peer.id) {
-                        self.dial_succeeded_queries(pending.peer.id);
-                    } else if !self.has_pending_dial(pending.peer.id) {
-                        self.dial_failed_queries(pending.peer.id);
-                        self.note_peer_failure(pending.peer.id, at, outcome);
+                    if self.has_session(pending.peer.id.into()) {
+                        self.dial_succeeded_queries(pending.peer.id.into());
+                    } else if !self.has_pending_dial(pending.peer.id.into()) {
+                        self.dial_failed_queries(pending.peer.id.into());
+                        self.note_peer_failure(pending.peer.id.into(), at, outcome);
                     }
                     outcome.decisions.push(Decision::DialFailed {
                         dial,
@@ -973,10 +974,10 @@ impl Core {
                 from,
                 kind,
             } => {
-                if !self.has_session(from.id) {
+                if !self.has_session(from.id.into()) {
                     outcome.decisions.push(Decision::RequestIgnored {
                         request,
-                        from: from.id,
+                        from: from.id.into(),
                         reason: RequestIgnoreReason::NoConfirmedSession,
                     });
                     return;
@@ -986,7 +987,7 @@ impl Core {
                 let (response, contacts) = match &kind {
                     RequestKind::Ping => (ResponseKind::Ping, 0),
                     RequestKind::FindNode { target } => {
-                        let contacts = self.answer_contacts(target, from.id);
+                        let contacts = self.answer_contacts(target, from.id.into());
                         let count = contacts.len();
                         (ResponseKind::FindNode { contacts }, count)
                     }
@@ -998,12 +999,12 @@ impl Core {
                 });
                 outcome.decisions.push(Decision::RequestAnswered {
                     request,
-                    from: from.id,
+                    from: from.id.into(),
                     kind,
                     contacts,
                 });
-                self.note_peer_success(from.id);
-                self.offer_routed_node(from.id, at, outcome);
+                self.note_peer_success(from.id.into());
+                self.offer_routed_node(from.id.into(), at, outcome);
             }
             Observation::ResponseReceived {
                 request,
@@ -1028,11 +1029,11 @@ impl Core {
                             });
                             return;
                         };
-                        if self.has_session(pending.peer.id) {
-                            self.dial_succeeded_queries(pending.peer.id);
-                        } else if !self.has_pending_dial(pending.peer.id) {
-                            self.dial_failed_queries(pending.peer.id);
-                            self.note_peer_failure(pending.peer.id, at, outcome);
+                        if self.has_session(pending.peer.id.into()) {
+                            self.dial_succeeded_queries(pending.peer.id.into());
+                        } else if !self.has_pending_dial(pending.peer.id.into()) {
+                            self.dial_failed_queries(pending.peer.id.into());
+                            self.note_peer_failure(pending.peer.id.into(), at, outcome);
                         }
                         outcome.effects.push(Effect::CancelDial { dial });
                         outcome.decisions.push(Decision::DialTimedOut {
@@ -1085,10 +1086,10 @@ impl Core {
         response: ResponseKind,
         outcome: &mut Outcome,
     ) {
-        if !self.has_session(from.id) {
+        if !self.has_session(from.id.into()) {
             outcome.decisions.push(Decision::RequestIgnored {
                 request,
-                from: from.id,
+                from: from.id.into(),
                 reason: RequestIgnoreReason::NoConfirmedSession,
             });
             return;
@@ -1097,18 +1098,18 @@ impl Core {
         let Some(pending) = self.requests.get(&request) else {
             outcome.decisions.push(Decision::RequestIgnored {
                 request,
-                from: from.id,
+                from: from.id.into(),
                 reason: RequestIgnoreReason::NotInFlight,
             });
             return;
         };
-        if pending.peer != from.id {
+        if pending.peer != Id::from(from.id) {
             // Do not remove the real in-flight request. Otherwise an unrelated
             // peer could guess a sequential ID and cancel a request to someone
             // else simply by sending a mismatched response.
             outcome.decisions.push(Decision::RequestIgnored {
                 request,
-                from: from.id,
+                from: from.id.into(),
                 reason: RequestIgnoreReason::PeerMismatch,
             });
             return;
@@ -1116,7 +1117,7 @@ impl Core {
         if !response_matches(&pending.kind, &response) {
             outcome.decisions.push(Decision::RequestIgnored {
                 request,
-                from: from.id,
+                from: from.id.into(),
                 reason: RequestIgnoreReason::KindMismatch,
             });
             return;
@@ -1136,11 +1137,12 @@ impl Core {
                 let count = contacts.len();
                 let mut discovered = Vec::with_capacity(count);
                 for peer in contacts {
-                    if peer.id == self.identity {
+                    let peer_id: Id = peer.id.into();
+                    if peer_id == self.identity {
                         continue;
                     }
-                    self.contacts.entry(peer.id).or_insert_with(|| peer.clone());
-                    discovered.push(peer.id);
+                    self.contacts.entry(peer_id).or_insert_with(|| peer.clone());
+                    discovered.push(peer_id);
                 }
                 let RequestOwner::Query(query_id) = pending.owner else {
                     debug_assert!(false, "only queries receive FindNode responses");
@@ -1172,8 +1174,9 @@ impl Core {
         origin: SessionOrigin,
         outcome: &mut Outcome,
     ) {
-        self.contacts.insert(peer.id, peer.clone());
-        if let Some(&session) = self.sessions_by_peer.get(&peer.id) {
+        let peer_id: Id = peer.id.into();
+        self.contacts.insert(peer_id, peer.clone());
+        if let Some(&session) = self.sessions_by_peer.get(&peer_id) {
             let existing = self
                 .sessions
                 .get_mut(&session)
@@ -1186,8 +1189,8 @@ impl Core {
                 peer: peer.clone(),
                 origin,
             });
-            self.note_peer_success(peer.id);
-            self.offer_routed_node(peer.id, at, outcome);
+            self.note_peer_success(peer_id);
+            self.offer_routed_node(peer_id, at, outcome);
             return;
         }
 
@@ -1200,15 +1203,15 @@ impl Core {
                 origin,
             },
         );
-        self.sessions_by_peer.insert(peer.id, session);
+        self.sessions_by_peer.insert(peer_id, session);
         outcome.decisions.push(Decision::SessionEstablished {
             session,
             peer: peer.clone(),
             origin,
         });
 
-        self.note_peer_success(peer.id);
-        self.offer_routed_node(peer.id, at, outcome);
+        self.note_peer_success(peer_id);
+        self.offer_routed_node(peer_id, at, outcome);
     }
 
     fn begin_dial(&mut self, peer: EndpointAddr, at: Duration, outcome: &mut Outcome) {
@@ -1251,8 +1254,8 @@ impl Core {
                     .remove(&query_id)
                     .expect("query was observed just above");
                 let closest = query.secure_closest(radius);
-                let self_target = query.target() == Target::from(self.identity);
-                let distances: Vec<Distance> = query
+                let self_target = query.target() == Id::from(self.identity);
+                let distances: Vec<u128> = query
                     .closest()
                     .into_iter()
                     .filter(|node| !(self_target && node.id == self.identity))
@@ -1345,7 +1348,7 @@ impl Core {
         }
     }
 
-    fn answer_contacts(&self, target: &Target, requester: EndpointId) -> Vec<EndpointAddr> {
+    fn answer_contacts(&self, target: &Id, requester: Id) -> Vec<EndpointAddr> {
         // Exclude the requester before applying K, otherwise a requester that
         // ranks in the responder's closest K silently receives only K - 1
         // contacts even when more routed peers are available.
@@ -1353,7 +1356,7 @@ impl Core {
             self.routing
                 .entries()
                 .filter(|entry| entry.id() != requester)
-                .map(|entry| (Target::from(entry.id()).distance_to(target), entry.id())),
+                .map(|entry| (Id::from(entry.id()).distance_to(target), entry.id())),
             self.routing.k(),
             self.query_selection_radius(),
         )
@@ -1362,8 +1365,8 @@ impl Core {
         .collect()
     }
 
-    fn has_pending_dial(&self, id: EndpointId) -> bool {
-        self.dials.values().any(|pending| pending.peer.id == id)
+    fn has_pending_dial(&self, id: Id) -> bool {
+        self.dials.values().any(|pending| Id::from(pending.peer.id) == id)
     }
 
     /// Refresh the transport endpoint from a confirmed peer interaction.
@@ -1373,27 +1376,28 @@ impl Core {
     /// stored contact and session address in sync so later sends do not target
     /// an old address after transport migration.
     fn update_confirmed_peer(&mut self, peer: &EndpointAddr) {
-        self.contacts.insert(peer.id, peer.clone());
-        if let Some(&session_id) = self.sessions_by_peer.get(&peer.id)
+        let peer_id: Id = peer.id.into();
+        self.contacts.insert(peer_id, peer.clone());
+        if let Some(&session_id) = self.sessions_by_peer.get(&peer_id)
             && let Some(session) = self.sessions.get_mut(&session_id)
         {
             session.peer = peer.clone();
         }
     }
 
-    fn dial_succeeded_queries(&mut self, id: EndpointId) {
+    fn dial_succeeded_queries(&mut self, id: Id) {
         for query in self.queries.values_mut() {
             query.dial_succeeded(id);
         }
     }
 
-    fn dial_failed_queries(&mut self, id: EndpointId) {
+    fn dial_failed_queries(&mut self, id: Id) {
         for query in self.queries.values_mut() {
             query.dial_failed(id);
         }
     }
 
-    fn offer_routed_node(&mut self, id: EndpointId, at: Duration, outcome: &mut Outcome) {
+    fn offer_routed_node(&mut self, id: Id, at: Duration, outcome: &mut Outcome) {
         let change = self.routing.insert(id, at);
         match change {
             RoutingChange::BucketFull { id, bucket } => {
@@ -1406,7 +1410,7 @@ impl Core {
 
     fn queue_replacement(
         &mut self,
-        candidate: EndpointId,
+        candidate: Id,
         bucket: u8,
         at: Duration,
         outcome: &mut Outcome,
@@ -1425,7 +1429,7 @@ impl Core {
         }
     }
 
-    fn note_peer_success(&mut self, id: EndpointId) {
+    fn note_peer_success(&mut self, id: Id) {
         self.failures.remove(&id);
         // Any authenticated interaction proves this entry is alive, so a
         // pending replacement of it can be discarded.
@@ -1433,7 +1437,7 @@ impl Core {
             .retain(|_, pending| pending.victim != id);
     }
 
-    fn note_peer_failure(&mut self, id: EndpointId, at: Duration, outcome: &mut Outcome) {
+    fn note_peer_failure(&mut self, id: Id, at: Duration, outcome: &mut Outcome) {
         if self.routing.get(id).is_none() {
             return;
         }
@@ -1450,7 +1454,7 @@ impl Core {
         self.evict_route(id, at, outcome);
     }
 
-    fn evict_route(&mut self, id: EndpointId, at: Duration, outcome: &mut Outcome) {
+    fn evict_route(&mut self, id: Id, at: Duration, outcome: &mut Outcome) {
         let Some(bucket) = self.routing.bucket_index(id) else {
             return;
         };
@@ -1463,7 +1467,7 @@ impl Core {
 
     fn try_replace_pending_victim(
         &mut self,
-        victim: EndpointId,
+        victim: Id,
         at: Duration,
         outcome: &mut Outcome,
     ) -> bool {
@@ -1535,7 +1539,7 @@ impl Core {
         outcome.decisions.push(Decision::Routing(change));
     }
 
-    fn has_session(&self, id: EndpointId) -> bool {
+    fn has_session(&self, id: Id) -> bool {
         self.sessions_by_peer.contains_key(&id)
     }
 
@@ -1570,21 +1574,59 @@ impl Core {
     }
 }
 
+/// Construct a deterministic ID in the ring-distance bucket `bucket` relative
+/// to `local`.
+///
+/// The bucket begins at distance `2^(255 - bucket)` (or the antipode for bucket
+/// 0) and spans the same width again. `material` supplies the random value
+/// normalized into that interval, which is subtracted from `local`.
+fn in_ring_bucket(local: &Id, bucket: u8, material: &[u8; ID_LEN]) -> Id {
+    let mut offset = *material;
+    if bucket == 0 {
+        offset.fill(0);
+        offset[0] = 0x80;
+        return *local - Id::from_bytes(offset);
+    }
+
+    let byte_index = usize::from(bucket / 8);
+    let bit_index = bucket % 8;
+    offset[..byte_index].fill(0);
+    let leading_bit = 1u8 << (7 - bit_index);
+    offset[byte_index] = leading_bit | (offset[byte_index] & (leading_bit - 1));
+
+    *local - Id::from_bytes(offset)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use iroh_base::SecretKey;
 
+    #[test]
+    fn bucket_targets_land_in_requested_buckets() {
+        let local = Id::from_bytes([0x11; ID_LEN]);
+        let material = [0xa7; ID_LEN];
+        let table = RoutingTable::new(local);
+        for bucket in 0..=u8::MAX {
+            let target = in_ring_bucket(&local, bucket, &material);
+            assert_eq!(
+                table.bucket_index(target),
+                Some(usize::from(bucket)),
+                "bucket {bucket}"
+            );
+        }
+    }
+
     fn ms(value: u64) -> Duration {
         Duration::from_millis(value)
     }
 
-    fn identity(byte: u8) -> EndpointId {
-        SecretKey::from_bytes(&[byte; 32]).public()
+    fn identity(byte: u8) -> Id {
+        SecretKey::from_bytes(&[byte; 32]).public().into()
     }
 
     fn config_core(
-        identity: EndpointId,
+        identity: Id,
         connect_timeout: u64,
         request_timeout: u64,
         k: usize,
@@ -1593,12 +1635,12 @@ mod tests {
         Core::with_config(identity, ms(connect_timeout), ms(request_timeout), k, alpha)
     }
 
-    fn params_core(identity: EndpointId, connect_timeout: u64, k: usize, alpha: usize) -> Core {
+    fn params_core(identity: Id, connect_timeout: u64, k: usize, alpha: usize) -> Core {
         Core::with_params(identity, ms(connect_timeout), k, alpha)
     }
 
     fn maintenance_core(
-        identity: EndpointId,
+        identity: Id,
         connect_timeout: u64,
         request_timeout: u64,
         k: usize,
@@ -1616,7 +1658,7 @@ mod tests {
     }
 
     fn peer(byte: u8) -> EndpointAddr {
-        identity(byte).into()
+        EndpointAddr::new(identity(byte).into())
     }
 
     #[test]
@@ -1658,8 +1700,8 @@ mod tests {
         assert_eq!(
             outcome.decisions[1],
             Decision::Routing(RoutingChange::Inserted {
-                id: peer.id,
-                bucket: core.routing().bucket_index(peer.id).unwrap() as u8,
+                id: peer.id.into(),
+                bucket: core.routing().bucket_index(peer.id.into()).unwrap() as u8,
             })
         );
 
@@ -1668,7 +1710,7 @@ mod tests {
         assert_eq!(session.peer(), &peer);
         assert_eq!(session.established_at(), ms(120));
         assert_eq!(session.origin(), SessionOrigin::Outbound);
-        assert!(core.routing().get(peer.id).is_some());
+        assert!(core.routing().get(peer.id.into()).is_some());
 
         let outcome = core.step(
             ms(130),
@@ -1770,14 +1812,14 @@ mod tests {
         );
         assert!(matches!(
             outcome.decisions[1],
-            Decision::Routing(RoutingChange::Inserted { id, .. }) if id == peer.id
+            Decision::Routing(RoutingChange::Inserted { id, .. }) if id == Id::from(peer.id)
         ));
 
         let snapshot = core.snapshot();
         assert_eq!(snapshot.revision, 1);
         assert_eq!(snapshot.sessions.len(), 1);
         assert_eq!(snapshot.routing.node_count, 1);
-        assert_eq!(core.contact(peer.id), Some(&peer));
+        assert_eq!(core.contact(peer.id.into()), Some(&peer));
     }
 
     #[test]
@@ -1799,10 +1841,10 @@ mod tests {
             }),
         );
         let started_query = started.effects.iter().find_map(|effect| match effect {
-            Effect::SendRequest { request, to, .. } => Some((*request, to.id)),
+            Effect::SendRequest { request, to, .. } => Some((*request, Id::from(to.id))),
             _ => None,
         });
-        assert_eq!(started_query, Some((RequestId::new(1), provider.id)));
+        assert_eq!(started_query, Some((RequestId::new(1), Id::from(provider.id))));
         assert!(
             started
                 .effects
@@ -1821,8 +1863,8 @@ mod tests {
             }),
         );
 
-        assert_eq!(core.contact(candidate.id), Some(&candidate));
-        assert!(core.routing().get(candidate.id).is_none());
+        assert_eq!(core.contact(candidate.id.into()), Some(&candidate));
+        assert!(core.routing().get(candidate.id.into()).is_none());
         assert!(bootstrap_query.effects.iter().any(|effect| matches!(
             effect,
             Effect::Dial { peer, .. } if peer.id == candidate.id
@@ -1832,9 +1874,9 @@ mod tests {
                 .decisions
                 .contains(&Decision::RequestCompleted {
                     request: RequestId::new(1),
-                    from: provider.id,
+                    from: provider.id.into(),
                     kind: RequestKind::FindNode {
-                        target: Target::from(identity(0x01)),
+                        target: Id::from(identity(0x01)),
                     },
                     contacts: 1,
                 })
@@ -1893,9 +1935,9 @@ mod tests {
         );
         assert!(real.decisions.contains(&Decision::RequestCompleted {
             request: RequestId::new(1),
-            from: provider.id,
+            from: provider.id.into(),
             kind: RequestKind::FindNode {
-                target: Target::from(identity(0x01)),
+                target: Id::from(identity(0x01)),
             },
             contacts: 0,
         }));
@@ -1919,11 +1961,11 @@ mod tests {
                 seeds: peers.clone(),
             }),
         );
-        let sent: Vec<(RequestId, EndpointId)> = started
+        let sent: Vec<(RequestId, Id)> = started
             .effects
             .iter()
             .filter_map(|effect| match effect {
-                Effect::SendRequest { request, to, .. } => Some((*request, to.id)),
+                Effect::SendRequest { request, to, .. } => Some((*request, Id::from(to.id))),
                 _ => None,
             })
             .collect();
@@ -1935,7 +1977,7 @@ mod tests {
             ms(2),
             Input::Observation(Observation::ResponseReceived {
                 request,
-                from: EndpointAddr::new(from),
+                from: EndpointAddr::new(from.into()),
                 kind: ResponseKind::FindNode { contacts: vec![] },
             }),
         );
@@ -1943,7 +1985,7 @@ mod tests {
             .effects
             .iter()
             .filter_map(|effect| match effect {
-                Effect::SendRequest { request, to, .. } => Some((*request, to.id)),
+                Effect::SendRequest { request, to, .. } => Some((*request, Id::from(to.id))),
                 _ => None,
             })
             .collect();
@@ -1965,19 +2007,19 @@ mod tests {
         let started = core.step(
             ms(1),
             Input::Command(Command::FindNode {
-                target: Target::from(target_peer),
+                target: Id::from(target_peer),
             }),
         );
         assert!(started.decisions.iter().any(|decision| matches!(
             decision,
             Decision::QueryStarted { target, seeds: 1, .. }
-                if *target == Target::from(target_peer)
+                if *target == Id::from(target_peer)
         )));
         let request = started
             .effects
             .iter()
             .find_map(|effect| match effect {
-                Effect::SendRequest { request, to, .. } if to.id == target_peer => Some(*request),
+                Effect::SendRequest { request, to, .. } if Id::from(to.id) == target_peer => Some(*request),
                 _ => None,
             })
             .expect("target peer should be requested");
@@ -2020,13 +2062,13 @@ mod tests {
         let first = core.step(
             ms(1),
             Input::Command(Command::FindNode {
-                target: Target::from(provider.id),
+                target: Id::from(provider.id),
             }),
         );
         let second = core.step(
             ms(2),
             Input::Command(Command::FindNode {
-                target: Target::from(provider.id),
+                target: Id::from(provider.id),
             }),
         );
         let first_query = first
@@ -2088,7 +2130,7 @@ mod tests {
         let started = core.step(
             ms(1),
             Input::Command(Command::FindNode {
-                target: Target::from(near.id),
+                target: Id::from(near.id),
             }),
         );
         let first_query = started
@@ -2109,7 +2151,7 @@ mod tests {
             Decision::RequestTimedOut { query, request, peer }
                 if *query == Some(QueryId::new(1))
                     && *request == first_query
-                    && *peer == near.id
+                    && *peer == Id::from(near.id)
         )));
         let second_query = timed_out
             .effects
@@ -2136,8 +2178,8 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        assert!(closest.iter().any(|entry| entry.id == next.id));
-        assert!(closest.iter().all(|entry| entry.id != near.id));
+        assert!(closest.iter().any(|entry| entry.id == Id::from(next.id)));
+        assert!(closest.iter().all(|entry| entry.id != Id::from(near.id)));
         assert!(closest.iter().any(|entry| entry.id == source));
     }
 
@@ -2150,13 +2192,13 @@ mod tests {
             ms(0),
             Input::Observation(Observation::InboundSessionConfirmed { peer: peer.clone() }),
         );
-        assert!(core.routing().get(peer.id).is_some());
+        assert!(core.routing().get(peer.id.into()).is_some());
 
         for (start, timer) in [(ms(1), TimerId(1)), (ms(7), TimerId(2))] {
             core.step(
                 start,
                 Input::Command(Command::FindNode {
-                    target: Target::from(peer.id),
+                    target: Id::from(peer.id),
                 }),
             );
             let outcome = core.step(
@@ -2170,12 +2212,12 @@ mod tests {
                     .any(|decision| matches!(decision, Decision::RequestTimedOut { .. }))
             );
             if start == ms(1) {
-                assert!(core.routing().get(peer.id).is_some());
+                assert!(core.routing().get(peer.id.into()).is_some());
             } else {
-                assert!(core.routing().get(peer.id).is_none());
+                assert!(core.routing().get(peer.id.into()).is_none());
                 assert!(outcome.decisions.iter().any(|decision| matches!(
                     decision,
-                    Decision::Routing(RoutingChange::Removed { id, .. }) if *id == peer.id
+                    Decision::Routing(RoutingChange::Removed { id, .. }) if *id == Id::from(peer.id)
                 )));
             }
         }
@@ -2183,7 +2225,7 @@ mod tests {
         let outcome = core.step(
             ms(13),
             Input::Command(Command::FindNode {
-                target: Target::from(peer.id),
+                target: Id::from(peer.id),
             }),
         );
         assert!(outcome.effects.is_empty());
@@ -2200,7 +2242,7 @@ mod tests {
         let outcome = core.step(
             ms(0),
             Input::Command(Command::FindNode {
-                target: Target::from(identity(0x02)),
+                target: Id::from(identity(0x02)),
             }),
         );
         assert!(outcome.effects.is_empty());
@@ -2257,7 +2299,7 @@ mod tests {
             .expect("maintenance should send a ping request");
         assert!(pinged.decisions.contains(&Decision::RequestStarted {
             request: ping_request,
-            peer: remote.id,
+            peer: remote.id.into(),
             kind: RequestKind::Ping,
         }));
 
@@ -2271,11 +2313,11 @@ mod tests {
         );
         assert!(answered.decisions.contains(&Decision::RequestCompleted {
             request: RequestId::new(1),
-            from: remote.id,
+            from: remote.id.into(),
             kind: RequestKind::Ping,
             contacts: 0,
         }));
-        assert_eq!(core.routing().get(remote.id).unwrap().last_seen(), ms(6));
+        assert_eq!(core.routing().get(remote.id.into()).unwrap().last_seen(), ms(6));
 
         let inbound = core.step(
             ms(7),
@@ -2292,11 +2334,11 @@ mod tests {
         }));
         assert!(inbound.decisions.contains(&Decision::RequestAnswered {
             request: RequestId::new(9),
-            from: remote.id,
+            from: remote.id.into(),
             kind: RequestKind::Ping,
             contacts: 0,
         }));
-        assert_eq!(core.routing().get(remote.id).unwrap().last_seen(), ms(7));
+        assert_eq!(core.routing().get(remote.id.into()).unwrap().last_seen(), ms(7));
     }
 
     #[test]
@@ -2318,10 +2360,10 @@ mod tests {
                 peer,
                 kind: RequestKind::Ping,
                 ..
-            } if *peer == stale.id
+            } if *peer == Id::from(stale.id)
         )));
-        assert!(!probed.routing_removed(stale.id));
-        assert!(core.routing().get(stale.id).is_some());
+        assert!(!probed.routing_removed(stale.id.into()));
+        assert!(core.routing().get(stale.id.into()).is_some());
         let ping_request = probed
             .effects
             .iter()
@@ -2342,9 +2384,9 @@ mod tests {
                 kind: ResponseKind::Ping,
             }),
         );
-        assert!(core.routing().get(stale.id).is_some());
-        assert_eq!(core.routing().get(stale.id).unwrap().last_seen(), ms(12));
-        assert!(!answered.routing_removed(stale.id));
+        assert!(core.routing().get(stale.id.into()).is_some());
+        assert_eq!(core.routing().get(stale.id.into()).unwrap().last_seen(), ms(12));
+        assert!(!answered.routing_removed(stale.id.into()));
 
         let remote = peer(0x03);
         let mut core = maintenance_core(source, 10, 10, 8, 3, maintenance(1000, 5, 1000, 0));
@@ -2372,9 +2414,9 @@ mod tests {
                 query: None,
                 request,
                 peer,
-            } if *request == RequestId::new(1) && *peer == remote.id
+            } if *request == RequestId::new(1) && *peer == Id::from(remote.id)
         )));
-        assert!(core.routing().get(remote.id).is_some());
+        assert!(core.routing().get(remote.id.into()).is_some());
 
         let pinged_again = core.step(ms(16), Input::Command(Command::Maintain));
         let second_request = pinged_again
@@ -2400,21 +2442,21 @@ mod tests {
                 query: None,
                 request,
                 peer,
-            } if *request == second_request && *peer == remote.id
+            } if *request == second_request && *peer == Id::from(remote.id)
         )));
-        assert!(core.routing().get(remote.id).is_none());
+        assert!(core.routing().get(remote.id.into()).is_none());
         assert!(second_timeout.decisions.iter().any(|decision| matches!(
             decision,
-            Decision::Routing(RoutingChange::Removed { id, .. }) if *id == remote.id
+            Decision::Routing(RoutingChange::Removed { id, .. }) if *id == Id::from(remote.id)
         )));
     }
 
     trait OutcomeExt {
-        fn routing_removed(&self, id: EndpointId) -> bool;
+        fn routing_removed(&self, id: Id) -> bool;
     }
 
     impl OutcomeExt for Outcome {
-        fn routing_removed(&self, id: EndpointId) -> bool {
+        fn routing_removed(&self, id: Id) -> bool {
             self.decisions.iter().any(|decision| {
                 matches!(
                     decision,
@@ -2438,7 +2480,7 @@ mod tests {
                 peer: remote.clone(),
             }),
         );
-        let bucket = core.routing().bucket_index(remote.id).unwrap() as u8;
+        let bucket = core.routing().bucket_index(remote.id.into()).unwrap() as u8;
 
         let not_due = core.step(ms(99), Input::Command(Command::Maintain));
         assert!(
@@ -2463,8 +2505,8 @@ mod tests {
             .expect("stale bucket should schedule a refresh query");
         assert_eq!(refresh.0, bucket);
         assert_eq!(
-            Target::from(source).distance_to(&refresh.2).leading_zeros(),
-            u16::from(bucket)
+            core.routing().bucket_index(refresh.2),
+            Some(usize::from(bucket))
         );
         assert!(core.bucket_refresh_queries.contains_key(&refresh.1));
         assert!(due.decisions.iter().any(|decision| matches!(
@@ -2504,14 +2546,14 @@ mod tests {
         assert!(due.decisions.iter().any(|decision| matches!(
             decision,
             Decision::QueryStarted { target, seeds: 1, .. }
-                if *target == Target::from(source)
+                if *target == Id::from(source)
         )));
         assert!(due.effects.iter().any(|effect| matches!(
             effect,
             Effect::SendRequest {
                 kind: RequestKind::FindNode { target },
                 ..
-            } if *target == Target::from(source)
+            } if *target == Id::from(source)
         )));
 
         let mut bootstrapping =
@@ -2533,7 +2575,7 @@ mod tests {
         assert!(repopulated.decisions.iter().any(|decision| matches!(
             decision,
             Decision::QueryStarted { target, seeds: 1, .. }
-                if *target == Target::from(source)
+                if *target == Id::from(source)
         )));
         assert!(repopulated.effects.iter().any(|effect| matches!(
             effect,
@@ -2548,7 +2590,7 @@ mod tests {
         let bucket = table.bucket_index(identity(2)).unwrap();
         let candidates: Vec<EndpointAddr> = (2..=255)
             .map(peer)
-            .filter(|candidate| table.bucket_index(candidate.id) == Some(bucket))
+            .filter(|candidate| table.bucket_index(candidate.id.into()) == Some(bucket))
             .take(3)
             .collect();
         assert_eq!(candidates.len(), 3);
@@ -2569,7 +2611,7 @@ mod tests {
             offered
                 .decisions
                 .contains(&Decision::Routing(RoutingChange::BucketFull {
-                    id: candidates[2].id,
+                    id: candidates[2].id.into(),
                     bucket: bucket as u8,
                 }))
         );
@@ -2579,8 +2621,8 @@ mod tests {
                 Decision::Routing(RoutingChange::Replaced { .. })
             ))
         );
-        assert!(core.routing().get(candidates[0].id).is_some());
-        assert!(core.routing().get(candidates[2].id).is_none());
+        assert!(core.routing().get(candidates[0].id.into()).is_some());
+        assert!(core.routing().get(candidates[2].id.into()).is_none());
         let probe_request = offered
             .effects
             .iter()
@@ -2614,20 +2656,20 @@ mod tests {
                 query: None,
                 request,
                 peer,
-            } if *request == probe_request && *peer == candidates[0].id
+            } if *request == probe_request && *peer == Id::from(candidates[0].id)
         )));
         assert!(
             replaced
                 .decisions
                 .contains(&Decision::Routing(RoutingChange::Replaced {
-                    id: candidates[2].id,
+                    id: candidates[2].id.into(),
                     bucket: bucket as u8,
-                    evicted: candidates[0].id,
+                    evicted: candidates[0].id.into(),
                 }))
         );
-        assert!(core.routing().get(candidates[0].id).is_none());
-        assert!(core.routing().get(candidates[1].id).is_some());
-        assert!(core.routing().get(candidates[2].id).is_some());
+        assert!(core.routing().get(candidates[0].id.into()).is_none());
+        assert!(core.routing().get(candidates[1].id.into()).is_some());
+        assert!(core.routing().get(candidates[2].id.into()).is_some());
     }
 
     #[test]
@@ -2637,7 +2679,7 @@ mod tests {
         let bucket = table.bucket_index(identity(2)).unwrap();
         let candidates: Vec<EndpointAddr> = (2..=255)
             .map(peer)
-            .filter(|candidate| table.bucket_index(candidate.id) == Some(bucket))
+            .filter(|candidate| table.bucket_index(candidate.id.into()) == Some(bucket))
             .take(3)
             .collect();
         assert_eq!(candidates.len(), 3);
@@ -2680,9 +2722,9 @@ mod tests {
                 Decision::Routing(RoutingChange::Replaced { .. })
             ))
         );
-        assert!(core.routing().get(candidates[0].id).is_some());
-        assert!(core.routing().get(candidates[1].id).is_some());
-        assert!(core.routing().get(candidates[2].id).is_none());
+        assert!(core.routing().get(candidates[0].id.into()).is_some());
+        assert!(core.routing().get(candidates[1].id.into()).is_some());
+        assert!(core.routing().get(candidates[2].id.into()).is_none());
     }
 
     #[test]
@@ -2699,7 +2741,7 @@ mod tests {
         let started = core.step(
             ms(1),
             Input::Command(Command::FindNode {
-                target: Target::from(remote.id),
+                target: Id::from(remote.id),
             }),
         );
         let request = started
@@ -2720,7 +2762,7 @@ mod tests {
         );
         assert!(ignored.decisions.contains(&Decision::RequestIgnored {
             request,
-            from: remote.id,
+            from: remote.id.into(),
             reason: RequestIgnoreReason::KindMismatch,
         }));
         assert_eq!(core.snapshot().queries[0].in_flight, vec![request]);
@@ -2773,7 +2815,7 @@ mod tests {
             decision,
             Decision::SessionEstablished { peer, .. } if peer.id == remote.id
         )));
-        assert!(core.routing().get(remote.id).is_some());
+        assert!(core.routing().get(remote.id.into()).is_some());
 
         let late_failure = core.step(
             ms(5),
@@ -2793,7 +2835,7 @@ mod tests {
             )),
             "a stale duplicate dial failure must not remove the live peer"
         );
-        assert!(core.routing().get(remote.id).is_some());
+        assert!(core.routing().get(remote.id.into()).is_some());
         assert_eq!(core.sessions().count(), 1);
     }
 
@@ -2816,7 +2858,7 @@ mod tests {
                 request: RequestId::new(1),
                 from: requester.clone(),
                 kind: RequestKind::FindNode {
-                    target: Target::from(requester.id),
+                    target: Id::from(requester.id),
                 },
             }),
         );
@@ -2855,7 +2897,7 @@ mod tests {
                 request: RequestId::new(1),
                 from: requester.clone(),
                 kind: RequestKind::FindNode {
-                    target: Target::from(requester.id),
+                    target: Id::from(requester.id),
                 },
             }),
         );

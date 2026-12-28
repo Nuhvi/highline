@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::sim::{ActorId, TraceRecord, World};
-use crate::Target;
+use crate::Id;
 use crate::core::routing::RoutingChange;
 use crate::core::{Core, CoreSnapshot, Decision, Effect, Input};
 
@@ -239,14 +239,13 @@ fn check_core_live(
                         "local node is present in its own routing table",
                     ));
                 }
-                let expected = Target::from(identity).distance_to(&Target::from(entry.id()));
-                let leading = expected.leading_zeros();
-                if u16::from(u8::try_from(index).unwrap_or(u8::MAX)) != leading {
+                let leading = routing.bucket_index(entry.id());
+                if leading != Some(index) {
                     violations.push(InvariantViolation::new(
                         "routing-bucket-index",
                         Some(actor),
                         None,
-                        format!("entry belongs in bucket {}, found in {}", leading, index),
+                        format!("entry belongs in bucket {:?}, found in {}", leading, index),
                     ));
                 }
             }
@@ -443,15 +442,14 @@ fn check_core(actor: ActorId, core: &CoreSnapshot, violations: &mut Vec<Invarian
                     "local node is present in its own routing table",
                 ));
             }
-            let expected = Target::from(core.identity).distance_to(&Target::from(entry.id()));
-            let leading = expected.leading_zeros();
-            if u16::from(bucket.index) != leading {
+            let leading = core.routing.bucket_index(entry.id());
+            if leading != Some(usize::from(bucket.index)) {
                 violations.push(InvariantViolation::new(
                     "routing-bucket-index",
                     Some(actor),
                     None,
                     format!(
-                        "entry belongs in bucket {}, found in {}",
+                        "entry belongs in bucket {:?}, found in {}",
                         leading, bucket.index
                     ),
                 ));
@@ -613,7 +611,8 @@ fn check_core(actor: ActorId, core: &CoreSnapshot, violations: &mut Vec<Invarian
 
     let mut session_peers = std::collections::BTreeSet::new();
     for session in &core.sessions {
-        if session.peer.id == core.identity {
+        let peer_id = Id::from(session.peer.id);
+        if peer_id == core.identity {
             violations.push(InvariantViolation::new(
                 "session-no-self",
                 Some(actor),
@@ -621,7 +620,7 @@ fn check_core(actor: ActorId, core: &CoreSnapshot, violations: &mut Vec<Invarian
                 "session peer is the local node",
             ));
         }
-        if !session_peers.insert(session.peer.id) {
+        if !session_peers.insert(peer_id) {
             violations.push(InvariantViolation::new(
                 "session-one-per-peer",
                 Some(actor),
@@ -640,7 +639,7 @@ fn check_record_effects_and_offline(
     if let Ok(core) = world.core(record.actor) {
         for effect in &record.effects {
             match effect {
-                Effect::SendRequest { to, .. } if to.id == core.identity() => {
+                Effect::SendRequest { to, .. } if Id::from(to.id) == core.identity() => {
                     violations.push(InvariantViolation::new(
                         "effect-no-self-request",
                         Some(record.actor),
@@ -648,7 +647,7 @@ fn check_record_effects_and_offline(
                         "request effect addresses the local node",
                     ));
                 }
-                Effect::SendResponse { to, .. } if to.id == core.identity() => {
+                Effect::SendResponse { to, .. } if Id::from(to.id) == core.identity() => {
                     violations.push(InvariantViolation::new(
                         "effect-no-self-response",
                         Some(record.actor),
@@ -656,7 +655,7 @@ fn check_record_effects_and_offline(
                         "response effect addresses the local node",
                     ));
                 }
-                Effect::Dial { peer, .. } if peer.id == core.identity() => {
+                Effect::Dial { peer, .. } if Id::from(peer.id) == core.identity() => {
                     violations.push(InvariantViolation::new(
                         "effect-no-self-dial",
                         Some(record.actor),
