@@ -8,15 +8,10 @@ use super::id::{ID_LEN, Id};
 /// the leading 128 bits scales that to `2^127`.
 pub(crate) const MAX_DISTANCE: u128 = 1u128 << 127;
 
-/// Shortest circular distance between two IDs, full width.
-pub(crate) fn ring_distance(left: &Id, right: &Id) -> Id {
-    (*left - *right).min(*right - *left)
-}
-
 /// Circular numeric distance on the 256-bit ring, represented by the leading
 /// 128 bits of the full-width distance.
 pub(crate) fn distance_to(left: &Id, right: &Id) -> u128 {
-    let distance = ring_distance(left, right);
+    let distance = left.ring_distance_to(right);
     u128::from_be_bytes(
         distance.as_bytes()[..ID_LEN / 2]
             .try_into()
@@ -62,7 +57,7 @@ mod tests {
         let predecessor = Id::from_bytes([0xff; ID_LEN]);
 
         assert_eq!(distance_to(&zero, &opposite), MAX_DISTANCE);
-        assert_eq!(ring_distance(&zero, &opposite), opposite);
+        assert_eq!(zero.ring_distance_to(&opposite), opposite);
         assert_eq!(distance_to(&zero, &predecessor), 0);
         assert!(distance_to(&zero, &predecessor) < distance_to(&zero, &opposite));
     }
@@ -71,6 +66,6 @@ mod tests {
     fn identical_values_have_zero_distance() {
         let target = Id::from_bytes([0x42; ID_LEN]);
         assert_eq!(distance_to(&target, &target), 0);
-        assert_eq!(ring_distance(&target, &target), Id::ZERO);
+        assert_eq!(target.ring_distance_to(&target), Id::ZERO);
     }
 }

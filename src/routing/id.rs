@@ -29,6 +29,11 @@ impl Id {
     pub fn distance_to(&self, other: &Self) -> u128 {
         super::distance::distance_to(self, other)
     }
+
+    /// Shortest circular distance between two IDs on the full-width ring.
+    pub fn ring_distance_to(&self, other: &Self) -> Self {
+        (*self - *other).min(*other - *self)
+    }
 }
 
 impl From<EndpointId> for Id {

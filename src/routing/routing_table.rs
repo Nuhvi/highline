@@ -8,7 +8,6 @@ use serde::{Deserialize, Serialize};
 
 use std::time::Duration;
 
-use super::distance::ring_distance;
 use super::id::Id;
 
 /// Maximum number of entries retained in one bucket.
@@ -138,7 +137,7 @@ impl RoutingTable {
 
     /// Index of the bucket that would hold `id`, or `None` for the local node.
     pub fn bucket_index(&self, id: Id) -> Option<usize> {
-        let distance = ring_distance(&self.local, &id);
+        let distance = self.local.ring_distance_to(&id);
         let bytes = distance.as_bytes();
         let Some(position) = bytes.iter().position(|&byte| byte != 0) else {
             return None;
