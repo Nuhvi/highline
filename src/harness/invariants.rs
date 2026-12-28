@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::sim::{ActorId, TraceRecord, World};
 use crate::Id;
-use crate::core::routing::RoutingChange;
+use crate::routing::RoutingChange;
 use crate::core::{Core, Decision, Effect, Input};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use super::invariants::{self, InvariantViolation};
 use crate::Id;
-use crate::core::routing::BUCKET_SIZE;
+use crate::routing::BUCKET_SIZE;
 use crate::core::{
     self, Command, Core, DEFAULT_ALPHA, DEFAULT_REQUEST_TIMEOUT, DialId, Effect, Input,
     MaintenanceConfig, Observation, TimerId,

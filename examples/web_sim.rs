@@ -30,7 +30,7 @@ use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use highline::Id;
 use highline::core::query::Query;
-use highline::core::routing::RoutingChange;
+use highline::routing::RoutingChange;
 use highline::core::{
     Command, Core, DEFAULT_ALPHA, Decision, DialId, DialResult, Effect, Input, Observation,
     QueryId, RequestId, RequestIgnoreReason, RequestKind, ResponseKind, SessionId, SessionOrigin,

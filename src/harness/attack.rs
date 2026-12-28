@@ -785,7 +785,7 @@ mod tests {
                 .placements
                 .iter()
                 .map(|placement| {
-                    crate::core::closest_nodes::band(
+                    crate::routing::closest_nodes::band(
                         Id::from(placement.identity).distance_to(&setup.target),
                         bound,
                         k,

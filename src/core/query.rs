@@ -10,8 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use super::id::Id;
-use super::closest_nodes::select_secure;
+use crate::routing::closest_nodes::select_secure;
+use crate::routing::id::Id;
 
 /// A local identifier for a query owned by one core.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

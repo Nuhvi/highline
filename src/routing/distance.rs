@@ -51,7 +51,7 @@ pub(crate) fn distance_from_fraction(fraction: f64) -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::id::ID_LEN;
+    use crate::routing::id::ID_LEN;
 
     #[test]
     fn ring_distance_orders_by_shorter_arc() {

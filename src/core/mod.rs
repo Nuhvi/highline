@@ -11,12 +11,7 @@
 //! separate input carrying their authentication level rather than by this
 //! confirmed-session notification.
 
-pub(crate) mod closest_nodes;
-pub(crate) mod dht_size;
-pub(crate) mod distance;
-pub mod id;
 pub mod query;
-pub mod routing;
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -24,14 +19,14 @@ use std::time::Duration;
 use iroh_base::EndpointAddr;
 use serde::{Deserialize, Serialize};
 
-use self::closest_nodes::select_secure;
-use self::dht_size::DhtSizeEstimator;
-use self::id::{ID_LEN, Id};
 use self::query::{ClosestNode, Query};
-use self::routing::{BUCKET_COUNT, BUCKET_SIZE, RoutingChange, RoutingEntry, RoutingTable};
+use crate::routing::closest_nodes::select_secure;
+use crate::routing::dht_size::DhtSizeEstimator;
+use crate::routing::id::{ID_LEN, Id};
+use crate::routing::{BUCKET_COUNT, BUCKET_SIZE, RoutingChange, RoutingEntry, RoutingTable};
 
 pub use self::query::{QueryId, RequestId};
-pub use self::routing::DEFAULT_STALE_TIMEOUT;
+pub use crate::routing::DEFAULT_STALE_TIMEOUT;
 
 /// Default number of requests a query may have in flight per node.
 pub const DEFAULT_ALPHA: usize = 3;

@@ -115,8 +115,8 @@ pub(crate) fn select_secure(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::distance::{MAX_DISTANCE, distance_from_fraction};
-    use crate::core::id::Id;
+    use crate::routing::distance::{MAX_DISTANCE, distance_from_fraction};
+    use crate::routing::id::Id;
     use iroh_base::SecretKey;
 
     fn identity(seed: u8) -> Id {

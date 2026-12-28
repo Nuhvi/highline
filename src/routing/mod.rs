@@ -1,15 +1,20 @@
-//! Routing table over 256-bit node IDs on the numeric ID ring.
+//! Static routing primitives and routing table over 256-bit node IDs.
 //!
 //! Routing placement depends only on endpoint IDs. Addresses and trust remain
 //! in separate local state. Liveness timestamps are stored here only for
 //! bucket recency and stale-entry replacement.
 
+pub(crate) mod closest_nodes;
+pub(crate) mod dht_size;
+pub(crate) mod distance;
+pub mod id;
+
 use serde::{Deserialize, Serialize};
 
 use std::time::Duration;
 
-use super::distance::ring_distance;
-use super::id::Id;
+use self::distance::ring_distance;
+pub use self::id::Id;
 
 /// Maximum number of entries retained in one bucket.
 pub const BUCKET_SIZE: usize = 20;

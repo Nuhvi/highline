@@ -1,6 +1,6 @@
 pub mod core;
 #[cfg(feature = "harness")]
 pub mod harness;
+pub mod routing;
 
-pub use core::id::Id;
-pub use core::routing::{RoutingChange, RoutingEntry, RoutingTable};
+pub use routing::{Id, RoutingChange, RoutingEntry, RoutingTable};
