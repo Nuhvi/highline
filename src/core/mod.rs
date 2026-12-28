@@ -20,10 +20,10 @@ use iroh_base::EndpointAddr;
 use serde::{Deserialize, Serialize};
 
 use self::query::{ClosestNode, Query};
-use crate::routing::closest_nodes::select_secure;
+use crate::routing::closest_nodes::select_secure_where;
 use crate::routing::dht_size::DhtSizeEstimator;
 use crate::routing::id::{ID_LEN, Id};
-use crate::routing::{BUCKET_COUNT, BUCKET_SIZE, RoutingChange, RoutingEntry, RoutingTable};
+use crate::routing::{BUCKET_COUNT, BUCKET_SIZE, Node, RoutingChange, RoutingTable};
 
 pub use self::query::{QueryId, RequestId};
 pub use crate::routing::DEFAULT_STALE_TIMEOUT;
@@ -385,14 +385,6 @@ enum TimerPurpose {
     RequestTimeout { request: RequestId },
 }
 
-/// A confirmed newcomer waiting for a full bucket's oldest entry to answer a
-/// liveness probe. Only one pending candidate is retained per bucket.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct PendingReplacement {
-    candidate: Id,
-    victim: Id,
-}
-
 /// Per-node protocol state.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Core {
@@ -429,8 +421,6 @@ pub struct Core {
     refresh_nonce: u64,
     routing: RoutingTable,
     failures: BTreeMap<Id, u32>,
-    /// Bounded one-candidate-per-bucket replacement state for full buckets.
-    pending_replacements: BTreeMap<u8, PendingReplacement>,
     alpha: usize,
     queries: BTreeMap<QueryId, Query>,
     size_estimator: DhtSizeEstimator,
@@ -490,7 +480,6 @@ impl Core {
             refresh_nonce: 0,
             routing: RoutingTable::with_k(identity, k),
             failures: BTreeMap::new(),
-            pending_replacements: BTreeMap::new(),
             alpha,
             queries: BTreeMap::new(),
             size_estimator: DhtSizeEstimator::default(),
@@ -725,7 +714,7 @@ impl Core {
             .routing
             .entries()
             .filter(|entry| at.saturating_sub(entry.last_seen()) > self.maintenance.ping_backoff)
-            .map(RoutingEntry::id)
+            .map(Node::id)
             .collect();
 
         // Old entries are probed rather than purged by age. A responsive node
@@ -1264,13 +1253,12 @@ impl Core {
         // Exclude the requester before applying K, otherwise a requester that
         // ranks in the responder's closest K silently receives only K - 1
         // contacts even when more routed peers are available.
-        select_secure(
-            self.routing
-                .entries()
-                .filter(|entry| entry.id() != requester)
-                .map(|entry| (Id::from(entry.id()).distance_to(target), entry.id())),
+        select_secure_where(
+            self.routing.map(),
+            target,
             self.routing.k(),
             self.query_selection_radius(),
+            |id| *id == requester,
         )
         .into_iter()
         .filter_map(|(_, id)| self.contacts.get(&id).cloned())
@@ -1311,51 +1299,15 @@ impl Core {
 
     fn offer_routed_node(&mut self, id: Id, at: Duration, outcome: &mut Outcome) {
         let change = self.routing.insert(id, at);
-        match change {
-            RoutingChange::BucketFull { id, bucket } => {
-                self.record_routing(at, change, outcome);
-                self.queue_replacement(id, bucket, at, outcome);
-            }
-            change => self.record_routing(at, change, outcome),
-        }
-    }
-
-    fn queue_replacement(
-        &mut self,
-        candidate: Id,
-        bucket: u8,
-        at: Duration,
-        outcome: &mut Outcome,
-    ) {
-        let Some(victim) = self.routing.oldest_in_bucket(usize::from(bucket)) else {
-            return;
-        };
-        let probe_in_flight = self
-            .requests
-            .values()
-            .any(|request| request.owner == RequestOwner::Probe && request.peer == victim);
-        self.pending_replacements
-            .insert(bucket, PendingReplacement { candidate, victim });
-        if !probe_in_flight {
-            self.start_probe(victim, at, outcome);
-        }
+        self.record_routing(at, change, outcome);
     }
 
     fn note_peer_success(&mut self, id: Id) {
         self.failures.remove(&id);
-        // Any authenticated interaction proves this entry is alive, so a
-        // pending replacement of it can be discarded.
-        self.pending_replacements
-            .retain(|_, pending| pending.victim != id);
     }
 
     fn note_peer_failure(&mut self, id: Id, at: Duration, outcome: &mut Outcome) {
         if self.routing.get(id).is_none() {
-            return;
-        }
-        // If a newcomer is waiting for this victim's probe, a failed request
-        // or dial is the confirmed liveness failure that permits replacement.
-        if self.try_replace_pending_victim(id, at, outcome) {
             return;
         }
         let failures = self.failures.entry(id).or_insert(0);
@@ -1373,79 +1325,15 @@ impl Core {
         if self.routing.remove(id).is_some() {
             let bucket = u8::try_from(bucket).expect("bucket index is below 256");
             self.record_routing(at, RoutingChange::Removed { id, bucket }, outcome);
-            self.promote_pending(bucket, at, outcome);
-        }
-    }
-
-    fn try_replace_pending_victim(
-        &mut self,
-        victim: Id,
-        at: Duration,
-        outcome: &mut Outcome,
-    ) -> bool {
-        let Some((&bucket, pending)) = self
-            .pending_replacements
-            .iter()
-            .find(|(_, pending)| pending.victim == victim)
-        else {
-            return false;
-        };
-        let pending = pending.clone();
-        if self.routing.get(victim).is_none() {
-            self.pending_replacements.remove(&bucket);
-            self.promote_pending(bucket, at, outcome);
-            return true;
-        }
-        if let Some(change) = self.routing.replace(victim, pending.candidate, at) {
-            self.pending_replacements.remove(&bucket);
-            self.failures.remove(&pending.candidate);
-            self.record_routing(at, change, outcome);
-            return true;
-        }
-        false
-    }
-
-    fn promote_pending(&mut self, bucket: u8, at: Duration, outcome: &mut Outcome) {
-        let Some(pending) = self.pending_replacements.get(&bucket).cloned() else {
-            return;
-        };
-        if self.routing.get(pending.candidate).is_some() {
-            self.pending_replacements.remove(&bucket);
-            return;
-        }
-        let change = self.routing.insert(pending.candidate, at);
-        match change {
-            RoutingChange::Inserted { .. } | RoutingChange::Refreshed { .. } => {
-                self.pending_replacements.remove(&bucket);
-                self.failures.remove(&pending.candidate);
-                self.record_routing(at, change, outcome);
-            }
-            RoutingChange::BucketFull { .. } => {
-                if let Some(victim) = self.routing.oldest_in_bucket(usize::from(bucket))
-                    && let Some(existing) = self.pending_replacements.get_mut(&bucket)
-                {
-                    existing.victim = victim;
-                }
-            }
-            _ => {}
         }
     }
 
     fn record_routing(&mut self, at: Duration, change: RoutingChange, outcome: &mut Outcome) {
-        match change {
-            RoutingChange::Inserted { bucket, .. } | RoutingChange::Replaced { bucket, .. } => {
-                let index = usize::from(bucket);
-                self.bucket_refresh_at[index] = self.bucket_refresh_at[index].max(at);
-            }
-            _ => {}
+        if let RoutingChange::Inserted { bucket, .. } = change {
+            let index = usize::from(bucket);
+            self.bucket_refresh_at[index] = self.bucket_refresh_at[index].max(at);
         }
-        if let RoutingChange::Inserted { id, .. } | RoutingChange::Refreshed { id, .. } = change {
-            self.pending_replacements
-                .retain(|_, pending| pending.candidate != id);
-        }
-        if let RoutingChange::Removed { id, .. } | RoutingChange::Replaced { evicted: id, .. } =
-            change
-        {
+        if let RoutingChange::Removed { id, .. } = change {
             self.failures.remove(&id);
         }
         outcome.decisions.push(Decision::Routing(change));
@@ -1518,7 +1406,7 @@ mod tests {
     fn bucket_targets_land_in_requested_buckets() {
         let local = Id::from_bytes([0x11; ID_LEN]);
         let material = [0xa7; ID_LEN];
-        let table = RoutingTable::new(local);
+        let table = RoutingTable::with_k(local, BUCKET_SIZE);
         for bucket in 0..=u8::MAX {
             let target = in_ring_bucket(&local, bucket, &material);
             assert_eq!(
@@ -1740,7 +1628,7 @@ mod tests {
 
         assert_eq!(core.revision(), 1);
         assert_eq!(core.sessions().count(), 1);
-        assert_eq!(core.routing().len(), 1);
+        assert_eq!(core.routing().entries().count(), 1);
         assert_eq!(core.contact(peer.id.into()), Some(&peer));
     }
 
@@ -2380,10 +2268,8 @@ mod tests {
             self.decisions.iter().any(|decision| {
                 matches!(
                     decision,
-                    Decision::Routing(
-                        RoutingChange::Removed { id: removed, .. }
-                            | RoutingChange::Replaced { evicted: removed, .. }
-                    ) if *removed == id
+                    Decision::Routing(RoutingChange::Removed { id: removed, .. })
+                        if *removed == id
                 )
             })
         }
@@ -2501,150 +2387,6 @@ mod tests {
             effect,
             Effect::Dial { peer, .. } if peer.id == remote.id
         )));
-    }
-
-    #[test]
-    fn full_bucket_probes_oldest_and_replaces_only_after_probe_timeout() {
-        let source = identity(0x01);
-        let table = RoutingTable::with_k(source, 2);
-        let bucket = table.bucket_index(identity(2)).unwrap();
-        let candidates: Vec<EndpointAddr> = (2..=255)
-            .map(peer)
-            .filter(|candidate| table.bucket_index(candidate.id.into()) == Some(bucket))
-            .take(3)
-            .collect();
-        assert_eq!(candidates.len(), 3);
-        let mut core = maintenance_core(source, 10, 100, 2, 3, maintenance(1000, 1000, 10, 0));
-        for peer in &candidates[..2] {
-            core.step(
-                ms(0),
-                Input::Observation(Observation::InboundSessionConfirmed { peer: peer.clone() }),
-            );
-        }
-        let offered = core.step(
-            ms(11),
-            Input::Observation(Observation::InboundSessionConfirmed {
-                peer: candidates[2].clone(),
-            }),
-        );
-        assert!(
-            offered
-                .decisions
-                .contains(&Decision::Routing(RoutingChange::BucketFull {
-                    id: candidates[2].id.into(),
-                    bucket: bucket as u8,
-                }))
-        );
-        assert!(
-            !offered.decisions.iter().any(|decision| matches!(
-                decision,
-                Decision::Routing(RoutingChange::Replaced { .. })
-            ))
-        );
-        assert!(core.routing().get(candidates[0].id.into()).is_some());
-        assert!(core.routing().get(candidates[2].id.into()).is_none());
-        let probe_request = offered
-            .effects
-            .iter()
-            .find_map(|effect| match effect {
-                Effect::SendRequest {
-                    request,
-                    to,
-                    kind: RequestKind::Ping,
-                } if to.id == candidates[0].id => Some(*request),
-                _ => None,
-            })
-            .expect("full bucket should probe its least-recently-seen entry");
-        let timeout_timer = offered
-            .effects
-            .iter()
-            .find_map(|effect| match effect {
-                Effect::ScheduleTimer { timer, .. } => Some(*timer),
-                _ => None,
-            })
-            .expect("probe schedules a timeout timer");
-
-        let replaced = core.step(
-            ms(111),
-            Input::Observation(Observation::TimerFired {
-                timer: timeout_timer,
-            }),
-        );
-        assert!(replaced.decisions.iter().any(|decision| matches!(
-            decision,
-            Decision::RequestTimedOut {
-                query: None,
-                request,
-                peer,
-            } if *request == probe_request && *peer == Id::from(candidates[0].id)
-        )));
-        assert!(
-            replaced
-                .decisions
-                .contains(&Decision::Routing(RoutingChange::Replaced {
-                    id: candidates[2].id.into(),
-                    bucket: bucket as u8,
-                    evicted: candidates[0].id.into(),
-                }))
-        );
-        assert!(core.routing().get(candidates[0].id.into()).is_none());
-        assert!(core.routing().get(candidates[1].id.into()).is_some());
-        assert!(core.routing().get(candidates[2].id.into()).is_some());
-    }
-
-    #[test]
-    fn responsive_oldest_entry_keeps_its_slot_when_a_probe_succeeds() {
-        let source = identity(0x01);
-        let table = RoutingTable::with_k(source, 2);
-        let bucket = table.bucket_index(identity(2)).unwrap();
-        let candidates: Vec<EndpointAddr> = (2..=255)
-            .map(peer)
-            .filter(|candidate| table.bucket_index(candidate.id.into()) == Some(bucket))
-            .take(3)
-            .collect();
-        assert_eq!(candidates.len(), 3);
-        let mut core = maintenance_core(source, 10, 100, 2, 3, maintenance(1000, 1000, 10, 0));
-        for peer in &candidates[..2] {
-            core.step(
-                ms(0),
-                Input::Observation(Observation::InboundSessionConfirmed { peer: peer.clone() }),
-            );
-        }
-        let offered = core.step(
-            ms(11),
-            Input::Observation(Observation::InboundSessionConfirmed {
-                peer: candidates[2].clone(),
-            }),
-        );
-        let probe_request = offered
-            .effects
-            .iter()
-            .find_map(|effect| match effect {
-                Effect::SendRequest {
-                    request,
-                    kind: RequestKind::Ping,
-                    ..
-                } => Some(*request),
-                _ => None,
-            })
-            .expect("probe started");
-        let answered = core.step(
-            ms(12),
-            Input::Observation(Observation::ResponseReceived {
-                request: probe_request,
-                from: candidates[0].clone(),
-                kind: ResponseKind::Ping,
-            }),
-        );
-        assert!(
-            !answered.decisions.iter().any(|decision| matches!(
-                decision,
-                Decision::Routing(RoutingChange::Replaced { .. })
-            ))
-        );
-        assert!(core.routing().get(candidates[0].id.into()).is_some());
-        assert!(core.routing().get(candidates[1].id.into()).is_some());
-        assert!(core.routing().get(candidates[2].id.into()).is_none());
     }
 
     #[test]
@@ -2770,7 +2512,7 @@ mod tests {
                 Input::Observation(Observation::InboundSessionConfirmed { peer: p.clone() }),
             );
         }
-        assert_eq!(core.routing().len(), 4);
+        assert_eq!(core.routing().entries().count(), 4);
 
         let outcome = core.step(
             ms(1),
@@ -2809,7 +2551,7 @@ mod tests {
                 Input::Observation(Observation::InboundSessionConfirmed { peer: p.clone() }),
             );
         }
-        assert_eq!(core.routing().len(), 3);
+        assert_eq!(core.routing().entries().count(), 3);
 
         let outcome = core.step(
             ms(1),

@@ -76,9 +76,7 @@ pub fn check_step(world: &World, record: &TraceRecord) -> Vec<InvariantViolation
                     Decision::Routing(
                         RoutingChange::Inserted { .. }
                             | RoutingChange::Removed { .. }
-                            | RoutingChange::Replaced { .. }
                             | RoutingChange::SelfIgnored
-                            | RoutingChange::BucketFull { .. }
                     )
                 )
             });
@@ -208,47 +206,14 @@ fn check_core_live(
     let identity = core.identity();
     if check_routing {
         let routing = core.routing();
-        if routing.local() != identity {
-            violations.push(InvariantViolation::new(
-                "routing-local",
-                Some(actor),
-                None,
-                "routing table belongs to a different identity",
-            ));
-        }
-        for (bucket, entries) in routing.buckets() {
-            let index = usize::from(bucket);
-            if entries.len() > routing.k() {
+        for entry in routing.entries() {
+            if entry.id() == identity {
                 violations.push(InvariantViolation::new(
-                    "routing-capacity",
+                    "routing-no-self",
                     Some(actor),
                     None,
-                    format!(
-                        "bucket {} has {} entries, capacity {}",
-                        index,
-                        entries.len(),
-                        routing.k()
-                    ),
+                    "local node is present in its own routing table",
                 ));
-            }
-            for entry in entries {
-                if entry.id() == identity {
-                    violations.push(InvariantViolation::new(
-                        "routing-no-self",
-                        Some(actor),
-                        None,
-                        "local node is present in its own routing table",
-                    ));
-                }
-                let leading = routing.bucket_index(entry.id());
-                if leading != Some(index) {
-                    violations.push(InvariantViolation::new(
-                        "routing-bucket-index",
-                        Some(actor),
-                        None,
-                        format!("entry belongs in bucket {:?}, found in {}", leading, index),
-                    ));
-                }
             }
         }
     }
@@ -265,7 +230,7 @@ fn check_core_live(
 
     for (query_id, query) in core.queries() {
         let candidates = query.candidates();
-        if !candidates.contains(&identity) {
+        if !candidates.contains_key(&identity) {
             violations.push(InvariantViolation::new(
                 "query-includes-source",
                 Some(actor),
@@ -311,9 +276,9 @@ fn check_core_live(
                 "query source is being dialed",
             ));
         }
-        if !requested.is_subset(candidates)
-            || !failed.is_subset(candidates)
-            || !dialing.is_subset(candidates)
+        if !requested.iter().all(|id| candidates.contains_key(id))
+            || !failed.iter().all(|id| candidates.contains_key(id))
+            || !dialing.iter().all(|id| candidates.contains_key(id))
         {
             violations.push(InvariantViolation::new(
                 "query-membership",
@@ -341,7 +306,7 @@ fn check_core_live(
                 unique_peers = false;
             }
             in_flight_peers.push(*peer);
-            if !candidates.contains(peer)
+            if !candidates.contains_key(peer)
                 || *peer == identity
                 || requested.contains(peer)
                 || failed.contains(peer)

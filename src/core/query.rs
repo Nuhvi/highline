@@ -7,11 +7,13 @@
 //! responses, and timeouts.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::routing::closest_nodes::select_secure;
+use crate::routing::closest_nodes::select_secure_where;
 use crate::routing::id::Id;
+use crate::routing::Node;
 
 /// A local identifier for a query owned by one core.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -60,6 +62,42 @@ pub enum QueryRequestError {
     PeerMismatch,
 }
 
+mod candidate_map {
+    use super::*;
+    use serde::de::Deserialize;
+    use serde::ser::SerializeSeq;
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S>(
+        candidates: &BTreeMap<Id, Node>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut sequence = serializer.serialize_seq(Some(candidates.len()))?;
+        for id in candidates.keys() {
+            sequence.serialize_element(id)?;
+        }
+        sequence.end()
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<BTreeMap<Id, Node>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let ids = BTreeSet::<Id>::deserialize(deserializer)?;
+        Ok(ids
+            .into_iter()
+            .map(|id| (id, Node::new(id, Duration::ZERO)))
+            .collect())
+    }
+}
+
+fn candidate_node(id: Id) -> Node {
+    Node::new(id, Duration::ZERO)
+}
+
 /// State of one iterative query.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Query {
@@ -67,7 +105,8 @@ pub struct Query {
     target: Id,
     k: usize,
     alpha: usize,
-    candidates: BTreeSet<Id>,
+    #[serde(with = "candidate_map")]
+    candidates: BTreeMap<Id, Node>,
     requested: BTreeSet<Id>,
     failed: BTreeSet<Id>,
     in_flight: BTreeMap<RequestId, Id>,
@@ -78,10 +117,10 @@ impl Query {
     pub fn new(source: Id, target: Id, k: usize, alpha: usize) -> Self {
         assert!(k > 0, "K must be positive");
         assert!(alpha > 0, "alpha must be positive");
-        let mut candidates = BTreeSet::new();
+        let mut candidates = BTreeMap::new();
         // The source is part of the ranked result when it belongs in the
         // closest K, but it is never requested.
-        candidates.insert(source);
+        candidates.insert(source, candidate_node(source));
         Self {
             source,
             target,
@@ -111,7 +150,7 @@ impl Query {
         self.alpha
     }
 
-    pub fn candidates(&self) -> &BTreeSet<Id> {
+    pub fn candidates(&self) -> &BTreeMap<Id, Node> {
         &self.candidates
     }
 
@@ -132,7 +171,7 @@ impl Query {
     }
 
     pub fn add_candidate(&mut self, node: Id) {
-        self.candidates.insert(node);
+        self.candidates.entry(node).or_insert_with(|| candidate_node(node));
     }
 
     /// Closest reachable nodes, including the source when it ranks in the K.
@@ -147,10 +186,12 @@ impl Query {
     /// Closest reachable nodes, expanding past a dense cluster until the
     /// estimated expected K-th distance is covered.
     pub(crate) fn secure_closest(&self, radius: u128) -> Vec<ClosestNode> {
-        select_secure(self.reachable_distances(), self.k, radius)
-            .into_iter()
-            .map(|(distance, id)| ClosestNode { id, distance })
-            .collect()
+        select_secure_where(&self.candidates, &self.target, self.k, radius, |id| {
+            self.failed.contains(id)
+        })
+        .into_iter()
+        .map(|(distance, id)| ClosestNode { id, distance })
+        .collect()
     }
 
     /// The best non-terminal candidate in the current closest-K frontier.
@@ -162,10 +203,12 @@ impl Query {
     }
 
     pub(crate) fn secure_next_candidate(&self, radius: u128) -> Option<Id> {
-        self.next_candidate_in(&select_secure(
-            self.reachable_distances(),
+        self.next_candidate_in(&select_secure_where(
+            &self.candidates,
+            &self.target,
             self.k,
             radius,
+            |id| self.failed.contains(id),
         ))
     }
 
@@ -181,7 +224,7 @@ impl Query {
 
     fn reachable_candidates(&self) -> impl Iterator<Item = Id> + '_ {
         self.candidates
-            .iter()
+            .keys()
             .copied()
             .filter(|node| !self.failed.contains(node))
     }
@@ -204,7 +247,7 @@ impl Query {
     }
 
     pub fn begin_dial(&mut self, node: Id) {
-        if self.candidates.contains(&node)
+        if self.candidates.contains_key(&node)
             && node != self.source
             && !self.requested.contains(&node)
             && !self.failed.contains(&node)
@@ -237,7 +280,7 @@ impl Query {
     pub fn start_request(&mut self, request: RequestId, node: Id) {
         assert!(node != self.source, "query source is never requested");
         assert!(
-            self.candidates.contains(&node),
+            self.candidates.contains_key(&node),
             "request node is not a candidate"
         );
         assert!(
@@ -277,7 +320,9 @@ impl Query {
         self.in_flight.remove(&request);
         self.requested.insert(expected);
         for contact in contacts {
-            self.candidates.insert(*contact);
+            self.candidates
+                .entry(*contact)
+                .or_insert_with(|| candidate_node(*contact));
         }
         Ok(expected)
     }
@@ -325,7 +370,8 @@ mod tests {
     fn source_is_never_an_eligible_request() {
         let source = identity(1);
         let query = query(source, identity(2));
-        assert_eq!(query.candidates(), &BTreeSet::from([source]));
+        assert_eq!(query.candidates().len(), 1);
+        assert!(query.candidates().contains_key(&source));
         assert_eq!(query.next_candidate(), None);
         assert!(query.is_done());
         assert_eq!(query.closest().len(), 1);
@@ -368,7 +414,7 @@ mod tests {
             query.complete_request(RequestId::new(1), provider, &[contact]),
             Ok(provider)
         );
-        assert!(query.candidates().contains(&contact));
+        assert!(query.candidates().contains_key(&contact));
         assert!(query.requested().contains(&provider));
         assert_eq!(
             query.complete_request(RequestId::new(1), provider, &[]),
@@ -420,7 +466,7 @@ mod tests {
         assert!(
             query
                 .candidates()
-                .iter()
+                .keys()
                 .any(|node| *node != source && !query.requested().contains(node)),
             "test needs unrequested nodes outside the frontier"
         );

@@ -3,4 +3,4 @@ pub mod core;
 pub mod harness;
 pub mod routing;
 
-pub use routing::{Id, RoutingChange, RoutingEntry, RoutingTable};
+pub use routing::{Id, Node, RoutingChange, RoutingTable};

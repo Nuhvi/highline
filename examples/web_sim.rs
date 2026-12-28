@@ -400,16 +400,7 @@ enum CompactRoutingChange {
         id: String,
         bucket: u8,
     },
-    Replaced {
-        id: String,
-        bucket: u8,
-        evicted: String,
-    },
     SelfIgnored,
-    BucketFull {
-        id: String,
-        bucket: u8,
-    },
 }
 
 #[derive(Serialize)]
@@ -1827,20 +1818,7 @@ fn compact_routing_change(
             id: identity_text(*id, labels),
             bucket: *bucket,
         },
-        RoutingChange::Replaced {
-            id,
-            bucket,
-            evicted,
-        } => CompactRoutingChange::Replaced {
-            id: identity_text(*id, labels),
-            bucket: *bucket,
-            evicted: identity_text(*evicted, labels),
-        },
         RoutingChange::SelfIgnored => CompactRoutingChange::SelfIgnored,
-        RoutingChange::BucketFull { id, bucket } => CompactRoutingChange::BucketFull {
-            id: identity_text(*id, labels),
-            bucket: *bucket,
-        },
     }
 }
 
@@ -1902,7 +1880,7 @@ impl RawQuery {
     fn from_query(query: &Query) -> Self {
         Self {
             target: query.target(),
-            candidates: query.candidates().iter().copied().collect(),
+            candidates: query.candidates().keys().copied().collect(),
             requested: query.requested().iter().copied().collect(),
             failed: query.failed().iter().copied().collect(),
             in_flight: query.in_flight().len(),
@@ -1913,7 +1891,7 @@ impl RawQuery {
         self.target == query.target()
             && self.in_flight == query.in_flight().len()
             && self.candidates.len() == query.candidates().len()
-            && self.candidates.iter().eq(query.candidates().iter())
+            && self.candidates.iter().eq(query.candidates().keys())
             && self.requested.len() == query.requested().len()
             && self.requested.iter().eq(query.requested().iter())
             && self.failed.len() == query.failed().len()
@@ -2035,7 +2013,7 @@ impl NodeTracker {
                 target: query.target().to_string(),
                 candidates: query
                     .candidates()
-                    .iter()
+                    .keys()
                     .map(|id| label_for(*id, labels))
                     .collect(),
                 requested: query
@@ -2124,7 +2102,7 @@ fn convert_node(actor: ActorId, core: &Core, labels: &BTreeMap<Id, String>) -> W
         target: query.target().to_string(),
         candidates: query
             .candidates()
-            .iter()
+            .keys()
             .map(|id| label_for(*id, labels))
             .collect(),
         requested: query
