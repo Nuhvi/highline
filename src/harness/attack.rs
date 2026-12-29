@@ -781,15 +781,13 @@ mod tests {
             k,
         );
         let bands = |setup: &TargetEclipseSetup| -> BTreeSet<usize> {
+            let width = bound.div_ceil(k as u128).max(1);
             setup
                 .placements
                 .iter()
                 .map(|placement| {
-                    crate::routing::closest_nodes::band(
-                        Id::from(placement.identity).distance_to(&setup.target),
-                        bound,
-                        k,
-                    )
+                    let distance = Id::from(placement.identity).distance_to(&setup.target);
+                    (distance / width).min(k as u128 - 1) as usize
                 })
                 .collect()
         };

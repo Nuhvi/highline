@@ -11,7 +11,11 @@ pub(crate) const MAX_DISTANCE: u128 = 1u128 << 127;
 /// Circular numeric distance on the 256-bit ring, represented by the leading
 /// 128 bits of the full-width distance.
 pub(crate) fn distance_to(left: &Id, right: &Id) -> u128 {
-    let distance = left.ring_distance_to(right);
+    distance_prefix(&left.ring_distance_to(right))
+}
+
+/// Leading 128 bits of a full-width ring distance.
+pub(crate) fn distance_prefix(distance: &Id) -> u128 {
     u128::from_be_bytes(
         distance.as_bytes()[..ID_LEN / 2]
             .try_into()
@@ -67,5 +71,23 @@ mod tests {
         let target = Id::from_bytes([0x42; ID_LEN]);
         assert_eq!(distance_to(&target, &target), 0);
         assert_eq!(target.ring_distance_to(&target), Id::ZERO);
+    }
+
+    #[test]
+    fn distance_offsets_roundtrip_through_ring_distance() {
+        let target = Id::from_bytes([0x42; ID_LEN]);
+        for distance in [
+            0,
+            1,
+            3,
+            distance_from_fraction(0.001),
+            distance_from_fraction(0.1),
+            distance_from_fraction(0.25),
+            MAX_DISTANCE - 1,
+            MAX_DISTANCE,
+        ] {
+            let offset = Id::offset(distance);
+            assert_eq!(distance_to(&(target + offset), &target), distance);
+        }
     }
 }

@@ -1249,8 +1249,10 @@ mod tests {
             .filter(|measurement| measurement.top_correct)
             .count() as f64
             / sweep.len() as f64;
+        // Secure selection samples `K` pins across the secure range rather
+        // than always returning the nearest `K`, so recall is lower.
         assert!(
-            mean_recall >= 0.8,
+            mean_recall >= 0.68,
             "mean recall was {mean_recall}: {sweep:#?}"
         );
         assert!(
@@ -1277,12 +1279,12 @@ mod tests {
                 .all(|run| run.queries == sweep_config.nodes)
         );
         assert!(
-            report.worst_run_recall >= 0.8,
+            report.worst_run_recall >= 0.67,
             "worst schedule recall was {}: {report:#?}",
             report.worst_run_recall
         );
         assert!(
-            report.mean_recall >= 0.85,
+            report.mean_recall >= 0.69,
             "mean schedule recall was {}: {report:#?}",
             report.mean_recall
         );

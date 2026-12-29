@@ -1,7 +1,7 @@
 //! 256-bit keyspace identifiers and wrapping arithmetic.
 
 use std::fmt::{self, Debug, Display, Formatter};
-use std::ops::Sub;
+use std::ops::{Add, Sub};
 use std::str::FromStr;
 
 use iroh_base::EndpointId;
@@ -31,8 +31,20 @@ impl Id {
     }
 
     /// Shortest circular distance between two IDs on the full-width ring.
+    ///
+    /// Unlike [`Self::distance_to`], this keeps all 256 bits rather than
+    /// truncating to the leading 128-bit numeric representation.
     pub fn ring_distance_to(&self, other: &Self) -> Self {
         (*self - *other).min(*other - *self)
+    }
+
+    /// Ring offset ID for a `u128` distance in the leading 128 bits.
+    ///
+    /// Callers handle values beyond `MAX_DISTANCE`.
+    pub(crate) fn offset(distance: u128) -> Self {
+        let mut bytes = [0u8; ID_LEN];
+        bytes[..ID_LEN / 2].copy_from_slice(&distance.to_be_bytes());
+        Self(bytes)
     }
 }
 
@@ -49,6 +61,21 @@ impl From<Id> for EndpointId {
 }
 
 // === Arithmetic ===
+
+impl Add for Id {
+    type Output = Self;
+
+    fn add(self, rhs: Self) -> Self::Output {
+        let mut out = [0u8; ID_LEN];
+        let mut carry = 0u16;
+        for index in (0..ID_LEN).rev() {
+            let sum = u16::from(self.0[index]) + u16::from(rhs.0[index]) + carry;
+            out[index] = sum as u8;
+            carry = sum >> 8;
+        }
+        Self(out)
+    }
+}
 
 impl Sub for Id {
     type Output = Self;
@@ -285,5 +312,17 @@ mod tests {
     fn postcard_encoding_is_raw_key_bytes() {
         let bytes = [0x5a; ID_LEN];
         assert_eq!(postcard::to_vec(&Id::from_bytes(bytes)).unwrap(), bytes);
+    }
+
+    #[test]
+    fn addition_wraps_modulo_keyspace() {
+        let max = Id::from_bytes([0xff; ID_LEN]);
+        let one = Id::from_bytes({
+            let mut bytes = [0u8; ID_LEN];
+            bytes[ID_LEN - 1] = 1;
+            bytes
+        });
+        assert_eq!(max + one, Id::ZERO);
+        assert_eq!(Id::ZERO + one, one);
     }
 }

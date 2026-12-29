@@ -22,7 +22,9 @@ use serde::{Deserialize, Serialize};
 use self::query::{ClosestNode, Query};
 use crate::routing::closest_nodes::select_secure_where;
 use crate::routing::dht_size::DhtSizeEstimator;
+use crate::routing::distance::MAX_DISTANCE;
 use crate::routing::id::{ID_LEN, Id};
+use crate::routing::sampling;
 use crate::routing::{BUCKET_COUNT, BUCKET_SIZE, Node, RoutingChange, RoutingTable};
 
 pub use self::query::{QueryId, RequestId};
@@ -1377,24 +1379,26 @@ impl Core {
 /// Construct a deterministic ID in the ring-distance bucket `bucket` relative
 /// to `local`.
 ///
-/// The bucket begins at distance `2^(255 - bucket)` (or the antipode for bucket
-/// 0) and spans the same width again. `material` supplies the random value
-/// normalized into that interval, which is subtracted from `local`.
+/// Bucket 0 is the single antipodal point. Bucket `b >= 1` begins at distance
+/// `2^(255 - b)` and spans the same width again. `material` supplies the random
+/// value normalized into that interval, which is subtracted from `local`.
 fn in_ring_bucket(local: &Id, bucket: u8, material: &[u8; ID_LEN]) -> Id {
-    let mut offset = *material;
-    if bucket == 0 {
-        offset.fill(0);
-        offset[0] = 0x80;
-        return *local - Id::from_bytes(offset);
-    }
-
-    let byte_index = usize::from(bucket / 8);
-    let bit_index = bucket % 8;
-    offset[..byte_index].fill(0);
-    let leading_bit = 1u8 << (7 - bit_index);
-    offset[byte_index] = leading_bit | (offset[byte_index] & (leading_bit - 1));
-
-    *local - Id::from_bytes(offset)
+    let (start_offset, width) = if bucket == 0 {
+        (Id::offset(MAX_DISTANCE), Id::ZERO)
+    } else {
+        let byte_index = usize::from(bucket / 8);
+        let bit_index = bucket % 8;
+        let mut bytes = [0u8; ID_LEN];
+        bytes[byte_index] = 1u8 << (7 - bit_index);
+        let start = Id::from_bytes(bytes);
+        (start, start)
+    };
+    // Sampling the offset range gives a distance offset in `[start_offset,
+    // start_offset + width)`; moving backward from `local` places it in the
+    // bucket.
+    let offset =
+        sampling::sample_in_ring_range(&start_offset, sampling::Span::Partial(width), material);
+    *local - offset
 }
 
 #[cfg(test)]
@@ -2502,7 +2506,7 @@ mod tests {
     }
 
     #[test]
-    fn cold_responder_expands_past_k_when_its_estimate_is_unknown() {
+    fn cold_responder_returns_k_when_its_estimate_is_unknown() {
         let mut core = params_core(identity(0x01), 10, 2, 1);
         let requester = peer(0x02);
         let others = [peer(0x03), peer(0x04), peer(0x05)];
@@ -2535,7 +2539,7 @@ mod tests {
                 _ => None,
             })
             .expect("find_node is answered");
-        assert_eq!(contacts.len(), 3);
+        assert_eq!(contacts.len(), 2);
         assert!(contacts.iter().all(|contact| contact.id != requester.id));
     }
 

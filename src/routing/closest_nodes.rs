@@ -1,57 +1,37 @@
 //! Secure closest-node selection over an ID-sorted map.
 //!
-//! Candidates live in a `BTreeMap` keyed by ID, so the ring order around the
-//! target can be walked outward with range seeks and the EDK/band boundaries
-//! can be found without collecting and sorting every candidate first.
+//! Instead of taking nodes in distance order from the target, selection probes
+//! `K` nonce-jittered IDs spread across the secure range `target ± radius` and
+//! takes the closest not-yet-selected candidate to each probe. This samples
+//! candidates across the whole secure range rather than following a dense
+//! cluster around the target.
 
-use std::collections::{BTreeMap, VecDeque};
-use std::ops::Bound;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::Node;
-use super::id::Id;
+use super::distance::{MAX_DISTANCE, distance_prefix};
+use super::id::{ID_LEN, Id};
+use super::sampling;
 
-/// Largest secure prefix returned without distance stratification, relative to K.
-pub(crate) const SECURE_RANGE_LIMIT_FACTOR: usize = 4;
-
-/// Band index in `0..bands` for `distance` relative to `window_radius`.
+/// Local nonce for selection probes.
 ///
-/// Multiplication is widened to three limbs so large u128 distances do not
-/// overflow while comparing `distance * bands` with `window_radius * mid`.
-pub(crate) fn band(distance: u128, window_radius: u128, bands: usize) -> usize {
-    if bands <= 1 || window_radius == 0 {
-        return 0;
-    }
-    if distance >= window_radius {
-        return bands - 1;
-    }
-    let scaled_distance = mul_small(distance, bands);
-    let mut low = 0usize;
-    let mut high = bands;
-    while low + 1 < high {
-        let mid = low + (high - low) / 2;
-        if scaled_distance >= mul_small(window_radius, mid) {
-            low = mid;
-        } else {
-            high = mid;
-        }
-    }
-    low.min(bands - 1)
-}
+/// Held static for now; callers will supply a per-selection nonce later.
+const SELECTION_NONCE: u64 = 0;
 
-fn mul_small(value: u128, factor: usize) -> [u64; 3] {
-    let factor = factor as u128;
-    let low = u128::from(value as u64) * factor;
-    let high = u128::from((value >> 64) as u64) * factor + (low >> 64);
-    [(high >> 64) as u64, high as u64, low as u64]
-}
-
-/// Rank candidates in `candidates` relative to `target` and select from the
-/// secure range, ignoring candidates for which `excluded` returns true.
+/// Rank candidates in `candidates` relative to `target` and select up to `k`
+/// candidates, ignoring candidates for which `excluded` returns true.
 ///
-/// The result is sorted by distance then ID, bounded by `4 * k`, and contains
-/// at least `k` candidates when enough are available. The excluded predicate
-/// must be pure: it may be called repeatedly, in different orders, and on
-/// candidates already checked during an earlier pass.
+/// Probes are distributed across the secure range `target ± radius`: the range
+/// is split into `k` equal-width cells, and one probe ID is placed uniformly at
+/// random (jittered by the selection nonce) inside each cell. For each probe,
+/// the closest not-yet-seen eligible candidate is selected, nudged inward
+/// toward the target rather than outward past the probe. Selection is not
+/// clipped to the radius: a candidate just outside the range may win an outer
+/// probe, preferring to extend the range over falling back toward the target.
+/// The result is sorted by distance to `target` then ID.
+///
+/// The excluded predicate must be pure: it may be called repeatedly, in
+/// different orders, and on candidates already checked during an earlier probe.
 pub(crate) fn select_secure_where(
     candidates: &BTreeMap<Id, Node>,
     target: &Id,
@@ -64,176 +44,96 @@ pub(crate) fn select_secure_where(
     }
 
     let target = *target;
-    let cap = k.saturating_mul(SECURE_RANGE_LIMIT_FACTOR);
-    let excluded = &excluded;
-    let ranked =
-        move |low: u128| walk(candidates, target, low).filter(move |(_, id)| !excluded(id));
+    let mut seen = BTreeSet::new();
+    let mut selected = Vec::with_capacity(k.min(candidates.len()));
 
-    let mut seen: Vec<(u128, Id)> = Vec::with_capacity(cap.min(candidates.len()).saturating_add(1));
-    let mut nearest = ranked(0);
-    while seen.len() <= cap {
-        let Some(item) = nearest.next() else {
-            return seen;
-        };
-        seen.push(item);
-        if (k..=cap).contains(&seen.len()) && item.0 >= radius {
-            return seen;
-        }
-    }
-
-    // The secure range exceeds the resource cap. Keep the nearest K, then
-    // stratify the rest across K equal-width bands over the secure range.
-    seen.truncate(k);
-    let boundary = ranked(radius).next();
-    let window = boundary.map_or(radius, |(distance, _)| distance);
-    debug_assert!(window > 0, "zero window returns before capping");
-    debug_assert!(boundary.is_none_or(|(distance, _)| distance >= radius));
-
-    // The last band stops at `window` and appends the one boundary candidate
-    // separately, because the reference includes only the first node at or
-    // beyond the radius, not every node tied with it.
-    let mut bands: Vec<_> = (0..k)
-        .map(|band_index| {
-            let taken = seen
-                .iter()
-                .filter(|(distance, _)| band(*distance, window, k) == band_index)
-                .count();
-            let high = band_threshold(window, band_index + 1, k);
-            let tail = if band_index + 1 == k { boundary } else { None };
-            let stream = ranked(band_threshold(window, band_index, k))
-                .take_while(move |&(distance, _)| distance < high)
-                .chain(tail)
-                .skip(taken)
-                .peekable();
-            (taken, stream)
-        })
-        .collect();
-
-    while seen.len() < cap {
-        let Some((rank, stream)) = bands
-            .iter_mut()
-            .filter_map(|(rank, stream)| {
-                stream.peek()?;
-                Some((rank, stream))
-            })
-            .min_by_key(|(rank, _)| **rank)
-        else {
+    for probe in probe_ids(&target, radius, k, SELECTION_NONCE) {
+        let Some(id) = closest_unseen(candidates, &probe, &target, &seen, &excluded) else {
             break;
         };
-        let item = stream.next().expect("selected band stream has a next item");
-        *rank += 1;
-        seen.push(item);
+        seen.insert(id);
+        selected.push((id.distance_to(&target), id));
     }
 
-    seen.sort_unstable();
-    seen
+    selected.sort_unstable();
+    selected
 }
 
-/// Candidates in `(truncated distance, ID)` order, starting at distance `low`.
-fn walk(map: &BTreeMap<Id, Node>, target: Id, low: u128) -> impl Iterator<Item = (u128, Id)> + '_ {
-    let offset = id_from_high(low);
-
-    // Clockwise owns distance 0 and the antipode.
-    let from = id_add(target, offset);
-    let cw = map
-        .range(from..)
-        .chain(map.range(..from))
-        .map(move |(&id, _)| (id - target, id))
-        .take_while(move |&(distance, _)| distance >= offset && distance <= HALF_RING);
-
-    // Counterclockwise owns the open interval `(0, half)`.
-    let from = target - offset;
-    let ccw = map
-        .range(..=from)
-        .rev()
-        .chain(map.range((Bound::Excluded(from), Bound::Unbounded)).rev())
-        .map(move |(&id, _)| (target - id, id))
-        .take_while(move |&(distance, _)| distance >= offset && distance < HALF_RING)
-        .filter(|&(distance, _)| distance != Id::ZERO);
-
-    let mut cw = cw.peekable();
-    let mut ccw = ccw.peekable();
-    let merged = std::iter::from_fn(move || {
-        let take_ccw = match (cw.peek(), ccw.peek()) {
-            (Some((cw_distance, _)), Some((ccw_distance, _))) => ccw_distance < cw_distance,
-            (None, Some(_)) => true,
-            _ => false,
-        };
-        if take_ccw { ccw.next() } else { cw.next() }
-    })
-    .map(|(distance, id)| (high_u128(distance), id));
-
-    let mut merged = merged.peekable();
-    let mut pending = VecDeque::new();
-    std::iter::from_fn(move || {
-        if let Some(item) = pending.pop_front() {
-            return Some(item);
-        }
-        let first = merged.next()?;
-        let layer = first.0;
-        if merged.peek().is_none_or(|next| next.0 != layer) {
-            return Some(first);
-        }
-        pending.push_back(first);
-        while let Some(item) = merged.next_if(|item| item.0 == layer) {
-            pending.push_back(item);
-        }
-        pending.make_contiguous().sort_unstable();
-        pending.pop_front()
-    })
+/// Closest eligible candidate to `probe` that has not been selected yet.
+///
+/// Candidate distance to the probe is biased so that moving outward from the
+/// probe (farther from the target than the probe is) costs extra, while moving
+/// inward toward the target does not.
+fn closest_unseen(
+    candidates: &BTreeMap<Id, Node>,
+    probe: &Id,
+    target: &Id,
+    seen: &BTreeSet<Id>,
+    excluded: &impl Fn(&Id) -> bool,
+) -> Option<Id> {
+    let probe_distance = probe.distance_to(target);
+    candidates
+        .keys()
+        .copied()
+        .filter(|id| !seen.contains(id) && !excluded(id))
+        .min_by_key(|id| {
+            let to_probe = id.ring_distance_to(probe);
+            let to_target = id.ring_distance_to(target);
+            let distance_to_probe = distance_prefix(&to_probe);
+            let distance_to_target = distance_prefix(&to_target);
+            let outward = distance_to_target.saturating_sub(probe_distance);
+            let score = distance_to_probe.saturating_add(outward);
+            (score, to_probe, to_target, *id)
+        })
 }
 
-/// Smallest distance mapped to `band_index` by `band(distance, window, k)`.
-fn band_threshold(window: u128, band_index: usize, k: usize) -> u128 {
-    debug_assert!(band_index <= k);
-    let index = band_index as u128;
-    let bands = k as u128;
-    (window / bands) * index + ((window % bands) * index).div_ceil(bands)
-}
-
-const HALF_RING: Id = {
-    let mut bytes = [0u8; 32];
-    bytes[0] = 0x80;
-    Id::from_bytes(bytes)
-};
-
-fn id_from_high(value: u128) -> Id {
-    let mut bytes = [0u8; 32];
-    bytes[..16].copy_from_slice(&value.to_be_bytes());
-    Id::from_bytes(bytes)
-}
-
-fn high_u128(id: Id) -> u128 {
-    u128::from_be_bytes(
-        id.as_bytes()[..16]
-            .try_into()
-            .expect("Id has at least 16 bytes"),
-    )
-}
-
-fn id_add(left: Id, right: Id) -> Id {
-    let left = left.as_bytes();
-    let right = right.as_bytes();
-    let mut output = [0u8; 32];
-    let mut carry = 0u16;
-    for index in (0..32).rev() {
-        let sum = u16::from(left[index]) + u16::from(right[index]) + carry;
-        output[index] = sum as u8;
-        carry = sum >> 8;
+/// `k` deterministic probe IDs in `[target - radius, target + radius]`.
+///
+/// The range is split into `k` equal-width cells, and each probe is placed
+/// uniformly inside its cell using the nonce-derived material. For a full-ring
+/// radius (`>= MAX_DISTANCE`) the cells cover the whole ring.
+fn probe_ids(target: &Id, radius: u128, k: usize, nonce: u64) -> Vec<Id> {
+    if k == 0 {
+        return Vec::new();
     }
-    Id::from_bytes(output)
+    let offset = Id::offset(radius.min(MAX_DISTANCE));
+    let low = *target - offset;
+    // The interval width is `2 * radius` on the 256-bit ring. Since
+    // `radius < MAX_DISTANCE`, doubling the high-128-bit offset cannot wrap.
+    let span = if radius >= MAX_DISTANCE {
+        sampling::Span::Full
+    } else {
+        sampling::Span::Partial(offset + offset)
+    };
+
+    sampling::sample_strata(&low, span, k, |index| probe_material(target, index, nonce)).collect()
+}
+
+fn probe_material(target: &Id, index: usize, nonce: u64) -> [u8; ID_LEN] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"highline secure selection");
+    hasher.update(&nonce.to_le_bytes());
+    hasher.update(target.as_bytes());
+    hasher.update(&(index as u64).to_le_bytes());
+    *hasher.finalize().as_bytes()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::routing::distance::{MAX_DISTANCE, distance_from_fraction};
+    use crate::routing::distance::distance_from_fraction;
     use iroh_base::SecretKey;
     use std::time::Duration;
 
     const ID_ONE: Id = {
         let mut bytes = [0u8; 32];
         bytes[31] = 1;
+        Id::from_bytes(bytes)
+    };
+
+    const HALF_RING: Id = {
+        let mut bytes = [0u8; 32];
+        bytes[0] = 0x80;
         Id::from_bytes(bytes)
     };
 
@@ -268,68 +168,48 @@ mod tests {
         select_secure_where(candidates, target, k, radius, |_| false)
     }
 
-    fn reference(map: &BTreeMap<Id, Node>, target: &Id, k: usize, radius: u128) -> Vec<(u128, Id)> {
-        reference_select(
-            &map.keys()
-                .map(|id| (id.distance_to(target), *id))
-                .collect::<Vec<_>>(),
-            k,
-            radius,
-        )
-    }
-
-    fn reference_select(candidates: &[(u128, Id)], k: usize, radius: u128) -> Vec<(u128, Id)> {
-        if k == 0 {
+    fn reference(
+        map: &BTreeMap<Id, Node>,
+        target: &Id,
+        k: usize,
+        radius: u128,
+        excluded: impl Fn(&Id) -> bool,
+    ) -> Vec<(u128, Id)> {
+        if k == 0 || map.is_empty() {
             return Vec::new();
         }
-        let mut sorted = candidates.to_vec();
-        sorted.sort_unstable();
-        sorted.dedup();
-        if sorted.is_empty() {
-            return sorted;
+        let mut seen = BTreeSet::new();
+        let mut selected = Vec::new();
+        for probe in probe_ids(target, radius, k, SELECTION_NONCE) {
+            let probe_distance = probe.distance_to(target);
+            let candidate = map
+                .keys()
+                .copied()
+                .filter(|id| !seen.contains(id) && !excluded(id))
+                .min_by_key(|id| {
+                    let to_probe = id.ring_distance_to(&probe);
+                    let to_target = id.ring_distance_to(target);
+                    let distance_to_probe = distance_prefix(&to_probe);
+                    let distance_to_target = distance_prefix(&to_target);
+                    let outward = distance_to_target.saturating_sub(probe_distance);
+                    let score = distance_to_probe.saturating_add(outward);
+                    (score, to_probe, to_target, *id)
+                });
+            if let Some(id) = candidate {
+                seen.insert(id);
+                selected.push((id.distance_to(target), id));
+            } else {
+                break;
+            }
         }
-        let cap = k * 4;
-        let boundary = sorted
-            .iter()
-            .position(|(distance, _)| *distance >= radius)
-            .map_or(sorted.len(), |index| index + 1);
-        let end = boundary.max(k.min(sorted.len()));
-        if end <= cap {
-            sorted.truncate(end);
-            return sorted;
-        }
-        let window = radius.max(sorted[end - 1].0);
-        let prefix = k.min(end);
-        let mut counts = std::collections::BTreeMap::new();
-        for &(distance, _) in &sorted[..prefix] {
-            *counts.entry(band(distance, window, k)).or_insert(0usize) += 1;
-        }
-        let mut keyed: Vec<((usize, usize), (u128, Id))> = Vec::new();
-        for &entry in &sorted[prefix..end] {
-            let band = band(entry.0, window, k);
-            let rank = *counts.entry(band).or_insert(0usize);
-            *counts.get_mut(&band).unwrap() += 1;
-            keyed.push(((rank, band), entry));
-        }
-        keyed.sort_unstable_by_key(|(key, _)| *key);
-        let take = (cap - prefix).min(keyed.len());
-        let mut out = sorted[..prefix].to_vec();
-        out.extend(keyed.into_iter().take(take).map(|(_, entry)| entry));
-        out.sort_unstable();
-        out
+        selected.sort_unstable();
+        selected
     }
 
     fn low_offset(value: u128) -> Id {
         let mut bytes = [0u8; 32];
         bytes[16..].copy_from_slice(&value.to_be_bytes());
         Id::from_bytes(bytes)
-    }
-
-    fn filtered_map(map: &BTreeMap<Id, Node>, excluded: &[Id]) -> BTreeMap<Id, Node> {
-        map.iter()
-            .filter(|(id, _)| !excluded.contains(id))
-            .map(|(id, node)| (*id, node.clone()))
-            .collect()
     }
 
     #[test]
@@ -342,42 +222,35 @@ mod tests {
     }
 
     #[test]
-    fn matches_reference_on_random_sets() {
-        let mut rng = Lcg(0x1234_5678_9abc_def0);
-        for trial in 0..250 {
-            let k = 1 + (rng.next() as usize % 8);
-            let count = (rng.next() as usize) % 160;
-            let mut ids = Vec::with_capacity(count);
-            for _ in 0..count {
-                let seed = (rng.next() % 256) as u8;
-                let id = identity(seed);
-                if !ids.contains(&id) {
-                    ids.push(id);
+    fn probes_lie_inside_the_secure_range() {
+        let target = identity(0x42);
+        for radius in [
+            0,
+            1,
+            3,
+            distance_from_fraction(0.001),
+            distance_from_fraction(0.1),
+            distance_from_fraction(0.25),
+            MAX_DISTANCE - 1,
+            MAX_DISTANCE,
+        ] {
+            for k in [1, 2, 5, 8] {
+                let probes = probe_ids(&target, radius, k, SELECTION_NONCE);
+                assert_eq!(probes.len(), k);
+                for probe in probes {
+                    assert!(
+                        probe.distance_to(&target) <= radius,
+                        "probe outside radius={radius} k={k}"
+                    );
                 }
             }
-            let map = mapped(ids);
-            let target = identity((rng.next() % 256) as u8);
-            let radius = match trial % 7 {
-                0 => MAX_DISTANCE,
-                1 => distance_from_fraction(0.25),
-                2 => distance_from_fraction(0.001),
-                3 => 0,
-                4 => 3,
-                5 => distance_from_fraction(0.1),
-                _ => u128::from(rng.next()) << 95,
-            };
-            assert_eq!(
-                select_secure(&map, &target, k, radius),
-                reference(&map, &target, k, radius),
-                "mismatch on trial {trial} (count {count}, k {k}, radius {radius})"
-            );
         }
     }
 
     #[test]
     fn matches_reference_with_exclusions() {
         let mut rng = Lcg(0xfeed_face_cafe_beef);
-        for trial in 0..60 {
+        for trial in 0..80 {
             let k = 1 + (rng.next() as usize % 6);
             let target = identity((rng.next() % 256) as u8);
             let mut ids = Vec::new();
@@ -393,69 +266,74 @@ mod tests {
                 .copied()
                 .filter(|_| rng.next() % 5 == 0)
                 .collect();
-            let filtered: BTreeMap<Id, Node> = map
-                .iter()
-                .filter(|(id, _)| !excluded.contains(id))
-                .map(|(id, node)| (*id, node.clone()))
-                .collect();
-            let radius = match trial % 4 {
+            let radius = match trial % 5 {
                 0 => MAX_DISTANCE,
                 1 => distance_from_fraction(0.05),
                 2 => 0,
-                _ => distance_from_fraction(0.3),
+                3 => distance_from_fraction(0.3),
+                _ => distance_from_fraction(0.5),
             };
             assert_eq!(
                 select_secure_where(&map, &target, k, radius, |id| excluded.contains(id)),
-                reference(&filtered, &target, k, radius),
+                reference(&map, &target, k, radius, |id| excluded.contains(id)),
                 "excluded mismatch on trial {trial}"
             );
         }
     }
 
     #[test]
-    fn matches_reference_on_clustered_ties() {
-        let mut rng = Lcg(7);
-        for trial in 0..2000 {
-            let k = 1 + (rng.next() as usize % 5);
-            let target = identity(trial as u8);
-            let map = mapped((0..60).map(|_| {
-                let mut bytes = [0u8; 32];
-                let high = u128::from(rng.next() % 24);
-                bytes[..16].copy_from_slice(&high.to_be_bytes());
-                bytes[31] = (rng.next() % 3) as u8;
-                let offset = Id::from_bytes(bytes);
-                if rng.next() & 1 == 0 {
-                    id_add(target, offset)
-                } else {
-                    target - offset
-                }
-            }));
-            let radius = u128::from(rng.next() % 30);
-            assert_eq!(
-                select_secure(&map, &target, k, radius),
-                reference(&map, &target, k, radius),
-                "trial={trial} k={k} radius={radius}"
-            );
+    fn returns_unique_k_candidates_and_filters_excluded() {
+        let target = identity(9);
+        let mut ids = Vec::new();
+        for delta in 1..=20u128 {
+            let offset = low_offset(delta);
+            ids.push(target + offset);
+            ids.push(target - offset);
         }
+        let map = mapped(ids);
+        let excluded: Vec<Id> = map.keys().copied().step_by(3).collect();
+        let selected =
+            select_secure_where(&map, &target, 8, MAX_DISTANCE, |id| excluded.contains(id));
+        assert_eq!(selected.len(), 8);
+        let unique: BTreeSet<Id> = selected.iter().map(|(_, id)| *id).collect();
+        assert_eq!(unique.len(), selected.len());
+        assert!(selected.iter().all(|(_, id)| !excluded.contains(id)));
+        assert!(selected.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
+    fn handles_fewer_candidates_than_k_and_all_excluded() {
+        let target = identity(9);
+        let map = mapped((1..=3).map(|delta| target + low_offset(delta)));
+        assert_eq!(select_secure(&map, &target, 8, MAX_DISTANCE).len(), 3);
+        assert!(select_secure_where(&map, &target, 8, MAX_DISTANCE, |_| true).is_empty());
+    }
+
+    #[test]
+    fn closest_unseen_tie_breaks_by_full_ring_distance() {
+        let target = Id::ZERO;
+        let probe = Id::ZERO;
+        let map = mapped([target + low_offset(5), target + low_offset(1)]);
+        let seen = BTreeSet::new();
+        let chosen = closest_unseen(&map, &probe, &target, &seen, &|_| false);
+        assert_eq!(chosen, Some(target + low_offset(1)));
     }
 
     #[test]
     fn handles_ties_wrap_and_antipode() {
         let target = Id::ZERO;
-        let one = ID_ONE;
-        let quarter = id_from_high(1u128 << 126);
-        // Same truncated distance on both sides and around the wrap point.
+        let quarter = Id::offset(1u128 << 126);
         let mut ids = vec![
             target,
-            id_add(target, quarter),
+            target + quarter,
             target - quarter,
-            target - one,
-            id_add(one, one),
+            target - ID_ONE,
+            ID_ONE + ID_ONE,
             HALF_RING,
-            id_add(HALF_RING, one),
+            HALF_RING + ID_ONE,
         ];
         ids.sort_unstable();
-        let map = mapped(ids.clone());
+        let map = mapped(ids);
         for radius in [
             0,
             1,
@@ -466,172 +344,10 @@ mod tests {
             for k in 1..=5 {
                 assert_eq!(
                     select_secure(&map, &target, k, radius),
-                    reference(&map, &target, k, radius),
+                    reference(&map, &target, k, radius, |_| false),
                     "k={k} radius={radius}"
                 );
             }
         }
-
-        // Distance layer collision from truncating the full 256-bit distance.
-        let near = id_add(id_from_high(1u128 << 20), ID_ONE);
-        let collision = [target, near, id_add(near, one), target - near];
-        let collision_map = mapped(collision);
-        assert_eq!(
-            select_secure(&collision_map, &target, 2, MAX_DISTANCE),
-            reference(&collision_map, &target, 2, MAX_DISTANCE)
-        );
-    }
-
-    #[test]
-    fn band_mapping_handles_scales_boundaries_and_tiny_values() {
-        let zero = 0u128;
-        let window = distance_from_fraction(0.25);
-        let bands = 4;
-
-        assert_eq!(band(zero, window, bands), 0);
-        assert_eq!(band(distance_from_fraction(0.062499), window, bands), 0);
-        assert_eq!(band(distance_from_fraction(0.0625), window, bands), 1);
-        assert_eq!(band(distance_from_fraction(0.125), window, bands), 2);
-        assert_eq!(band(window, window, bands), bands - 1);
-        assert_eq!(band(window + 1, window, bands), bands - 1);
-
-        // A zero window keeps only distance zero inside.
-        assert_eq!(band(zero, zero, bands), 0);
-        assert_eq!(band(1, zero, bands), 0);
-
-        // The full 256-bit value distinguishes tiny bands when the window is tiny.
-        let tiny_window = 10u128;
-        assert_eq!(band(zero, tiny_window, bands), 0);
-        assert_eq!(band(5, tiny_window, bands), 2);
-        assert_eq!(band(10, tiny_window, bands), bands - 1);
-        assert_eq!(band(11, tiny_window, bands), bands - 1);
-        assert_eq!(band(5, tiny_window, 1), 0);
-    }
-
-    #[test]
-    fn band_thresholds_match_band_mapping() {
-        let mut rng = Lcg(0x00c0_ffee_1234_5678);
-        for k in 1..=12 {
-            for window in [
-                0u128,
-                1,
-                2,
-                k as u128,
-                k as u128 + 1,
-                17,
-                MAX_DISTANCE,
-                MAX_DISTANCE + 1,
-                u128::MAX,
-                distance_from_fraction(0.1),
-            ] {
-                let thresholds: Vec<u128> = (0..=k)
-                    .map(|index| band_threshold(window, index, k))
-                    .collect();
-                assert_eq!(thresholds[0], 0);
-                assert_eq!(thresholds[k], window);
-
-                let mut distances = vec![
-                    0,
-                    window.saturating_sub(1),
-                    window,
-                    window.saturating_add(1),
-                ];
-                for &threshold in &thresholds {
-                    distances.push(threshold.saturating_sub(1));
-                    distances.push(threshold);
-                    distances.push(threshold.saturating_add(1));
-                }
-                for _ in 0..32 {
-                    distances.push(u128::from(rng.next()) << 95);
-                }
-
-                for distance in distances {
-                    let expected = if k <= 1 || window == 0 {
-                        0
-                    } else if distance >= window {
-                        k - 1
-                    } else {
-                        thresholds[1..k].partition_point(|&threshold| threshold <= distance)
-                    };
-                    assert_eq!(
-                        band(distance, window, k),
-                        expected,
-                        "k={k} window={window} distance={distance}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn handles_zero_distance_cluster_and_wrapped_layers() {
-        for target in [ID_ONE, Id::from_bytes([0xff; 32]), Id::ZERO] {
-            let mut ids = Vec::new();
-            for delta in 0..30u128 {
-                let offset = low_offset(delta);
-                ids.push(id_add(target, offset));
-                ids.push(target - offset);
-            }
-            // A non-zero distance so small windows can collide in thresholds.
-            ids.push(id_add(target, id_from_high(1)));
-            let map = mapped(ids);
-            for radius in [0, 1, 2, MAX_DISTANCE, MAX_DISTANCE + 1, u128::MAX] {
-                for k in 1..=5 {
-                    assert_eq!(
-                        select_secure(&map, &target, k, radius),
-                        reference(&map, &target, k, radius),
-                        "k={k} radius={radius} target={target}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn handles_stratified_exclusions_and_empty_results() {
-        let target = identity(9);
-        let mut ids = Vec::new();
-        for delta in 1..=20u128 {
-            let offset = low_offset(delta);
-            ids.push(id_add(target, offset));
-            ids.push(target - offset);
-        }
-        for distance in 1..=5u128 {
-            let offset = id_from_high(distance);
-            ids.push(id_add(target, offset));
-            ids.push(target - offset);
-        }
-        let map = mapped(ids);
-        let mut ranked: Vec<(u128, Id)> = map
-            .keys()
-            .map(|id| (id.distance_to(&target), *id))
-            .collect();
-        ranked.sort_unstable();
-        let distance_one = ranked
-            .iter()
-            .filter(|(distance, _)| *distance == 1)
-            .map(|(_, id)| *id)
-            .collect::<Vec<_>>();
-        assert!(map.len() > 4 * 4);
-        assert!(!distance_one.is_empty());
-
-        let all_excluded: Vec<Id> = map.keys().copied().collect();
-        let mut cases = vec![
-            Vec::new(),
-            vec![distance_one[0]],
-            distance_one.clone(),
-            all_excluded.clone(),
-            all_excluded[..all_excluded.len() - 1].to_vec(),
-            vec![ID_ONE, HALF_RING],
-        ];
-        cases.push(ranked[..7].iter().map(|(_, id)| *id).collect());
-
-        for excluded in cases {
-            let filtered = filtered_map(&map, &excluded);
-            let expected = reference(&filtered, &target, 4, 1);
-            let actual = select_secure_where(&map, &target, 4, 1, |id| excluded.contains(id));
-            assert_eq!(actual, expected, "excluded={excluded:?}");
-        }
-        assert!(select_secure_where(&map, &target, 4, 1, |_| true).is_empty());
     }
 }

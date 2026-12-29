@@ -10,6 +10,7 @@ pub(crate) mod distance;
 pub mod id;
 mod node;
 mod routing_table;
+pub(crate) mod sampling;
 
 pub use self::id::Id;
 pub use self::node::Node;
